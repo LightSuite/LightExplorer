@@ -161,4 +161,6 @@ TitleTint system_title_tint(bool refresh = false);
 // theme_mode: 0 = follow system, 1 = light, 2 = dark.
 Theme load_theme(int theme_mode = 0, bool refresh_system = false);
 void apply_window_theme(HWND hwnd, const Theme& theme);
+// Keeps the window out of DWM composition until its first frame is painted.
+bool apply_window_cloak(HWND hwnd, bool cloaked);
 COLORREF blend_color(COLORREF a, COLORREF b, double t);

@@ -220,8 +220,15 @@ bool MainWindow::create()
             y = std::max(0, work_h - h);
     }
     SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    // Cold start: keep the window out of DWM composition until ShowWindow and
+    // UpdateWindow have synchronously painted the first theme frame, then
+    // reveal the already-rendered window (no empty frame/background flash).
+    const bool cloaked = apply_window_cloak(hwnd_, true);
+    InvalidateRect(hwnd_, nullptr, FALSE);
     ShowWindow(hwnd_, saved.maximized ? SW_MAXIMIZE : SW_SHOWNORMAL);
     UpdateWindow(hwnd_);
+    if (cloaked)
+        apply_window_cloak(hwnd_, false);
     app_->lightlink_tick();
     SetTimer(hwnd_, kLightLinkTimerId, kLightLinkIntervalMs, nullptr);
     return true;

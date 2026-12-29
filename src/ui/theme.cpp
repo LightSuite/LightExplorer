@@ -540,6 +540,14 @@ void apply_window_theme(HWND hwnd, const Theme& theme)
     dwm_set(hwnd, 36, static_cast<DWORD>(theme.text));
 }
 
+bool apply_window_cloak(HWND hwnd, bool cloaked)
+{
+    if (!hwnd)
+        return false;
+    // DWMWA_CLOAK (13): DWM skips compositing while the first frame paints.
+    return dwm_set(hwnd, 13, cloaked ? 1u : 0u);
+}
+
 COLORREF blend_color(COLORREF a, COLORREF b, double t)
 {
     if (t < 0.0)
