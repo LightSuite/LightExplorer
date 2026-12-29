@@ -12,11 +12,6 @@ using namespace metrics;
 
 namespace {
 
-bool pt_in(const RECT& r, int x, int y)
-{
-    return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-}
-
 bool rect_empty(const RECT& r)
 {
     return r.right <= r.left || r.bottom <= r.top;
@@ -1099,8 +1094,9 @@ void ExplorerApp::paint_row_item(Canvas& c, const TabState& t, const Visual& v, 
         return;
     }
 
-    // Rows and header read the same DetailCol x/width rects computed once in relayout; both
-    // clip to the viewport and shift together with the horizontal scroll offset.
+    // Rows and header read the same DetailCol x/width rects computed once in relayout and
+    // shift together with the horizontal scroll offset. Cells keep their column-anchored
+    // rects (standard scrolling): the caller's viewport clip cuts them at both edges.
     for (size_t i = 0; i < layout_.detail_cols.size(); ++i) {
         const DetailCol& col = layout_.detail_cols[i];
         const int col_x = col.body_rect.left;
@@ -1110,10 +1106,9 @@ void ExplorerApp::paint_row_item(Canvas& c, const TabState& t, const Visual& v, 
         if (col.id == core::ColumnId::Name) {
             const int ix = col_x + S(kColNameIconX) + shift;
             const int iy = r.top + (rect_h(r) - isz) / 2;
-            if (col_x >= r.left && col_x + col_w > r.left + S(20))
-                draw_thumb_or_icon(c, entry, RECT{ ix, iy, ix + isz, iy + isz }, isz, true);
-            const int text_l = std::max(static_cast<int>(r.left) + S(4), col_x + S(kColNameTextOffset) + shift);
-            const int text_r = std::min(static_cast<int>(r.right), col_x + col_w) - S(kColPadRight);
+            draw_thumb_or_icon(c, entry, RECT{ ix, iy, ix + isz, iy + isz }, isz, true);
+            const int text_l = col_x + S(kColNameTextOffset) + shift;
+            const int text_r = col_x + col_w - S(kColPadRight);
             if (text_r > text_l)
                 c.text(fonts_.item, core::display_name(entry.name, entry.is_dir, show_extensions_),
                        RECT{ text_l, r.top, text_r, r.bottom }, DT_LEFT | DT_END_ELLIPSIS, theme_.item_text);
@@ -1123,8 +1118,8 @@ void ExplorerApp::paint_row_item(Canvas& c, const TabState& t, const Visual& v, 
         if (value.empty())
             continue;
         const int pad_r = col.right_align ? S(kColPadRightAlign) : S(kColPadRight);
-        const int cell_l = std::max(static_cast<int>(r.left), col_x + S(kColPadLeft));
-        const int cell_r = std::min(static_cast<int>(r.right), col_x + col_w - pad_r);
+        const int cell_l = col_x + S(kColPadLeft);
+        const int cell_r = col_x + col_w - pad_r;
         if (cell_r <= cell_l)
             continue;
         const RECT cell{ cell_l, r.top, cell_r, r.bottom };
@@ -1229,6 +1224,9 @@ void ExplorerApp::paint_details_header(Canvas& c)
     c.fill_rect(hdr.left, hdr.top, hdr.right, hdr.bottom, theme_.content);
     c.fill_rect(hdr.left, hdr.bottom - std::max(1, S(1)), hdr.right, hdr.bottom, theme_.separator);
     const int sep_w = std::max(1, S(1));
+    // Header labels scroll with their columns and are clipped at the header edges (standard
+    // horizontal scrolling); only the hover/drag pill is inset to the visible part.
+    c.set_clip(hdr.left, hdr.top, hdr.right, hdr.bottom);
     for (size_t i = 0; i < layout_.detail_cols.size(); ++i) {
         const DetailCol& col = layout_.detail_cols[i];
         if (col.rect.left >= hdr.right)
@@ -1255,23 +1253,23 @@ void ExplorerApp::paint_details_header(Canvas& c)
         const bool sorted = col.sortable && t.sort == col.field;
         if (col.right_align) {
             c.text(fonts_.sub, col.label,
-                   RECT{ cell_l + pad_l, col.rect.top, cell_r - pad_r, col.rect.bottom },
+                   RECT{ col.rect.left + pad_l, col.rect.top, col.rect.right - pad_r, col.rect.bottom },
                    DT_RIGHT | DT_END_ELLIPSIS, text_color);
             if (sorted) {
-                const int cx = cell_r - pad_r - tw - S(kColSortIndicator);
-                if (cx > cell_l + S(2))
+                const int cx = col.rect.right - pad_r - tw - S(kColSortIndicator);
+                if (cx > col.rect.left + S(2))
                     draw_glyph(c, fonts_.glyph_small,
                                t.dir == core::SortDirection::Ascending ? glyph::ChevronUp : glyph::ChevronDown,
                                RECT{ cx, col.rect.top, cx + S(14), col.rect.bottom }, text_color);
             }
         } else {
-            const int label_l = cell_l + pad_l + hdr_shift;
+            const int label_l = col.rect.left + pad_l + hdr_shift;
             c.text(fonts_.sub, col.label,
-                   RECT{ label_l, col.rect.top, cell_r - pad_r, col.rect.bottom },
+                   RECT{ label_l, col.rect.top, col.rect.right - pad_r, col.rect.bottom },
                    DT_LEFT | DT_END_ELLIPSIS, text_color);
             if (sorted) {
                 const int cx = label_l + tw + S(4);
-                if (cx + S(14) <= cell_r - pad_r)
+                if (cx + S(14) <= col.rect.right - pad_r)
                     draw_glyph(c, fonts_.glyph_small,
                                t.dir == core::SortDirection::Ascending ? glyph::ChevronUp : glyph::ChevronDown,
                                RECT{ cx, col.rect.top, cx + S(14), col.rect.bottom }, text_color);
@@ -1285,6 +1283,7 @@ void ExplorerApp::paint_details_header(Canvas& c)
                         hot ? theme_.column_separator_hot : theme_.column_separator);
         }
     }
+    c.clear_clip();
     if (item_check_boxes_ && layout_.details_select_all.right > layout_.details_select_all.left) {
         const size_t count = tab().arrangement.items.size();
         const size_t selected = core::selected_count(tab().selected);
@@ -1329,6 +1328,11 @@ void ExplorerApp::paint_content(Canvas& c)
     c.fill_rect(layout_.content.left, layout_.content.top, layout_.content.right, layout_.content.bottom,
                 theme_.content);
 
+    // Rows scroll inside the viewport (below the sticky Details header) and are clipped there
+    // on both axes, so cells slide under the edges instead of re-anchoring and partial rows
+    // never leak under the chrome or into the scrollbar/padding bands.
+    const int row_clip_top = details ? vp.top + header_h : vp.top;
+    c.set_clip(vp.left, row_clip_top, vp.right, vp.bottom);
     for (const auto& local : visuals_) {
         Visual v = local;
         v.rect = { vp.left + local.rect.left, vp.top + local.rect.top - t.scroll_y,
@@ -1359,6 +1363,7 @@ void ExplorerApp::paint_content(Canvas& c)
         else if (tiles || content_mode)
             paint_tile_item(c, t, v, e, selected, hovered, content_mode);
     }
+    c.clear_clip();
 
     // "Devices and drives" group header (steel blue, 15 px regular) with chevron.
     if (this_pc && t.search.empty()) {
@@ -1399,14 +1404,13 @@ void ExplorerApp::paint_content(Canvas& c)
     }
 
     if (!rect_empty(layout_.scrollbar_thumb)) {
-        const bool hot = pt_in(layout_.scrollbar_track, mouse_.x, mouse_.y);
+        const bool hot = scroll_drag_active_ || hover_.kind == Hit::Kind::VScrollbar;
         c.round_fill(layout_.scrollbar_thumb.left, layout_.scrollbar_thumb.top, layout_.scrollbar_thumb.right,
                      layout_.scrollbar_thumb.bottom, S(3), hot ? theme_.scrollbar_hover : theme_.scrollbar);
     }
     if (!rect_empty(layout_.detail_hscroll_track)) {
         const RECT tr = layout_.detail_hscroll_track;
         c.fill_rect(tr.left, tr.top, tr.right, tr.bottom, theme_.content);
-        c.fill_rect(tr.left, tr.top, tr.right, tr.top + std::max(1, S(1)), theme_.separator);
         const bool hot = hscroll_drag_active_ || hover_.kind == Hit::Kind::DetailHScroll;
         c.round_fill(layout_.detail_hscroll_thumb.left, layout_.detail_hscroll_thumb.top,
                      layout_.detail_hscroll_thumb.right, layout_.detail_hscroll_thumb.bottom, S(3),

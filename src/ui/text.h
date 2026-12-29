@@ -36,7 +36,7 @@ void text_release_render_target(IDWriteBitmapRenderTarget* target);
 void text_draw(IDWriteBitmapRenderTarget* target, HDC canvas_dc, int canvas_width,
                int canvas_height, uint32_t* canvas_pixels, int canvas_stride,
                const UiFont& font, const std::wstring& value, const RECT& rect, UINT format,
-               COLORREF color);
+               COLORREF color, int clip_l = 0, int clip_t = 0, int clip_r = -1, int clip_b = -1);
 SIZE text_measure(const UiFont& font, const std::wstring& value);
 
 // Word-wraps `text` to `max_width` using the same measurement as Canvas::text_size, so layout

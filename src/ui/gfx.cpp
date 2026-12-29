@@ -216,6 +216,10 @@ bool Canvas::begin(HDC target, int width, int height, COLORREF background, int d
     ox_ = origin_x;
     oy_ = origin_y;
     dpi_ = dpi > 0 ? dpi : 96;
+    clip_l_ = 0;
+    clip_t_ = 0;
+    clip_r_ = width;
+    clip_b_ = height;
 
     ThreadSurfaceCache& cache = thread_cache();
     if (!cache.in_use) {
@@ -281,16 +285,36 @@ void Canvas::discard()
     cleanup();
 }
 
+void Canvas::set_clip(int l, int t, int r, int b)
+{
+    clip_l_ = std::clamp(l - ox_, 0, w_);
+    clip_t_ = std::clamp(t - oy_, 0, h_);
+    clip_r_ = std::clamp(r - ox_, 0, w_);
+    clip_b_ = std::clamp(b - oy_, 0, h_);
+    if (clip_r_ < clip_l_)
+        clip_r_ = clip_l_;
+    if (clip_b_ < clip_t_)
+        clip_b_ = clip_t_;
+}
+
+void Canvas::clear_clip()
+{
+    clip_l_ = 0;
+    clip_t_ = 0;
+    clip_r_ = w_;
+    clip_b_ = h_;
+}
+
 void Canvas::fill_rect(int l, int t, int r, int b, COLORREF color)
 {
     l -= ox_;
     t -= oy_;
     r -= ox_;
     b -= oy_;
-    l = std::max(l, 0);
-    t = std::max(t, 0);
-    r = std::min(r, w_);
-    b = std::min(b, h_);
+    l = std::max(l, clip_l_);
+    t = std::max(t, clip_t_);
+    r = std::min(r, clip_r_);
+    b = std::min(b, clip_b_);
     if (r <= l || b <= t || !pixels_)
         return;
 
@@ -316,10 +340,10 @@ void Canvas::fill_rect_alpha(int l, int t, int r, int b, COLORREF color, int alp
     t -= oy_;
     r -= ox_;
     b -= oy_;
-    l = std::max(l, 0);
-    t = std::max(t, 0);
-    r = std::min(r, w_);
-    b = std::min(b, h_);
+    l = std::max(l, clip_l_);
+    t = std::max(t, clip_t_);
+    r = std::min(r, clip_r_);
+    b = std::min(b, clip_b_);
     if (r <= l || b <= t || !pixels_)
         return;
     GdiFlush();
@@ -361,10 +385,10 @@ void Canvas::round_fill(int l, int t, int r, int b, int radius, COLORREF color)
     const int cg = GetGValue(color);
     const int cb = GetBValue(color);
 
-    const int y0 = std::max(t, 0);
-    const int y1 = std::min(b, h_);
-    const int x0 = std::max(l, 0);
-    const int x1 = std::min(r, w_);
+    const int y0 = std::max(t, clip_t_);
+    const int y1 = std::min(b, clip_b_);
+    const int x0 = std::max(l, clip_l_);
+    const int x1 = std::min(r, clip_r_);
     if (x1 <= x0 || y1 <= y0)
         return; // fully off-canvas: spans below would underflow
 
@@ -433,10 +457,10 @@ void Canvas::fill_rect_top_right_rounded(int l, int t, int r, int b, int radius,
     const int cb = GetBValue(color);
     const uint32_t value = (static_cast<uint32_t>(cr) << 16) |
                            (static_cast<uint32_t>(cg) << 8) | static_cast<uint32_t>(cb);
-    const int y0 = std::max(t, 0);
-    const int y1 = std::min(b, h_);
-    const int x0 = std::max(l, 0);
-    const int x1 = std::min(r, w_);
+    const int y0 = std::max(t, clip_t_);
+    const int y1 = std::min(b, clip_b_);
+    const int x0 = std::max(l, clip_l_);
+    const int x1 = std::min(r, clip_r_);
     if (x1 <= x0 || y1 <= y0)
         return;
     const std::vector<uint8_t>* lut = corner_cover_lut(radius);
@@ -479,10 +503,10 @@ void Canvas::round_fill_vertical(int l, int t, int r, int b, int radius, COLORRE
         radius = 0;
     radius = std::min(radius, std::min((r - l) / 2, (b - t) / 2));
 
-    const int y0 = std::max(t, 0);
-    const int y1 = std::min(b, h_);
-    const int x0 = std::max(l, 0);
-    const int x1 = std::min(r, w_);
+    const int y0 = std::max(t, clip_t_);
+    const int y1 = std::min(b, clip_b_);
+    const int x0 = std::max(l, clip_l_);
+    const int x1 = std::min(r, clip_r_);
     if (x1 <= x0 || y1 <= y0)
         return;
     const int span_h = b - t;
@@ -581,10 +605,10 @@ void Canvas::fill_disc(double cx, double cy, double radius, COLORREF color)
         return;
     const double r2 = radius * radius;
     const int cr = GetRValue(color), cg = GetGValue(color), cb = GetBValue(color);
-    const int y_start = std::max(0, static_cast<int>(std::floor(cy - radius - 1.0)) - oy_);
-    const int y_end = std::min(h_, static_cast<int>(std::ceil(cy + radius + 1.0)) - oy_);
-    const int x_start = std::max(0, static_cast<int>(std::floor(cx - radius - 1.0)) - ox_);
-    const int x_end = std::min(w_, static_cast<int>(std::ceil(cx + radius + 1.0)) - ox_);
+    const int y_start = std::max(clip_t_, static_cast<int>(std::floor(cy - radius - 1.0)) - oy_);
+    const int y_end = std::min(clip_b_, static_cast<int>(std::ceil(cy + radius + 1.0)) - oy_);
+    const int x_start = std::max(clip_l_, static_cast<int>(std::floor(cx - radius - 1.0)) - ox_);
+    const int x_end = std::min(clip_r_, static_cast<int>(std::ceil(cx + radius + 1.0)) - ox_);
     for (int y = y_start; y < y_end; ++y) {
         uint32_t* row = pixels_ + static_cast<size_t>(y) * static_cast<size_t>(stride_);
         for (int x = x_start; x < x_end; ++x) {
@@ -611,10 +635,10 @@ void Canvas::line(int x0, int y0, int x1, int y1, int thickness, COLORREF color)
     const double max_x = std::max(x0, x1) + half + 1.0;
     const double min_y = std::min(y0, y1) - half - 1.0;
     const double max_y = std::max(y0, y1) + half + 1.0;
-    const int y_start = std::max(0, static_cast<int>(std::floor(min_y)) - oy_);
-    const int y_end = std::min(h_, static_cast<int>(std::ceil(max_y)) + 1 - oy_);
-    const int x_start = std::max(0, static_cast<int>(std::floor(min_x)) - ox_);
-    const int x_end = std::min(w_, static_cast<int>(std::ceil(max_x)) + 1 - ox_);
+    const int y_start = std::max(clip_t_, static_cast<int>(std::floor(min_y)) - oy_);
+    const int y_end = std::min(clip_b_, static_cast<int>(std::ceil(max_y)) + 1 - oy_);
+    const int x_start = std::max(clip_l_, static_cast<int>(std::floor(min_x)) - ox_);
+    const int x_end = std::min(clip_r_, static_cast<int>(std::ceil(max_x)) + 1 - ox_);
     const int cr = GetRValue(color), cg = GetGValue(color), cb = GetBValue(color);
     const double dx = x1 - x0, dy = y1 - y0;
     const double len2 = dx * dx + dy * dy;
@@ -650,10 +674,10 @@ void Canvas::circle_ring(int cx, int cy, int radius, int thickness, COLORREF col
         return;
     const double r_out = radius;
     const double r_in = std::max(0.0, static_cast<double>(radius - thickness));
-    const int y_start = std::max(0, cy - radius - 1 - oy_);
-    const int y_end = std::min(h_, cy + radius + 2 - oy_);
-    const int x_start = std::max(0, cx - radius - 1 - ox_);
-    const int x_end = std::min(w_, cx + radius + 2 - ox_);
+    const int y_start = std::max(clip_t_, cy - radius - 1 - oy_);
+    const int y_end = std::min(clip_b_, cy + radius + 2 - oy_);
+    const int x_start = std::max(clip_l_, cx - radius - 1 - ox_);
+    const int x_end = std::min(clip_r_, cx + radius + 2 - ox_);
     const int cr = GetRValue(color), cg = GetGValue(color), cb = GetBValue(color);
     for (int y = y_start; y < y_end; ++y) {
         uint32_t* row = pixels_ + static_cast<size_t>(y) * static_cast<size_t>(stride_);
@@ -698,7 +722,7 @@ void Canvas::text(const UiFont& font, const std::wstring& value, RECT rect, UINT
     rect.right -= ox_;
     rect.bottom -= oy_;
     text_draw(text_target_, dc_, w_, h_, pixels_, stride_, font, value, rect,
-              format | DT_VCENTER | DT_SINGLELINE, color);
+              format | DT_VCENTER | DT_SINGLELINE, color, clip_l_, clip_t_, clip_r_, clip_b_);
 }
 
 void Canvas::blend_premul(int l, int t, int w, int h, const uint32_t* bgra_premul, int src_stride_bytes)
@@ -707,10 +731,10 @@ void Canvas::blend_premul(int l, int t, int w, int h, const uint32_t* bgra_premu
         return;
     l -= ox_;
     t -= oy_;
-    const int y0 = std::max(0, -t);
-    const int y1 = std::min(h, h_ - t);
-    const int x0 = std::max(0, -l);
-    const int x1 = std::min(w, w_ - l);
+    const int y0 = std::max({ 0, -t, clip_t_ - t });
+    const int y1 = std::min({ h, h_ - t, clip_b_ - t });
+    const int x0 = std::max({ 0, -l, clip_l_ - l });
+    const int x1 = std::min({ w, w_ - l, clip_r_ - l });
     if (x1 <= x0 || y1 <= y0)
         return;
 
@@ -762,7 +786,7 @@ void Canvas::blend_premul_rounded(int l, int t, int w, int h, const uint32_t* bg
     const int src_stride = src_stride_bytes / 4;
     for (int y = 0; y < h; ++y) {
         const int dy = t + y;
-        if (dy < 0 || dy >= h_)
+        if (dy < clip_t_ || dy >= clip_b_)
             continue;
         const bool top = y < radius;
         const bool bottom = y >= h - radius;
@@ -770,7 +794,7 @@ void Canvas::blend_premul_rounded(int l, int t, int w, int h, const uint32_t* bg
         uint32_t* dst_row = pixels_ + static_cast<size_t>(dy) * stride_;
         for (int x = 0; x < w; ++x) {
             const int dx = l + x;
-            if (dx < 0 || dx >= w_)
+            if (dx < clip_l_ || dx >= clip_r_)
                 continue;
             int cover = 16;
             if (top || bottom) {

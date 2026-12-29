@@ -380,7 +380,7 @@ struct Hit {
         CmdSetBg, CmdRotateLeft, CmdRotateRight, CmdExtractAll,
         CmdSort, CmdView, CmdMore, CmdPreview,
         NavChevron, NavRow, NavDivider, PaneDivider, PreviewPrev, PreviewNext, PreviewPane,
-        DetailHeader, DetailDivider, DetailSelectAll, DetailHScroll, Item,
+        DetailHeader, DetailDivider, DetailSelectAll, DetailHScroll, VScrollbar, Item,
         StatusDetails, StatusPreview,
         MenuItem, SubMenuItem,
         ColumnDialogRow, ColumnDialogOk, ColumnDialogCancel,
@@ -570,7 +570,8 @@ public:
     bool mouse_captured() const
     {
         return marquee_active_ || nav_resize_active_ || pane_resize_active_ || column_resize_active_ ||
-               hscroll_drag_active_ || header_press_active_ || pressed_.kind != Hit::Kind::None;
+               hscroll_drag_active_ || scroll_drag_active_ || header_press_active_ ||
+               pressed_.kind != Hit::Kind::None;
     }
     bool nav_resizing() const { return nav_resize_active_; }
     int nav_width() const { return nav_width_; }
@@ -922,6 +923,8 @@ private:
     int detail_h_scroll_ = 0;  // logical px (clamped by layout)
     bool hscroll_drag_active_ = false;
     int hscroll_drag_offset_ = 0;
+    bool scroll_drag_active_ = false;
+    int scroll_drag_offset_ = 0;  // physical px from pointer to vertical thumb top
     bool column_resize_active_ = false;
     core::ColumnId column_resize_id_ = core::ColumnId::Name;
     int column_resize_start_x_ = 0;

@@ -41,6 +41,10 @@ public:
     int origin_y() const { return oy_; }
     HDC dc() const { return dc_; }
     void sync_gdi() { GdiFlush(); }
+    // Rectangular pixel clip in client coordinates (intersected with the surface). Applies to
+    // every primitive including text; clear_clip() restores the full surface.
+    void set_clip(int l, int t, int r, int b);
+    void clear_clip();
 
     void fill_rect(int l, int t, int r, int b, COLORREF color);
     // Source-over fill of a solid colour with 0..255 alpha (marquee band, overlays).
@@ -94,6 +98,11 @@ private:
     int ox_ = 0;
     int oy_ = 0;
     int dpi_ = 96;
+    // Surface-local clip bounds [clip_l_, clip_r_) x [clip_t_, clip_b_).
+    int clip_l_ = 0;
+    int clip_t_ = 0;
+    int clip_r_ = 0;
+    int clip_b_ = 0;
     bool using_cache_ = false;
     bool owns_surface_ = false;
 };

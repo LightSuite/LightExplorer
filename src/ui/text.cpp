@@ -515,9 +515,19 @@ bool resolve_target_dib(IDWriteBitmapRenderTarget* target, HDC memory_dc, Target
 void text_draw(IDWriteBitmapRenderTarget* target, HDC canvas_dc, int canvas_width,
                int canvas_height, uint32_t* canvas_pixels, int canvas_stride,
                const UiFont& font, const std::wstring& value, const RECT& rect, UINT format,
-               COLORREF color)
+               COLORREF color, int clip_l, int clip_t, int clip_r, int clip_b)
 {
     if (!target || !g_factory || !g_rendering_params || !canvas_dc || value.empty())
+        return;
+    if (clip_r < 0)
+        clip_r = canvas_width;
+    if (clip_b < 0)
+        clip_b = canvas_height;
+    clip_l = std::clamp(clip_l, 0, canvas_width);
+    clip_r = std::clamp(clip_r, 0, canvas_width);
+    clip_t = std::clamp(clip_t, 0, canvas_height);
+    clip_b = std::clamp(clip_b, 0, canvas_height);
+    if (clip_r <= clip_l || clip_b <= clip_t)
         return;
 
     const int layout_width = rect.right - rect.left;
@@ -629,13 +639,13 @@ void text_draw(IDWriteBitmapRenderTarget* target, HDC canvas_dc, int canvas_widt
         const int by0 = draw_t + box.rel_top;
         for (const GlyphRun& run : box.runs) {
             const int dy = by0 + run.y;
-            if (dy < 0 || dy >= canvas_height)
+            if (dy < clip_t || dy >= clip_b)
                 continue;
             uint32_t* drow = canvas_pixels + static_cast<size_t>(dy) * static_cast<size_t>(canvas_stride);
             const uint8_t* crow = &box.cov[static_cast<size_t>(run.y) * static_cast<size_t>(box.w)];
             for (int x = run.x0; x < run.x1; ++x) {
                 const int dx = bx0 + x;
-                if (dx < 0 || dx >= canvas_width)
+                if (dx < clip_l || dx >= clip_r)
                     continue;
                 const float cov = 1.0f - s2l[crow[x]];
                 if (cov <= 0.0f)
@@ -710,6 +720,10 @@ void text_draw(IDWriteBitmapRenderTarget* target, HDC canvas_dc, int canvas_widt
     int box_top = std::clamp(draw_top + layout_entry.rel_top, 0, canvas_height);
     int box_right = std::clamp(draw_left + layout_entry.rel_right, 0, canvas_width);
     int box_bottom = std::clamp(draw_top + layout_entry.rel_bottom, 0, canvas_height);
+    box_left = std::max(box_left, clip_l);
+    box_top = std::max(box_top, clip_t);
+    box_right = std::min(box_right, clip_r);
+    box_bottom = std::min(box_bottom, clip_b);
     if (box_right <= box_left || box_bottom <= box_top)
         return;
 

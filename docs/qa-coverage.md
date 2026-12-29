@@ -176,8 +176,12 @@ error task dialog, Fluent toolbar glyphs).
   sort indicator, Size All Columns to Fit includes the last column (no fill), Default (fit all
   columns) resets order/visibility and fits all, stored widths stable across relayout/refresh/
   view switch, narrow-window horizontal overflow (reserved vertical scrollbar + bottom
-  hscroll track) where Shift+wheel shifts header and body rects together and back, shutdown +
-  fresh app reload preserves order/visibility/widths and alignment.
+  hscroll track) where Shift+wheel shifts header and body rects together and back plus
+  hold-click drag of the horizontal thumb to max/back, shutdown +
+  fresh app reload preserves order/visibility/widths and alignment. Selection flow also checks
+  vertical scrollbar hold-drag (thumb grab/capture, drag to max/top, track click pages and drag).
+  Render `details_hscroll` (narrow window, Details view, vertical + horizontal overflow, selected
+  row) checks clipped rows/cells, sticky header band and clean horizontal scrollbar band.
 - 2026-12-29 real shell context menu seam (`context`): `shell_menu_items_icons_submenu` (fake
   IContextMenu entries rendered with classic metrics 24 px rows/239+ width, stripped & labels,
   separator, icon BGRA, nested ShellSub with enabled/disabled children, checked state, no

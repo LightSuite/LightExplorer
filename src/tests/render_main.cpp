@@ -333,7 +333,7 @@ bool is_known_screen(const std::wstring& screen)
         L"more_options_active", L"more_options_inactive", L"more_options_partial",
         L"picker_files", L"picker_folder", L"picker_save", L"picker_help",
         L"picker_organize_menu", L"picker_filter_menu", L"picker_overwrite", L"search_results",
-        L"preview_multi", L"preview_resized", L"preview_clicked",
+        L"preview_multi", L"preview_resized", L"preview_clicked", L"details_hscroll",
     };
     for (const wchar_t* name : kAll)
         if (screen == name)
@@ -564,6 +564,18 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         return app.item_check_boxes() && app.tab().view == core::ViewMode::Details &&
                app.preview_pane() && core::selected_count(app.tab().selected) == 2;
     }
+    if (screen == L"details_hscroll") {
+        app.navigate(L"C:\\");
+        menu_choose(app, app.layout().btn_view, { L"Details" });
+        app.mouse_wheel(-120, true);
+        app.mouse_wheel(-120, true);
+        app.mouse_wheel(-120);
+        click_item(app, 4);
+        app.mouse_move(static_cast<int>(app.layout().content_viewport.left) + 70,
+                       static_cast<int>(app.layout().content_viewport.bottom) - 12);
+        return app.layout().detail_h_scroll_max > 0 && app.layout().detail_h_scroll > 0 &&
+               app.tab().scroll_y > 0;
+    }
     if (screen == L"details_columns" || screen == L"details_hover" || screen == L"details_drag" ||
         screen == L"column_menu" || screen == L"columns_more") {
         app.navigate(home + L"\\Documents");
@@ -773,8 +785,11 @@ bool render_screen(const std::filesystem::path& out_dir, const std::wstring& scr
     AppFixture f;
     const int dpi = variant.dpi;
     const bool picker_screen = screen.rfind(L"picker_", 0) == 0;
-    const int w = picker_screen ? MulDiv(840, dpi, 96) : MulDiv(1200, dpi, 96);
-    const int h = picker_screen ? MulDiv(600, dpi, 96) : MulDiv(760, dpi, 96);
+    const bool narrow_screen = screen == L"details_hscroll";
+    const int w = picker_screen ? MulDiv(840, dpi, 96)
+                                : (narrow_screen ? MulDiv(640, dpi, 96) : MulDiv(1200, dpi, 96));
+    const int h = picker_screen ? MulDiv(600, dpi, 96)
+                                : (narrow_screen ? MulDiv(520, dpi, 96) : MulDiv(760, dpi, 96));
     boot(f, w, h, dpi, variant.dark ? 2 : 1);
     if (!setup_screen(f, screen)) {
         std::printf("RENDER_FAIL setup %ls\n", screen.c_str());
@@ -1499,6 +1514,29 @@ void flow_selection(FlowReport& r)
     r.check("wheel_down_scrolls", app.tab().scroll_y > 0);
     app.key_down(VK_HOME, false, false, false);
     r.check("home_returns_to_top", app.tab().anchor == 0 && app.tab().scroll_y == 0);
+
+    // Vertical scrollbar: hold-click + drag moves the view; track click pages toward pointer.
+    {
+        const RECT tr = app.layout().scrollbar_track;
+        const RECT th = app.layout().scrollbar_thumb;
+        const int cx_ = static_cast<int>((th.left + th.right) / 2);
+        const int cy_ = static_cast<int>((th.top + th.bottom) / 2);
+        app.mouse_move(cx_, cy_);
+        app.mouse_down(cx_, cy_, false, false, false, false);
+        r.check("vscroll_grabs_thumb", app.mouse_captured());
+        app.mouse_move(cx_, static_cast<int>(tr.bottom) - 2);
+        const int dragged_to_bottom = app.tab().scroll_y;
+        r.check("vscroll_drag_bottom", dragged_to_bottom == app.scroll_max() && dragged_to_bottom > 0);
+        app.mouse_move(cx_, static_cast<int>(tr.top) + 2);
+        r.check("vscroll_drag_top", app.tab().scroll_y == 0);
+        app.mouse_up(cx_, static_cast<int>(tr.top) + 2);
+        r.check("vscroll_release", !app.mouse_captured());
+        app.mouse_down(cx_, static_cast<int>(tr.bottom) - 4, false, false, false, false);
+        app.mouse_up(cx_, static_cast<int>(tr.bottom) - 4, false);
+        r.check("vscroll_track_click", app.tab().scroll_y > 0);
+        app.tab().scroll_y = 0;
+        app.relayout();
+    }
 
     // Item checkboxes: 14x14 paint/hit rect shared; header select-all toggles all/clear.
     {
@@ -3629,6 +3667,24 @@ void flow_columns(FlowReport& r)
                     before_x - after_x == off && header_cell_match());
         app.mouse_wheel(120, true);
         r.check(name("hscroll_back").c_str(), app.detail_h_scroll() == 0 && app.layout().detail_h_scroll == 0);
+        // Horizontal scrollbar: hold-click + drag on the thumb moves the columns smoothly.
+        {
+            const RECT tr = app.layout().detail_hscroll_track;
+            const RECT th = app.layout().detail_hscroll_thumb;
+            const int cx_ = static_cast<int>((th.left + th.right) / 2);
+            const int cy_ = static_cast<int>((th.top + th.bottom) / 2);
+            app.mouse_move(cx_, cy_);
+            app.mouse_down(cx_, cy_, false, false, false, false);
+            const bool hcap = app.mouse_captured();
+            app.mouse_move(static_cast<int>(tr.right) - 2, cy_);
+            const int hdragged = app.layout().detail_h_scroll;
+            const bool hmax = hdragged > 0 && hdragged == app.layout().detail_h_scroll_max;
+            app.mouse_move(static_cast<int>(tr.left) + 2, cy_);
+            const bool hback = app.layout().detail_h_scroll == 0;
+            app.mouse_up(static_cast<int>(tr.left) + 2, cy_);
+            r.check(name("hscroll_drag").c_str(),
+                    hcap && hmax && hback && !app.mouse_captured() && header_cell_match());
+        }
         app.set_size(w, h);
 
         // Persist a customized state and reload it in a fresh app (stable after restart).

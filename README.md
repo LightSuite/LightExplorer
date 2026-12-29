@@ -1,67 +1,147 @@
-# LightExplorer
+<div align="center">
 
-Ultra-light native Windows 10/11 file manager. Single C++17 Win32 executable: no Electron, no runtime, no telemetry.
+<img src="docs/screenshots/icon.png" alt="LightExplorer icon" width="96">
 
-![Windows 11 File Explorer vs LightExplorer](docs/screenshots/demo.gif)
+<h1>LightExplorer</h1>
 
-Windows 11 File Explorer (left) vs LightExplorer 0.1.21 (right), independent cold starts on the same PC/HDD, real time:
+<p><strong>A fast, native file manager for Windows 11</strong></p>
 
-| Test | Explorer | LightExplorer |
+<p>LightExplorer replaces Windows 11 File Explorer with a lighter, faster window that looks and behaves like the one you already know. Tabs, previews, details, real file operations and a reversible Explorer integration are built in.</p>
+
+<p>It is a single C++17 Win32 executable: no Electron, no runtime to install, and no telemetry.</p>
+
+<p>
+  <a href="https://github.com/LightSuite/LightExplorer/releases/latest"><img src="https://img.shields.io/github/v/release/LightSuite/LightExplorer?style=flat&label=release&color=08C" alt="Latest release"></a>
+  <a href="#notes"><img src="https://img.shields.io/badge/Windows%2010%2022H2%20%7C%2011%20x64-4493F8?style=flat-square&logo=windows&logoColor=white" alt="Windows 10 22H2 and Windows 11 x64"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/LightSuite/LightExplorer?style=flat&color=08C" alt="MIT License"></a>
+</p>
+
+<p>
+  <a href="https://github.com/LightSuite/LightExplorer/releases/latest">Download</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#building-from-source">Build from source</a> ·
+  <a href="#notes">Notes</a>
+</p>
+
+</div>
+
+<p align="center"><img src="docs/screenshots/demo.gif" alt="Windows 11 File Explorer and LightExplorer cold start side by side" width="100%"></p>
+
+## Why LightExplorer
+
+Windows 11 File Explorer is familiar, but it is slow to open, slow on large folders, and slow to search. LightExplorer keeps the layout and shortcuts you already use while starting faster and staying responsive on big directories.
+
+The numbers below were measured as independent cold starts on the same PC and hard drive:
+
+| | LightExplorer | Windows 11 File Explorer |
 |---|---|---|
-| First window (This PC) | 1.70 s | **0.23 s** |
-| Heavy folder (304 items) | 2.39 s | **0.30 s** |
-| Search `evanescence` in `F:\SoulseekQt` | 4.98 s | **1.75 s** |
+| First window (This PC) | **0.23 s** | 1.70 s |
+| Heavy folder (304 items) | **0.30 s** | 2.39 s |
+| Search `evanescence` in `F:\SoulseekQt` | **1.75 s** | 4.98 s |
 
+<sub>Cold-start benchmark on the same PC and HDD. Your own results depend on your hardware and folder contents.</sub>
+
+## Table of contents
+
+- [Why LightExplorer](#why-lightexplorer)
+- [Features](#features)
+- [Screenshots](#screenshots)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Building from source](#building-from-source)
+- [Notes](#notes)
+- [Contributing](#contributing)
+- [License](#license)
+- [Acknowledgements](#acknowledgements)
 
 ## Features
 
-- **Win11 look & feel**: Mica Alt backdrop, custom tabs/caption buttons, light/dark theme, PerMonitorV2 DPI, Fluent icons, system font.
-- **Explorer workflow**: tabs with history and session restore, breadcrumbs + editable address bar (`Ctrl+L`), command bar, navigation pane, details/preview panes, 7 views.
-- **Fast by design**: async directory enumeration, virtualized views, async shell icons/thumbnails, bounded caches; stays responsive in large folders.
-- **Search without indexing**: type the query, press `Enter` or click the magnifier; recursive file-name search, `Esc` clears.
-- **Real file operations**: new folder/shortcut/document/image, inline rename (`F2`), Recycle Bin delete (`Shift+Delete` = permanent), cut/copy/paste, Properties, rotate image, set wallpaper, native file picker.
-- **Reversible HKCU integration**: Open in LightExplorer / default file manager ON-OFF shortcuts and menu toggles, show/hide taskbar button, uninstall restores Windows Explorer defaults.
-- **Portable & private**: no network in normal use, no telemetry; settings in `%LOCALAPPDATA%\LightExplorer\settings.ini`; explicit GitHub update check only.
+**Navigation & tabs**
 
-## Install
+- **Tabs that remember:** each tab keeps its own history and comes back on the next launch.
+- **Familiar navigation:** breadcrumbs, an editable address bar (`Ctrl+L`), the command bar and the navigation pane work like Explorer.
+- **Search without an index:** type a query, press `Enter` or click the magnifier to search, and `Esc` clears it.
+- **Seven view layouts:** from small icons and details to large icons and tiles.
 
-Download `LightExplorer-v<version>-win64-setup.exe` (per-user, no admin) or the portable zip from [Releases](https://github.com/LightSuite/LightExplorer/releases). Optional setup steps: desktop/Start Menu shortcuts, default file manager, replace Explorer taskbar shortcut; uninstall is reversible.
+**Views & previews**
+
+- **Preview pane:** see pictures, PDFs, Office documents, audio tags and text files right beside the list.
+- **Details pane:** check type, size, dates and location for the selected item.
+- **Image actions:** rotate pictures or set one as your desktop wallpaper straight from the command bar.
+- **Responsive by design:** async directory listing, virtualized views, background shell icons and thumbnails, and bounded caches keep large folders usable.
+
+**File operations**
+
+- **Create anything common:** new folders, shortcuts, documents and images.
+- **Rename inline:** press `F2` on the selected item.
+- **Delete safely:** `Delete` sends items to the Recycle Bin through the native Windows dialog; `Shift+Delete` is permanent and warns first.
+- **Cut, copy, paste and Properties:** standard clipboard actions plus the Properties dialog.
+- **Real shell menus:** the context menu comes from the actual Windows shell, so the verbs you expect are there.
+- **Multi-select:** click, drag a selection box, or use the keyboard.
+
+**Windows integration**
+
+- **Reversible Explorer integration:** optionally add "Open in LightExplorer" to folder menus, make it your default file manager, or show its taskbar button. Every switch is an HKCU-only on/off toggle, and uninstalling restores the Windows Explorer defaults.
+- **Native file picker for other apps:** `--pick-folder` and `--pick-files` open a windowless picker and return the chosen path.
+- **Command-line control:** `--path`, `--navigate`, `--explorer-on` and `--explorer-off`, with optional `--silent`.
+- **Windows 11 look:** Mica Alt backdrop, rounded custom chrome, tab strip, Fluent icons and the system font in light or dark theme, scaled per-monitor with PerMonitorV2 DPI.
+
+**Portable & private**
+
+- **No network in normal use:** no telemetry, and settings live in `%LOCALAPPDATA%\LightExplorer\settings.ini`.
+- **Updates only when you ask:** an explicit GitHub check, verified with SHA-256, per-user install, and restart when done.
+- **Single executable:** one C++17 Win32 binary with no runtime to install.
 
 ## Screenshots
 
-Fresh renders from the current build with a neutral fixture (`build\LightExplorerRender.exe --render`):
+<p align="center"><img src="docs/screenshots/thispc.png" alt="This PC view with drives and storage usage" width="100%"></p>
 
-| This PC | Large icons |
+<p align="center"><img src="docs/screenshots/pictures-preview.png" alt="Pictures folder with thumbnails and the preview pane open" width="100%"></p>
+
+<p align="center"><img src="docs/screenshots/context-menu.png" alt="Native shell context menu on a document" width="100%"></p>
+
+## Installation
+
+Download the latest release from [GitHub Releases](https://github.com/LightSuite/LightExplorer/releases/latest).
+
+| Asset | What it is |
 |---|---|
-| ![This PC](docs/screenshots/thispc.png) | ![Folder](docs/screenshots/folder-large-icons.png) |
+| `LightExplorer-v<version>-win64-setup.exe` | Per-user install, no admin rights needed. Optional steps: desktop and Start Menu shortcuts, default file manager, replace the Explorer taskbar shortcut. Uninstall is reversible. |
+| `LightExplorer-v<version>-win64.zip` | Portable build. Unzip and run. |
 
-| Pictures + Preview pane | Details view + Details pane |
+Settings are stored in `%LOCALAPPDATA%\LightExplorer\settings.ini`.
+
+<details>
+<summary>What the installer changes</summary>
+
+The installer runs per-user as the current user. Explorer integration keys are written under `HKCU` only, and uninstalling restores the Windows Explorer defaults when LightExplorer owned them. Your settings file is not deleted.
+
+</details>
+
+## Usage
+
+| To… | Do this |
 |---|---|
-| ![Preview](docs/screenshots/pictures-preview.png) | ![Details](docs/screenshots/details-pane.png) |
+| Open a folder | Run `LightExplorer.exe --path <folder>` |
+| Navigate an open window | Run `LightExplorer.exe --navigate <folder>` |
+| Focus the address bar | Press `Ctrl+L` |
+| Rename the selected item | Press `F2` |
+| Delete to the Recycle Bin | Press `Delete` |
+| Delete permanently | Press `Shift+Delete` |
+| Search the current folder | Type a query, then press `Enter` or click the magnifier |
+| Clear the search | Press `Esc` |
+| Turn Explorer integration on or off | Use the **More** menu, or run `LightExplorer.exe --explorer-on` / `--explorer-off` with optional `--silent` |
+| Pick a folder or files for another app | `LightExplorer.exe --pick-folder <out>` or `LightExplorer.exe --pick-files <out>` |
+| Restore your last session | Just open LightExplorer; tabs, history, panes and view settings come back |
+| Check for updates | Open Settings and run the explicit update check |
+| Print the version | `LightExplorer.exe --version` |
 
-| Context menu | Options submenu |
-|---|---|
-| ![Context menu](docs/screenshots/context-menu.png) | ![Options](docs/screenshots/more-options.png) |
+## Building from source
 
-| Dark theme | Home / folder previews |
-|---|---|
-| ![Dark folder](docs/screenshots/folder-dark.png) | ![Home](docs/screenshots/home.png) |
-
-Also in `docs/screenshots/`: `picker.png` (native file picker), `settings.png` (settings overlay).
-
-## CLI
-
-```powershell
-LightExplorer.exe --path <folder>                    # open at folder
-LightExplorer.exe --navigate <folder>               # navigate an existing window
-LightExplorer.exe --explorer-on|--explorer-off [--silent]
-LightExplorer.exe --pick-folder|--pick-files <out>   # windowless picker for other apps
-LightExplorer.exe --version
-```
-
-## Build & test
-
-Requires MinGW-w64 UCRT64 (`g++`, `windres`, `objdump` on `PATH`).
+Requires MinGW-w64 UCRT64 with `g++`, `windres` and `objdump` on `PATH`.
 
 ```powershell
 cmd /c scripts\build.bat                 # tests + app + DEV + setup + render harness
@@ -71,11 +151,33 @@ build\LightExplorerRender.exe --flows  build\qa\flows   [flow|all]
 powershell -ExecutionPolicy Bypass -File scripts\release-local.ps1
 ```
 
-## Technical
+<details>
+<summary>Under the hood</summary>
 
-- **Core**: `src/core/` pure C++17 model/helpers/settings/selection/integration (`Platform` seam, no Win32 UI).
-- **Platform**: `src/platform/` Win32 enumeration, `IFileOperation`, clipboard, shell icons/thumbnails, WIC/GDI+, HKCU integration, worker threads.
-- **UI**: `src/ui/` single-source layout (`explorer_layout.cpp`), state/actions/menus (`explorer_app.*`), paint/input/hit-test, Win32 host; theme and metrics centralized.
-- **Tests**: `LightExplorer-tests.exe` 290 checks; flows 17 flows / 504 checks; real preview harness `LightExplorerPreview.exe`; windowless PNG renders + `scripts\make-fixtures.py` for DEV smoke.
-- **DEV**: `LightExplorer-DEV.exe` / `--dev` uses isolated data/AUMID/mutex/class, fails closed if elevated or misconfigured, blocks shell/background side effects.
-- **Docs**: `AGENTS.md` (invariants/hot paths), `SECURITY.md`, `docs/qa-coverage.md`, `docs/pending.md`.
+- **Core:** `src/core/` pure C++17 model, helpers, settings, selection and integration over a `Platform` seam with no Win32 UI.
+- **Platform:** `src/platform/` Win32 enumeration, `IFileOperation`, clipboard, shell icons and thumbnails, WIC/GDI+, HKCU integration and worker threads.
+- **UI:** `src/ui/` single-source layout (`explorer_layout.cpp`), state, actions and menus, paint, input and hit-testing, and the Win32 host; theme and metrics are centralized.
+- **Testing:** `LightExplorer-tests.exe` (290 checks), 17 flow scenarios (504 checks), a real-file preview harness (`LightExplorerPreview.exe`) and windowless PNG renders.
+- **DEV sandbox:** `LightExplorer-DEV.exe` / `--dev` uses isolated data, AUMID, mutex and window class, fails closed if elevated or misconfigured, and blocks shell and background side effects.
+
+</details>
+
+## Notes
+
+- **Compatibility:** Windows 10 22H2 and Windows 11, x64. No runtime and no administrator rights are required to run.
+- **Explorer integration is reversible:** all switches live under `HKCU` and can be turned off from the More menu or with `--explorer-off`. Uninstall restores the Explorer defaults.
+- **Previews depend on the format:** most common image, PDF, Office and text formats are handled directly; some formats rely on installed Windows shell providers.
+- **Updates are opt-in:** nothing is checked or downloaded until you start an update, and the downloaded installer is verified with SHA-256 first.
+- **DEV sandbox:** `LightExplorer-DEV.exe` / `--dev` uses `%LOCALAPPDATA%\LightExplorer-DEV`, fails closed if elevated, and blocks wallpaper and shell integration changes.
+
+## Contributing
+
+Found a bug or have an idea? Open an issue on [LightExplorer issues](https://github.com/LightSuite/LightExplorer/issues).
+
+## License
+
+MIT License. Created by Daniel Khadour. See [LICENSE](LICENSE).
+
+## Acknowledgements
+
+Created and maintained by Daniel Khadour. Built on the native Windows shell APIs and Win32 tooling.

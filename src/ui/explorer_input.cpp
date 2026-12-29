@@ -215,6 +215,8 @@ Hit ExplorerApp::hit_test(int x, int y) const
     }
 
     // Content items (virtualized layout rects, local coordinates).
+    if (rect_has_area(layout_.scrollbar_thumb) && pt_in(layout_.scrollbar_track, x, y))
+        return Hit{ Hit::Kind::VScrollbar, -1 };
     if (rect_has_area(layout_.detail_hscroll_track) && pt_in(layout_.detail_hscroll_track, x, y))
         return Hit{ Hit::Kind::DetailHScroll, -1 };
     const RECT vp = layout_.content_viewport;
@@ -332,6 +334,12 @@ void ExplorerApp::mouse_capture_lost()
         invalidate();
         return;
     }
+    if (scroll_drag_active_) {
+        scroll_drag_active_ = false;
+        hover_ = Hit{};
+        invalidate();
+        return;
+    }
     if (marquee_active_) {
         cancel_marquee();
         return;
@@ -400,6 +408,26 @@ void ExplorerApp::mouse_move(int x, int y)
         if (h.kind != hover_.kind || h.index != hover_.index) {
             hover_ = h;
             invalidate();
+        }
+        return;
+    }
+    if (scroll_drag_active_) {
+        if (tabs_.empty())
+            return;
+        const RECT tr = layout_.scrollbar_track;
+        const RECT th = layout_.scrollbar_thumb;
+        const int track_h = static_cast<int>(tr.bottom - tr.top);
+        const int thumb_h = static_cast<int>(th.bottom - th.top);
+        const int span = track_h - thumb_h;
+        if (span > 0 && scroll_max_ > 0) {
+            const int rel = std::clamp(y - scroll_drag_offset_ - static_cast<int>(tr.top), 0, span);
+            const int want = static_cast<int>(static_cast<long long>(rel) * scroll_max_ / span);
+            TabState& t = tab();
+            if (t.scroll_y != want) {
+                t.scroll_y = std::clamp(want, 0, scroll_max_);
+                relayout();
+                invalidate();
+            }
         }
         return;
     }
@@ -871,6 +899,32 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         invalidate();
         return;
     }
+    if (h.kind == Hit::Kind::VScrollbar && !right) {
+        if (!rect_has_area(layout_.scrollbar_thumb))
+            return;
+        const RECT tr = layout_.scrollbar_track;
+        const RECT th = layout_.scrollbar_thumb;
+        if (pt_in(th, x, y)) {
+            scroll_drag_offset_ = y - static_cast<int>(th.top);
+        } else {
+            const int thumb_h = static_cast<int>(th.bottom - th.top);
+            const int track_h = static_cast<int>(tr.bottom - tr.top);
+            const int span = track_h - thumb_h;
+            if (span > 0 && scroll_max_ > 0) {
+                const int rel = std::clamp(y - thumb_h / 2 - static_cast<int>(tr.top), 0, span);
+                TabState& t = tab();
+                t.scroll_y = std::clamp(static_cast<int>(static_cast<long long>(rel) * scroll_max_ / span),
+                                        0, scroll_max_);
+                relayout();
+                const RECT nth = layout_.scrollbar_thumb;
+                scroll_drag_offset_ = y - static_cast<int>(nth.top);
+            }
+        }
+        pressed_ = Hit{};
+        scroll_drag_active_ = true;
+        invalidate();
+        return;
+    }
     if (h.kind == Hit::Kind::DetailHScroll && !right) {
         const RECT tr = layout_.detail_hscroll_track;
         const RECT th = layout_.detail_hscroll_thumb;
@@ -892,6 +946,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
                 hscroll_drag_offset_ = x - static_cast<int>(nth.left);
             }
         }
+        pressed_ = Hit{};
         hscroll_drag_active_ = true;
         invalidate();
         return;
@@ -971,6 +1026,12 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
     }
     if (settings_active_ || columns_dialog_active_)
         return;
+    if (scroll_drag_active_ && !right) {
+        scroll_drag_active_ = false;
+        hover_ = hit_test(x, y);
+        invalidate();
+        return;
+    }
     if (hscroll_drag_active_ && !right) {
         hscroll_drag_active_ = false;
         hover_ = hit_test(x, y);
@@ -1139,7 +1200,8 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         }
         return true;
     }
-    if (column_resize_active_ || (header_press_active_ && header_drag_active_) || hscroll_drag_active_) {
+    if (column_resize_active_ || (header_press_active_ && header_drag_active_) || hscroll_drag_active_ ||
+        scroll_drag_active_) {
         if (vk == VK_ESCAPE) {
             if (column_resize_active_) {
                 if (core::ColumnPref* pref = column_pref(column_resize_id_))
@@ -1153,6 +1215,7 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
                 header_drop_index_ = -1;
             }
             hscroll_drag_active_ = false;
+            scroll_drag_active_ = false;
             hover_ = Hit{};
             invalidate();
         }
