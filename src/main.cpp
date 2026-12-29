@@ -248,22 +248,57 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         return 1;
     }
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS && !new_window) {
-        if (HWND existing = FindWindowW(identity.window_class, nullptr)) {
-            if (!start_path.empty() && start_path.size() < 32000) {
-                COPYDATASTRUCT cds{};
-                cds.dwData = 0x4C454E41UL;  // 'LENA'
-                cds.cbData = static_cast<DWORD>((start_path.size() + 1) * sizeof(wchar_t));
-                cds.lpData = const_cast<wchar_t*>(start_path.c_str());
-                DWORD_PTR result = 0;
-                SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
-                                    SMTO_ABORTIFHUNG, 1500, &result);
-            }
-            ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
-            SetForegroundWindow(existing);
+        HWND existing = FindWindowW(identity.window_class, nullptr);
+        bool hung = existing && IsHungAppWindow(existing);
+        if (existing && !hung) {
+            DWORD_PTR ping = 0;
+            if (!SendMessageTimeoutW(existing, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 600, &ping))
+                hung = true;
         }
-        CloseHandle(mutex);
-        return 0;
+        if (hung) {
+            // Standard self-healing: replace our own unresponsive instance instead of staying stuck.
+            DWORD pid = 0;
+            GetWindowThreadProcessId(existing, &pid);
+            HANDLE proc = pid ? OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                            FALSE, pid) : nullptr;
+            if (proc) {
+                wchar_t other[MAX_PATH * 2]{};
+                DWORD other_len = static_cast<DWORD>(std::size(other));
+                wchar_t self[MAX_PATH * 2]{};
+                const DWORD self_len = GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
+                const bool same_exe = QueryFullProcessImageNameW(proc, 0, other, &other_len) &&
+                                      self_len > 0 && _wcsicmp(other, self) == 0;
+                if (same_exe) {
+                    TerminateProcess(proc, 1);
+                    WaitForSingleObject(proc, 1500);
+                }
+                CloseHandle(proc);
+            }
+            CloseHandle(mutex);
+            mutex = CreateMutexW(nullptr, FALSE, identity.mutex_name);
+            existing = (mutex && GetLastError() == ERROR_ALREADY_EXISTS)
+                           ? FindWindowW(identity.window_class, nullptr) : nullptr;
+        }
+        if (mutex && GetLastError() == ERROR_ALREADY_EXISTS && !new_window) {
+            if (existing) {
+                if (!start_path.empty() && start_path.size() < 32000) {
+                    COPYDATASTRUCT cds{};
+                    cds.dwData = 0x4C454E41UL;  // 'LENA'
+                    cds.cbData = static_cast<DWORD>((start_path.size() + 1) * sizeof(wchar_t));
+                    cds.lpData = const_cast<wchar_t*>(start_path.c_str());
+                    DWORD_PTR result = 0;
+                    SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                        SMTO_ABORTIFHUNG, 1500, &result);
+                }
+                ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
+                SetForegroundWindow(existing);
+            }
+            CloseHandle(mutex);
+            return 0;
+        }
     }
+    if (!dev_mode)
+        RegisterApplicationRestart(nullptr, 0);
 
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (!text_init()) {
