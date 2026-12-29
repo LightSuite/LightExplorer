@@ -1,6 +1,8 @@
 #include "explorer_app.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 
 #include "core/update.h"
 #include "metrics.h"
@@ -71,13 +73,14 @@ Hit ExplorerApp::hit_test(int x, int y) const
             return Hit{ Hit::Kind::SettingsLink, -1 };
         return Hit{};
     }
-    if (confirm_active_) {
-        if (pt_in(layout_.dialog_close, x, y))
-            return Hit{ Hit::Kind::DialogClose, -1 };
-        if (pt_in(layout_.dialog_delete, x, y))
-            return Hit{ Hit::Kind::DialogDelete, -1 };
-        if (pt_in(layout_.dialog_cancel, x, y))
-            return Hit{ Hit::Kind::DialogCancel, -1 };
+    if (columns_dialog_active_) {
+        if (pt_in(layout_.col_dialog_ok, x, y))
+            return Hit{ Hit::Kind::ColumnDialogOk, -1 };
+        if (pt_in(layout_.col_dialog_cancel, x, y))
+            return Hit{ Hit::Kind::ColumnDialogCancel, -1 };
+        for (size_t i = 0; i < layout_.col_dialog_rows.size(); ++i)
+            if (pt_in(layout_.col_dialog_rows[i], x, y))
+                return Hit{ Hit::Kind::ColumnDialogRow, static_cast<int>(i) };
         return Hit{};
     }
     if (!menus_.empty()) {
@@ -132,14 +135,16 @@ Hit ExplorerApp::hit_test(int x, int y) const
     }
     if (pt_in(layout_.address, x, y)) return Hit{ Hit::Kind::Address, -1 };
 
-    // Command bar.
-    if (pt_in(layout_.btn_new, x, y)) return Hit{ Hit::Kind::CmdNew, -1 };
-    if (pt_in(layout_.btn_cut, x, y)) return Hit{ Hit::Kind::CmdCut, -1 };
-    if (pt_in(layout_.btn_copy, x, y)) return Hit{ Hit::Kind::CmdCopy, -1 };
-    if (pt_in(layout_.btn_paste, x, y)) return Hit{ Hit::Kind::CmdPaste, -1 };
-    if (pt_in(layout_.btn_rename, x, y)) return Hit{ Hit::Kind::CmdRename, -1 };
-    if (pt_in(layout_.btn_share, x, y)) return Hit{ Hit::Kind::CmdShare, -1 };
-    if (pt_in(layout_.btn_delete, x, y)) return Hit{ Hit::Kind::CmdDelete, -1 };
+    // Command bar (disabled actions are not hit-testable: no hover/pressed highlight).
+    if (cmd_new_enabled() && pt_in(layout_.btn_new, x, y)) return Hit{ Hit::Kind::CmdNew, -1 };
+    if (cmd_selection_enabled()) {
+        if (pt_in(layout_.btn_cut, x, y)) return Hit{ Hit::Kind::CmdCut, -1 };
+        if (pt_in(layout_.btn_copy, x, y)) return Hit{ Hit::Kind::CmdCopy, -1 };
+        if (pt_in(layout_.btn_share, x, y)) return Hit{ Hit::Kind::CmdShare, -1 };
+        if (pt_in(layout_.btn_delete, x, y)) return Hit{ Hit::Kind::CmdDelete, -1 };
+    }
+    if (cmd_paste_enabled() && pt_in(layout_.btn_paste, x, y)) return Hit{ Hit::Kind::CmdPaste, -1 };
+    if (cmd_rename_enabled() && pt_in(layout_.btn_rename, x, y)) return Hit{ Hit::Kind::CmdRename, -1 };
     if (layout_.show_image_actions) {
         if (pt_in(layout_.btn_set_bg, x, y)) return Hit{ Hit::Kind::CmdSetBg, -1 };
         if (pt_in(layout_.btn_rotate_left, x, y)) return Hit{ Hit::Kind::CmdRotateLeft, -1 };
@@ -166,10 +171,19 @@ Hit ExplorerApp::hit_test(int x, int y) const
     }
 
     // Content items (virtualized layout rects, local coordinates).
+    if (rect_has_area(layout_.detail_hscroll_track) && pt_in(layout_.detail_hscroll_track, x, y))
+        return Hit{ Hit::Kind::DetailHScroll, -1 };
     const RECT vp = layout_.content_viewport;
     if (pt_in(vp, x, y)) {
         const TabState& t = tab();
         if (t.view == core::ViewMode::Details && pt_in(layout_.details_header, x, y)) {
+            const int hot = S(4);
+            for (size_t i = 0; i < layout_.detail_cols.size(); ++i) {
+                const int edge = layout_.detail_cols[i].rect.right;
+                if (edge >= layout_.details_header.left && edge <= layout_.details_header.right &&
+                    x >= edge - hot && x <= edge + hot)
+                    return Hit{ Hit::Kind::DetailDivider, static_cast<int>(i) };
+            }
             for (size_t i = 0; i < layout_.detail_cols.size(); ++i) {
                 if (pt_in(layout_.detail_cols[i].rect, x, y))
                     return Hit{ Hit::Kind::DetailHeader, static_cast<int>(i) };
@@ -240,6 +254,27 @@ void ExplorerApp::mouse_capture_lost()
         invalidate();
         return;
     }
+    if (column_resize_active_) {
+        column_resize_active_ = false;
+        hover_ = Hit{};
+        platform_.save_settings(current_settings());
+        invalidate();
+        return;
+    }
+    if (header_press_active_) {
+        header_press_active_ = false;
+        header_drag_active_ = false;
+        header_drop_index_ = -1;
+        hover_ = Hit{};
+        invalidate();
+        return;
+    }
+    if (hscroll_drag_active_) {
+        hscroll_drag_active_ = false;
+        hover_ = Hit{};
+        invalidate();
+        return;
+    }
     if (marquee_active_) {
         cancel_marquee();
         return;
@@ -287,11 +322,52 @@ void ExplorerApp::update_marquee_selection()
 void ExplorerApp::mouse_move(int x, int y)
 {
     mouse_ = { x, y };
-    if (settings_active_) {
+    if (settings_active_ || columns_dialog_active_) {
         const Hit h = hit_test(x, y);
         if (h.kind != hover_.kind || h.index != hover_.index) {
             hover_ = h;
             invalidate();
+        }
+        return;
+    }
+    if (hscroll_drag_active_) {
+        const RECT tr = layout_.detail_hscroll_track;
+        const RECT th = layout_.detail_hscroll_thumb;
+        const int track_w = static_cast<int>(tr.right - tr.left);
+        const int thumb_w = static_cast<int>(th.right - th.left);
+        const int span = track_w - thumb_w;
+        if (span > 0 && layout_.detail_h_scroll_max > 0) {
+            const int rel = std::clamp(x - hscroll_drag_offset_ - static_cast<int>(tr.left), 0, span);
+            const int off_px = static_cast<int>(
+                static_cast<long long>(rel) * layout_.detail_h_scroll_max / span);
+            const int want_logic = static_cast<int>(std::lround(off_px * 96.0 / std::max(1, dpi_)));
+            scroll_detail_horizontal(want_logic - detail_h_scroll_);
+        }
+        return;
+    }
+    if (column_resize_active_) {
+        core::ColumnPref* pref = column_pref(column_resize_id_);
+        if (pref) {
+            const int delta = MulDiv(x - column_resize_start_x_, 96, dpi_);
+            const int min_w = core::column_min_width(column_resize_id_);
+            const int want = std::clamp(column_resize_start_width_ + delta, min_w, 1200);
+            if (pref->width != want) {
+                pref->width = want;
+                relayout();
+                invalidate();
+            }
+        }
+        return;
+    }
+    if (header_press_active_) {
+        if (!header_drag_active_ && std::abs(x - header_press_x_) >= S(4))
+            header_drag_active_ = true;
+        if (header_drag_active_) {
+            const int drop = header_drop_index_for_x(x);
+            if (drop != header_drop_index_) {
+                header_drop_index_ = drop;
+                invalidate();
+            }
         }
         return;
     }
@@ -317,8 +393,8 @@ void ExplorerApp::mouse_move(int x, int y)
         if (h.kind == Hit::Kind::MenuItem && h.index >= 0) {
             const MenuItem& it = menus_[0].items[static_cast<size_t>(h.index)];
             if (it.submenu != MenuKind::None && it.enabled) {
-                if (menus_.size() < 2 || menus_[1].kind != it.submenu)
-                    open_submenu(it.submenu);
+                if (menus_.size() < 2 || menus_[1].kind != it.submenu || menus_[1].parent_row != h.index)
+                    open_submenu(it.submenu, false, h.index);
             } else if (menus_.size() > 1) {
                 menus_.pop_back();
                 position_menus();
@@ -361,6 +437,23 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
 {
     mouse_ = { x, y };
     pressed_ = Hit{};
+    if (columns_dialog_active_) {
+        const Hit h = hit_test(x, y);
+        if (h.kind == Hit::Kind::ColumnDialogRow) {
+            const int extra_first = static_cast<int>(core::ColumnId::FolderPath);
+            const int raw = extra_first + h.index;
+            if (raw >= 0 && raw < static_cast<int>(core::ColumnId::Count) &&
+                raw < static_cast<int>(columns_pending_.size())) {
+                columns_pending_[static_cast<size_t>(raw)] = columns_pending_[static_cast<size_t>(raw)] ? 0 : 1;
+                invalidate();
+            }
+        } else if (h.kind == Hit::Kind::ColumnDialogOk) {
+            apply_columns_dialog();
+        } else if (h.kind == Hit::Kind::ColumnDialogCancel) {
+            close_columns_dialog();
+        }
+        return;
+    }
     if (settings_active_) {
         const Hit h = hit_test(x, y);
         if (h.kind == Hit::Kind::SettingsClose) {
@@ -377,19 +470,6 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             settings_focus_ = 1;
             invalidate();
             platform_.open_url(core::kUpdateRepoUrl);
-        }
-        return;
-    }
-    if (confirm_active_) {
-        const Hit h = hit_test(x, y);
-        if (h.kind == Hit::Kind::DialogDelete) {
-            dialog_focus_ = 0;
-            confirm_delete();
-        } else if (h.kind == Hit::Kind::DialogCancel) {
-            dialog_focus_ = 1;
-            cancel_dialog();
-        } else if (h.kind == Hit::Kind::DialogClose) {
-            cancel_dialog();
         }
         return;
     }
@@ -414,11 +494,11 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             if (item.submenu != MenuKind::None) {
                 // Hover may already have opened this submenu; a click keeps it open.
                 if (menus_.size() < 2 || menus_[1].kind != item.submenu)
-                    open_submenu(item.submenu);
+                    open_submenu(item.submenu, false, h.index);
                 return;
             }
             close_menus();
-            execute_command(item.command);
+            execute_command(item.command, item.data);
             return;
         }
         if (h.kind == Hit::Kind::SubMenuItem && h.index >= 0 && menus_.size() > 1 &&
@@ -427,7 +507,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             if (!item.enabled)
                 return;
             close_menus();
-            execute_command(item.command);
+            execute_command(item.command, item.data);
             return;
         }
         close_menus();
@@ -444,6 +524,11 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             relayout();
         }
         const Hit h = hit_test(x, y);
+        if ((h.kind == Hit::Kind::DetailHeader || h.kind == Hit::Kind::DetailDivider) &&
+            !tabs_.empty() && tab().view == core::ViewMode::Details) {
+            open_header_column_menu(h.index, POINT{ x, y });
+            return;
+        }
         if (h.kind == Hit::Kind::Item && h.index >= 0) {
             if (tab().selected[static_cast<size_t>(h.index)] == 0 || ctrl)
                 select_arrangement_item(h.index, ctrl, false);
@@ -490,6 +575,58 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         h = hit_test(x, y);
     }
     hover_ = h;
+
+    // Details-view column header: divider drag resizes (double-click auto-fits), label press
+    // starts a drag-reorder and still activates sort on click release.
+    if (h.kind == Hit::Kind::DetailDivider && h.index >= 0 &&
+        h.index < static_cast<int>(layout_.detail_cols.size())) {
+        if (double_click) {
+            auto_fit_column(layout_.detail_cols[static_cast<size_t>(h.index)].id);
+            return;
+        }
+        const core::ColumnId col_id = layout_.detail_cols[static_cast<size_t>(h.index)].id;
+        column_resize_active_ = true;
+        column_resize_id_ = col_id;
+        column_resize_start_x_ = x;
+        column_resize_start_width_ = column_width(col_id);
+        invalidate();
+        return;
+    }
+    if (h.kind == Hit::Kind::DetailHeader && h.index >= 0) {
+        header_press_active_ = true;
+        header_drag_id_ = layout_.detail_cols[static_cast<size_t>(h.index)].id;
+        header_press_x_ = x;
+        header_drag_active_ = false;
+        header_drop_index_ = -1;
+        hover_ = h;
+        invalidate();
+        return;
+    }
+    if (h.kind == Hit::Kind::DetailHScroll && !right) {
+        const RECT tr = layout_.detail_hscroll_track;
+        const RECT th = layout_.detail_hscroll_thumb;
+        if (!rect_has_area(th))
+            return;
+        if (pt_in(th, x, y)) {
+            hscroll_drag_offset_ = x - static_cast<int>(th.left);
+        } else {
+            const int thumb_w = static_cast<int>(th.right - th.left);
+            const int track_w = static_cast<int>(tr.right - tr.left);
+            const int span = track_w - thumb_w;
+            if (span > 0 && layout_.detail_h_scroll_max > 0) {
+                const int rel = std::clamp(x - thumb_w / 2 - static_cast<int>(tr.left), 0, span);
+                const int off_px = static_cast<int>(
+                    static_cast<long long>(rel) * layout_.detail_h_scroll_max / span);
+                const int want_logic = static_cast<int>(std::lround(off_px * 96.0 / std::max(1, dpi_)));
+                scroll_detail_horizontal(want_logic - detail_h_scroll_);
+                const RECT nth = layout_.detail_hscroll_thumb;
+                hscroll_drag_offset_ = x - static_cast<int>(nth.left);
+            }
+        }
+        hscroll_drag_active_ = true;
+        invalidate();
+        return;
+    }
 
     // Navigation pane divider: drag resizes live; double-click resets to the 222 px default.
     if (h.kind == Hit::Kind::NavDivider) {
@@ -554,8 +691,45 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
 
 void ExplorerApp::mouse_up(int x, int y, bool right)
 {
-    if (settings_active_)
+    if (settings_active_ || columns_dialog_active_)
         return;
+    if (hscroll_drag_active_ && !right) {
+        hscroll_drag_active_ = false;
+        hover_ = hit_test(x, y);
+        invalidate();
+        return;
+    }
+    if (header_press_active_ && !right) {
+        const core::ColumnId col_id = header_drag_id_;
+        const bool drag = header_drag_active_;
+        const int drop = header_drop_index_;
+        header_press_active_ = false;
+        header_drag_active_ = false;
+        header_drop_index_ = -1;
+        hover_ = hit_test(x, y);
+        if (drag) {
+            move_column(col_id, drop);
+        } else {
+            int visible_index = -1;
+            for (size_t i = 0; i < layout_.detail_cols.size(); ++i) {
+                if (layout_.detail_cols[i].id == col_id) {
+                    visible_index = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (visible_index >= 0)
+                activate_hit(Hit{ Hit::Kind::DetailHeader, visible_index }, false, false, false);
+        }
+        invalidate();
+        return;
+    }
+    if (column_resize_active_ && !right) {
+        column_resize_active_ = false;
+        hover_ = hit_test(x, y);
+        platform_.save_settings(current_settings());  // persist the column width once on release
+        invalidate();
+        return;
+    }
     if (nav_resize_active_ && !right) {
         nav_resize_active_ = false;
         hover_ = hit_test(x, y);
@@ -593,10 +767,15 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
     invalidate();
 }
 
-void ExplorerApp::mouse_wheel(int delta)
+void ExplorerApp::mouse_wheel(int delta, bool horizontal)
 {
-    if (delta == 0 || confirm_active_ || settings_active_)
+    if (delta == 0 || settings_active_ || columns_dialog_active_)
         return;
+    if (horizontal) {
+        if (!tabs_.empty() && tab().view == core::ViewMode::Details && menus_.empty())
+            scroll_detail_horizontal(delta < 0 ? S(kHScrollStep) : -S(kHScrollStep));
+        return;
+    }
     if (!menus_.empty()) {
         Menu& m = menus_.back();
         if (m.scrollable) {
@@ -635,6 +814,13 @@ void ExplorerApp::mouse_wheel(int delta)
 
 bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
 {
+    if (columns_dialog_active_) {
+        if (vk == VK_ESCAPE)
+            close_columns_dialog();
+        else if (vk == VK_RETURN || vk == VK_SPACE)
+            apply_columns_dialog();
+        return true;
+    }
     if (settings_active_) {
         if (vk == VK_ESCAPE) {
             close_settings();
@@ -649,16 +835,20 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         }
         return true;
     }
-    if (confirm_active_) {
+    if (column_resize_active_ || (header_press_active_ && header_drag_active_) || hscroll_drag_active_) {
         if (vk == VK_ESCAPE) {
-            cancel_dialog();
-        } else if (vk == VK_RETURN || vk == VK_SPACE) {
-            if (dialog_focus_ == 0)
-                confirm_delete();
-            else
-                cancel_dialog();
-        } else if (vk == VK_TAB || vk == VK_LEFT || vk == VK_RIGHT) {
-            dialog_focus_ = dialog_focus_ == 0 ? 1 : 0;
+            if (column_resize_active_) {
+                if (core::ColumnPref* pref = column_pref(column_resize_id_))
+                    pref->width = column_resize_start_width_;
+                column_resize_active_ = false;
+                relayout();
+            }
+            if (header_press_active_) {
+                header_press_active_ = false;
+                header_drag_active_ = false;
+                header_drop_index_ = -1;
+            }
+            hscroll_drag_active_ = false;
             hover_ = Hit{};
             invalidate();
         }
@@ -696,7 +886,7 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
                 static_cast<size_t>(hover_.index) < menus_[0].items.size()) {
                 const MenuItem& it = menus_[0].items[static_cast<size_t>(hover_.index)];
                 if (it.enabled && it.submenu != MenuKind::None)
-                    open_submenu(it.submenu, true);
+                    open_submenu(it.submenu, true, hover_.index);
             }
             return true;
         }
@@ -801,7 +991,7 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
 
 void ExplorerApp::char_input(wchar_t ch)
 {
-    if (confirm_active_ || settings_active_ || !menus_.empty())
+    if (settings_active_ || columns_dialog_active_ || !menus_.empty())
         return;
     if (rename_active_) {
         if (ch == L'\b') {
@@ -1007,7 +1197,10 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
         return;
     case Hit::Kind::DetailHeader:
         if (h.index >= 0 && static_cast<size_t>(h.index) < layout_.detail_cols.size()) {
-            const core::SortField field = layout_.detail_cols[static_cast<size_t>(h.index)].field;
+            const DetailCol& col = layout_.detail_cols[static_cast<size_t>(h.index)];
+            if (!col.sortable)
+                return;
+            const core::SortField field = col.field;
             if (t.sort == field) {
                 set_sort_dir(t.dir == core::SortDirection::Ascending ? core::SortDirection::Descending
                                                                      : core::SortDirection::Ascending);

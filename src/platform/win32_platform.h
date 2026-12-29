@@ -18,16 +18,13 @@ class Win32Platform : public core::Platform {
 public:
     using Dispatch = std::function<void(std::function<void()>)>;
     Win32Platform(bool dev, Dispatch dispatch);
+    ~Win32Platform() override;
 
     // False when DEV mode could not prove its isolated data directory; the host aborts.
     bool paths_valid() const { return paths_valid_; }
     const std::wstring& data_dir() const { return data_dir_; }
     // Owner window for modal shell UI (IContextMenu popups) on the UI thread.
     void set_owner_window(void* hwnd) { owner_ = hwnd; }
-    // Routes WM_DRAWITEM / WM_MEASUREITEM / WM_MENUCHAR / WM_INITMENUPOPUP to the active
-    // classic shell menu (IContextMenu2) while its popup is open. Returns true if handled.
-    bool handle_menu_message(unsigned int msg, unsigned long long wparam, long long lparam,
-                             long long* result);
 
     bool is_dev() const override { return dev_; }
     core::AppIdentity identity() const override { return id_; }
@@ -66,7 +63,6 @@ public:
     core::OpResult undo_delete() override;
     core::OpResult copy_items(const std::vector<std::wstring>& paths, const std::wstring& dest_dir,
                               bool move) override;
-    bool platform_handles_delete_confirmation() const override;
     void show_error_dialog(const std::wstring& title, const std::wstring& message) override;
 
     bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) override;
@@ -81,9 +77,10 @@ public:
     void open_new_window(const std::wstring& path) override;
     void open_folder_options() override;
     void add_network_location() override;
-    bool show_classic_context_menu(const std::vector<std::wstring>& paths,
-                                   const std::wstring& folder_path, int screen_x,
-                                   int screen_y) override;
+    bool enumerate_shell_context_menu(const std::vector<std::wstring>& paths,
+                                      const std::wstring& folder_path,
+                                      std::vector<core::ShellMenuEntry>& out) override;
+    bool invoke_shell_context_menu_command(uint32_t command_id) override;
     void open_in_notepad(const std::wstring& path) override;
     void open_url(const std::wstring& url) override;
 
@@ -127,7 +124,7 @@ private:
     std::vector<std::wstring> last_delete_paths_;
     bool last_delete_undoable_ = false;
     void* owner_ = nullptr;
-    void* active_menu_ = nullptr;  // IContextMenu2* during the classic popup, else null
+    void* shell_menu_ = nullptr;  // live IContextMenu* enumerated for the open context menu
     std::shared_ptr<UpdateDownloadInfo> update_info_;
     std::shared_ptr<std::wstring> downloaded_update_;
     std::shared_ptr<std::atomic<bool>> download_cancel_;

@@ -52,7 +52,6 @@ public:
     core::OpResult undo_delete() override;
     core::OpResult copy_items(const std::vector<std::wstring>& paths, const std::wstring& dest_dir,
                               bool move) override;
-    bool platform_handles_delete_confirmation() const override { return native_delete_confirmation; }
     void show_error_dialog(const std::wstring& title, const std::wstring& message) override;
 
     bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) override;
@@ -67,9 +66,10 @@ public:
     void open_new_window(const std::wstring& path) override;
     void open_folder_options() override;
     void add_network_location() override;
-    bool show_classic_context_menu(const std::vector<std::wstring>& paths,
-                                   const std::wstring& folder_path, int screen_x,
-                                   int screen_y) override;
+    bool enumerate_shell_context_menu(const std::vector<std::wstring>& paths,
+                                      const std::wstring& folder_path,
+                                      std::vector<core::ShellMenuEntry>& out) override;
+    bool invoke_shell_context_menu_command(uint32_t command_id) override;
     void open_in_notepad(const std::wstring& path) override;
     void open_url(const std::wstring& url) override;
     void check_for_updates(std::function<void(core::UpdateCheckResult)> done) override;
@@ -136,10 +136,15 @@ public:
     bool default_manager = false;
     bool fail_integration = false;
     bool have_settings = false;
-    bool invoke_shell_menu = false;  // when true, the fake reports a classic verb was invoked
-    // Deterministic delete-confirmation seam: false keeps the in-app confirm model in the
-    // harness; true makes the app call delete_items directly like the Win32 IFileOperation path.
-    bool native_delete_confirmation = false;
+    // Real-shell context menu seam: when enabled, the UI renders shell_context_menu_entries
+    // instead of built-in fallback items and leaf clicks invoke through the command id.
+    bool shell_context_menu_enabled = false;
+    std::vector<core::ShellMenuEntry> shell_context_menu_entries;
+    std::vector<uint32_t> shell_context_menu_invoked;
+    // Deterministic delete seam: the app always calls delete_items directly (production shows
+    // only the native IFileOperation dialog); tests can emulate a canceled shell operation.
+    bool cancel_next_delete = false;
+    int delete_calls = 0;
     bool fail_copy = false;    // copy/move returns a sample OS error (error-dialog coverage)
     bool fail_delete = false;  // delete returns a sample OS error (error-dialog coverage)
     bool fail_extract = false;

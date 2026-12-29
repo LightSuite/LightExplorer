@@ -1,6 +1,7 @@
 #include "explorer_app.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cwctype>
 
 #include "app_version.h"
@@ -34,6 +35,7 @@ bool ExplorerApp::selection_inactive() const
 void ExplorerApp::initialize()
 {
     core::Settings s = platform_.load_settings();
+    core::settings_clamp(s);
     window_x_ = s.window_x;
     window_y_ = s.window_y;
     window_w_ = s.window_w;
@@ -51,6 +53,16 @@ void ExplorerApp::initialize()
     details_pane_ = s.details_pane && !preview_pane_;
     nav_width_ = std::clamp(s.nav_pane_width, kNavMinW, kNavMaxW);
     pane_width_ = std::clamp(s.pane_width, 220, 640);
+    columns_ = s.columns;
+    columns_dialog_active_ = false;
+    columns_pending_.clear();
+    column_resize_active_ = false;
+    header_press_active_ = false;
+    header_drag_active_ = false;
+    detail_h_scroll_ = 0;
+    hscroll_drag_active_ = false;
+    shell_menu_active_ = false;
+    shell_entries_.clear();
 
     pinned_.clear();
     if (!s.pinned.empty()) {
@@ -209,6 +221,7 @@ core::Settings ExplorerApp::current_settings() const
     s.theme_mode = theme_mode_;
     s.pinned = pinned_;
     s.active_tab = active_;
+    s.columns = columns_;
     if (!tabs_.empty()) {
         const TabState& t = tab();
         s.view_mode = static_cast<int>(t.view);
@@ -1000,12 +1013,9 @@ void ExplorerApp::request_delete(bool permanent)
         return;
     const auto entries = selected_entries();
     std::vector<std::wstring> paths;
-    std::vector<core::FileEntry> items;
     for (const auto* e : entries) {
-        if (!e->is_drive) {
+        if (!e->is_drive)
             paths.push_back(e->path);
-            items.push_back(*e);
-        }
     }
     if (paths.empty())
         return;
@@ -1013,70 +1023,8 @@ void ExplorerApp::request_delete(bool permanent)
     cancel_rename();
     path_edit_active_ = false;
     search_focus_ = false;
-    if (platform_.platform_handles_delete_confirmation()) {
-        // Production: Windows shows its own native Win11 IFileOperation confirmation dialog
-        // (title, recycle/warning icon, item icon/name/type/size, Yes/No). No in-app prompt.
-        hover_ = Hit{};
-        perform_delete(paths, permanent);
-        return;
-    }
-    confirm_paths_ = std::move(paths);
-    confirm_permanent_ = permanent;
-    const size_t count = items.size();
-    const bool single = count == 1;
-    const bool is_dir = single && items[0].is_dir;
-    confirm_title_ = single ? (is_dir ? L"Delete Folder" : L"Delete File") : L"Delete Multiple Items";
-    if (permanent) {
-        confirm_message_ =
-            single ? (is_dir ? L"Are you sure you want to permanently delete this folder?"
-                             : L"Are you sure you want to permanently delete this file?")
-                   : L"Are you sure you want to permanently delete these " + std::to_wstring(count) + L" items?";
-    } else {
-        confirm_message_ =
-            single ? (is_dir ? L"Are you sure you want to move this folder to the Recycle Bin?"
-                             : L"Are you sure you want to move this file to the Recycle Bin?")
-                   : L"Are you sure you want to move these " + std::to_wstring(count) + L" items to the Recycle Bin?";
-    }
-    confirm_icon_entry_ = items[0];
-    confirm_has_entry_ = true;
-    if (single) {
-        confirm_name_ = items[0].name;
-        const std::wstring type = items[0].type_name.empty()
-                                      ? core::type_name_for(items[0].name, items[0].is_dir)
-                                      : items[0].type_name;
-        confirm_type_line_ = L"Item type: " + type;
-        confirm_size_line_ = items[0].is_dir ? std::wstring() : L"Size: " + core::format_size(items[0].size);
-    } else {
-        confirm_name_ = std::to_wstring(count) + L" items";
-        confirm_type_line_.clear();
-        uint64_t total = 0;
-        for (const auto& it : items)
-            if (!it.is_dir)
-                total += it.size;
-        confirm_size_line_ = L"Total size: " + core::format_size(total);
-    }
-    dialog_focus_ = 0;
-    hover_ = Hit{};
-    confirm_active_ = true;
-    layout_dialog();
-    invalidate();
-}
-
-void ExplorerApp::confirm_delete()
-{
-    if (!confirm_active_)
-        return;
-    const std::vector<std::wstring> paths = confirm_paths_;
-    const bool permanent = confirm_permanent_;
-    confirm_active_ = false;
-    confirm_paths_.clear();
-    confirm_title_.clear();
-    confirm_message_.clear();
-    confirm_name_.clear();
-    confirm_type_line_.clear();
-    confirm_size_line_.clear();
-    confirm_has_entry_ = false;
-    dialog_focus_ = 0;
+    // Production: Windows shows the single native Win11 IFileOperation confirmation dialog
+    // (no in-app confirmation step/overlay).
     hover_ = Hit{};
     perform_delete(paths, permanent);
 }
@@ -1099,23 +1047,6 @@ void ExplorerApp::perform_delete(const std::vector<std::wstring>& paths, bool pe
         load_tab(active_);
     }
     relayout();
-    invalidate();
-}
-
-void ExplorerApp::cancel_dialog()
-{
-    if (!confirm_active_)
-        return;
-    confirm_active_ = false;
-    confirm_paths_.clear();
-    confirm_title_.clear();
-    confirm_message_.clear();
-    confirm_name_.clear();
-    confirm_type_line_.clear();
-    confirm_size_line_.clear();
-    dialog_focus_ = 0;
-    hover_ = Hit{};
-    layout_dialog();
     invalidate();
 }
 
@@ -1378,7 +1309,7 @@ void ExplorerApp::cmd_extract_selected()
     if (tabs_.empty() || core::is_this_pc(tab().path))
         return;
     const auto entries = selected_entries();
-    if (entries.size() != 1 || entries[0]->is_dir || core::extension_lower(entries[0]->name) != L".zip")
+    if (entries.size() != 1 || entries[0]->is_dir || !core::is_archive_file(entries[0]->name))
         return;
     const std::wstring zip_path = entries[0]->path;
     std::wstring base = core::strip_extension(entries[0]->name);
@@ -1403,7 +1334,7 @@ void ExplorerApp::cmd_extract_here()
     if (tabs_.empty() || core::is_this_pc(tab().path))
         return;
     const auto entries = selected_entries();
-    if (entries.size() != 1 || entries[0]->is_dir || core::extension_lower(entries[0]->name) != L".zip")
+    if (entries.size() != 1 || entries[0]->is_dir || !core::is_archive_file(entries[0]->name))
         return;
     const core::OpResult r = platform_.extract_archive(entries[0]->path, tab().path);
     if (r.ok) {
@@ -1452,21 +1383,33 @@ void ExplorerApp::cmd_send_to(core::KnownFolder folder)
     }
 }
 
-void ExplorerApp::cmd_show_more_options()
+void ExplorerApp::refresh_shell_context_menu()
 {
+    shell_menu_active_ = false;
+    shell_entries_.clear();
+    shell_menu_paths_.clear();
+    shell_menu_folder_.clear();
     if (tabs_.empty())
         return;
-    POINT screen = context_anchor_;
-    if (client_to_screen_)
-        screen = client_to_screen_(screen);
-    std::vector<std::wstring> paths;
     for (const auto* e : selected_entries()) {
         if (!e->is_drive)
-            paths.push_back(e->path);
+            shell_menu_paths_.push_back(e->path);
     }
-    const std::wstring folder = core::is_this_pc(tab().path) ? std::wstring() : tab().path;
-    if (platform_.show_classic_context_menu(paths, folder, screen.x, screen.y))
-        refresh_with_selection();
+    shell_menu_folder_ = core::is_this_pc(tab().path) ? std::wstring() : tab().path;
+    std::vector<core::ShellMenuEntry> entries;
+    if (!platform_.enumerate_shell_context_menu(shell_menu_paths_, shell_menu_folder_, entries))
+        return;
+    bool has_item = false;
+    for (const auto& e : entries) {
+        if (!e.separator) {
+            has_item = true;
+            break;
+        }
+    }
+    if (!has_item)
+        return;
+    shell_entries_ = std::move(entries);
+    shell_menu_active_ = true;
 }
 
 void ExplorerApp::add_pinned_path(const std::wstring& path)
@@ -1756,6 +1699,8 @@ void ExplorerApp::open_menu(MenuKind kind, POINT anchor, bool from_context)
     m.from_context = from_context;
     if (from_context)
         context_anchor_ = anchor;
+    if (kind == MenuKind::Context)
+        refresh_shell_context_menu();
     m.items = build_menu_items(kind);
     // Native-feeling open: dropdowns slide up from the anchor, context menus fade/scale
     // from the cursor position (~150 ms ease-out).
@@ -1778,7 +1723,7 @@ void ExplorerApp::open_menu(MenuKind kind, POINT anchor, bool from_context)
     invalidate();
 }
 
-void ExplorerApp::open_submenu(MenuKind kind, bool focus_first)
+void ExplorerApp::open_submenu(MenuKind kind, bool focus_first, int parent_row)
 {
     if (kind == MenuKind::None) {
         if (menus_.size() > 1) {
@@ -1795,12 +1740,21 @@ void ExplorerApp::open_submenu(MenuKind kind, bool focus_first)
         return;
     const MenuItem* parent_item = nullptr;
     int parent_index = -1;
-    for (size_t i = 0; i < menus_[0].items.size(); ++i) {
-        const auto& it = menus_[0].items[i];
+    if (parent_row >= 0 && static_cast<size_t>(parent_row) < menus_[0].items.size()) {
+        const auto& it = menus_[0].items[static_cast<size_t>(parent_row)];
         if (it.kind == MenuItem::Kind::Item && it.submenu == kind) {
             parent_item = &it;
-            parent_index = static_cast<int>(i);
-            break;
+            parent_index = parent_row;
+        }
+    }
+    if (!parent_item) {
+        for (size_t i = 0; i < menus_[0].items.size(); ++i) {
+            const auto& it = menus_[0].items[i];
+            if (it.kind == MenuItem::Kind::Item && it.submenu == kind) {
+                parent_item = &it;
+                parent_index = static_cast<int>(i);
+                break;
+            }
         }
     }
     if (!parent_item)
@@ -1811,7 +1765,10 @@ void ExplorerApp::open_submenu(MenuKind kind, bool focus_first)
     // position_menus() computes the final Win11 placement (right of the parent row, aligned to
     // its top, flipped left when needed, clamped vertically); the anchor is only a fallback.
     sub.anchor = { static_cast<int>(menus_[0].rect.right) - S(2), static_cast<int>(parent_item->rect.top) };
-    sub.items = build_menu_items(kind);
+    if (!parent_item->children.empty())
+        sub.items = parent_item->children;
+    else
+        sub.items = build_menu_items(kind);
     sub.animating = true;
     sub.anim_start_ms = menu_clock_now();
     sub.anim_duration_ms = kMenuOpenMs;
@@ -1915,11 +1872,11 @@ bool ExplorerApp::menu_activate_hover()
         if (!item.enabled || item.kind != MenuItem::Kind::Item)
             return true;
         if (item.submenu != MenuKind::None) {
-            open_submenu(item.submenu, true);
+            open_submenu(item.submenu, true, hover_.index);
             return true;
         }
         close_menus();
-        execute_command(item.command);
+        execute_command(item.command, item.data);
         return true;
     }
     if (hover_.kind == Hit::Kind::MenuItem && hover_.index >= 0 &&
@@ -1928,11 +1885,11 @@ bool ExplorerApp::menu_activate_hover()
         if (!item.enabled || item.kind != MenuItem::Kind::Item)
             return true;
         if (item.submenu != MenuKind::None) {
-            open_submenu(item.submenu, true);
+            open_submenu(item.submenu, true, hover_.index);
             return true;
         }
         close_menus();
-        execute_command(item.command);
+        execute_command(item.command, item.data);
         return true;
     }
     return true;
@@ -2090,6 +2047,63 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         break;
     }
     case MenuKind::Context: {
+        // Real shell IContextMenu entries (enumerated by the platform) render in our classic
+        // metrics popup; fall back to built-in items when enumeration fails / DEV / harness.
+        if (shell_menu_active_ && !shell_entries_.empty()) {
+            std::function<void(std::vector<MenuItem>&, const std::vector<core::ShellMenuEntry>&, int)> convert;
+            convert = [&](std::vector<MenuItem>& dst, const std::vector<core::ShellMenuEntry>& list, int depth) {
+                int count = 0;
+                for (const auto& e : list) {
+                    if (++count > 200 || dst.size() >= 200)
+                        break;
+                    if (e.separator) {
+                        MenuItem it;
+                        it.kind = MenuItem::Kind::Separator;
+                        dst.push_back(std::move(it));
+                        continue;
+                    }
+                    if (!e.submenu.empty() && depth >= 1) {
+                        convert(dst, e.submenu, depth + 1);  // flatten deeper nesting safely
+                        continue;
+                    }
+                    MenuItem it;
+                    it.kind = MenuItem::Kind::Item;
+                    for (size_t c = 0; c < e.label.size(); ++c) {
+                        if (e.label[c] == L'&') {
+                            if (c + 1 < e.label.size() && e.label[c + 1] == L'&') {
+                                it.label.push_back(L'&');
+                                ++c;
+                            }
+                            continue;
+                        }
+                        it.label.push_back(e.label[c]);
+                    }
+                    it.shortcut = e.shortcut;
+                    it.enabled = e.enabled;
+                    it.checked = e.checked;
+                    it.radio = e.radio;
+                    it.shell_icon_w = e.icon_w;
+                    it.shell_icon_h = e.icon_h;
+                    it.shell_icon_bgra = e.icon_bgra;
+                    if (!e.submenu.empty()) {
+                        it.submenu = MenuKind::ShellSub;
+                        convert(it.children, e.submenu, depth + 1);
+                    } else {
+                        it.command = Command::CtxShellCommand;
+                        it.data = static_cast<int>(e.command_id);
+                    }
+                    dst.push_back(std::move(it));
+                }
+            };
+            convert(items, shell_entries_, 0);
+            while (!items.empty() && items.front().kind == MenuItem::Kind::Separator)
+                items.erase(items.begin());
+            while (!items.empty() && items.back().kind == MenuItem::Kind::Separator)
+                items.pop_back();
+            if (!items.empty())
+                break;
+            items.clear();
+        }
         const auto entries = selected_entries();
         if (entries.empty()) {
             // Win11 modern background context menu: text-only rows with accent submenu
@@ -2116,27 +2130,24 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
             add(L"Add a network location", Command::CtxAddNetworkLocation);
             add_sep();
             add(L"Properties", Command::CtxProperties, IconId::None, false, false, !this_pc);
-            add(L"Show more options", Command::CtxShowMoreOptions, IconId::None, false, false,
-                !platform_.is_dev());
             break;
         }
-        // Win11 modern file/folder context menu: bold Open first, contextual type-specific
-        // verbs, then the reference groups (Copy as path / Share / Send to, Cut / Copy,
-        // Create shortcut, Delete / Rename, Properties, Show more options for classic shell
-        // extension verbs through IContextMenu).
+        // Built-in fallback file/folder context menu (used only when real shell IContextMenu
+        // enumeration is unavailable / DEV / harness): bold Open first, contextual type-specific
+        // verbs, then Copy as path / Share / Send to, Cut / Copy, Create shortcut, Delete /
+        // Rename, Properties. No "Show more options" wrapper.
         const bool single = entries.size() == 1;
         const core::FileEntry* e = entries[0];
         const bool is_dir = single && e->is_dir;
         const bool is_drive = single && e->is_drive;
         const bool is_image = single && e->is_image && !e->is_dir;
-        const bool is_zip = single && !e->is_dir && core::extension_lower(e->name) == L".zip";
+        const bool is_zip = single && !e->is_dir && core::is_archive_file(e->name);
         const bool is_exe = single && !e->is_dir && core::extension_lower(e->name) == L".exe";
         const bool is_text = single && !e->is_dir && (e->is_text || core::is_text_file(e->name));
         const bool any_path = std::any_of(entries.begin(), entries.end(),
                                           [](const core::FileEntry* x) { return !x->is_drive; });
         const bool can_modify = any_path && !is_drive;
         const bool can_run_elevated = is_exe && !platform_.is_dev();
-        const bool more_options_enabled = !platform_.is_dev();
 
         add(L"Open", Command::CtxOpen, IconId::None, false, false, true, true);
         if (is_dir) {
@@ -2175,8 +2186,6 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         add(L"Rename", Command::CtxRename, IconId::None, false, false, single && can_modify);
         add_sep();
         add(L"Properties", Command::CtxProperties, IconId::None, false, false, single);
-        add(L"Show more options", Command::CtxShowMoreOptions, IconId::None, false, false,
-            more_options_enabled);
         break;
     }
     case MenuKind::OpenWithSub:
@@ -2192,13 +2201,31 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         add(L"Compressed (zipped) folder", Command::CtxSendZip, IconId::None, false, false, can_send);
         break;
     }
+    case MenuKind::ColumnHeader: {
+        add(L"Size Column to Fit", Command::ColumnSizeToFit);
+        add(L"Size All Columns to Fit", Command::ColumnSizeAllToFit);
+        add(L"Default (fit all columns)", Command::ColumnDefaultFit);
+        add_sep();
+        const int main_last = static_cast<int>(core::ColumnId::Title);
+        for (const core::ColumnPref& pref : columns_) {
+            if (pref.id < 0 || pref.id > main_last)
+                continue;
+            const core::ColumnId id = static_cast<core::ColumnId>(pref.id);
+            const bool is_name = id == core::ColumnId::Name;
+            add(core::column_label(id), Command::ColumnToggle, IconId::None, pref.visible, false, !is_name);
+            items.back().data = pref.id;
+        }
+        add_sep();
+        add(L"More\u2026", Command::ColumnMore);
+        break;
+    }
     default:
         break;
     }
     return items;
 }
 
-void ExplorerApp::execute_command(Command command)
+void ExplorerApp::execute_command(Command command, int data)
 {
     switch (command) {
     case Command::ViewExtraLarge: set_view(core::ViewMode::ExtraLarge); break;
@@ -2333,10 +2360,306 @@ void ExplorerApp::execute_command(Command command)
     case Command::CtxSendDesktop: cmd_send_to(core::KnownFolder::Desktop); break;
     case Command::CtxSendDocuments: cmd_send_to(core::KnownFolder::Documents); break;
     case Command::CtxSendZip: cmd_compress_selected(); break;
-    case Command::CtxShowMoreOptions: cmd_show_more_options(); break;
     case Command::MoreSettings: open_settings(); break;
+    case Command::ColumnSizeToFit: auto_fit_column(column_menu_target_); break;
+    case Command::ColumnSizeAllToFit: auto_fit_all_columns(); break;
+    case Command::ColumnDefaultFit: reset_default_columns(); break;
+    case Command::ColumnToggle:
+        if (data >= 0 && data < static_cast<int>(core::ColumnId::Count))
+            toggle_column(static_cast<core::ColumnId>(data));
+        break;
+    case Command::ColumnMore: open_columns_dialog(); break;
+    case Command::CtxShellCommand:
+        if (data >= 0 && platform_.invoke_shell_context_menu_command(static_cast<uint32_t>(data)))
+            refresh_with_selection();
+        break;
     default: break;
     }
+}
+
+// ---- Details-view columns (resize / reorder / header menu / More columns) ----
+
+std::wstring ExplorerApp::column_value(const core::FileEntry& entry, core::ColumnId id) const
+{
+    switch (id) {
+    case core::ColumnId::DateModified:
+        return entry.mtime ? core::format_filetime(entry.mtime) : std::wstring(L"\u2014");
+    case core::ColumnId::Type:
+        return entry.type_name.empty() ? std::wstring(L"\u2014") : entry.type_name;
+    case core::ColumnId::Size:
+        return entry.is_dir ? std::wstring() : core::format_size(entry.size);
+    case core::ColumnId::DateCreated:
+        return entry.ctime ? core::format_filetime(entry.ctime) : std::wstring(L"\u2014");
+    case core::ColumnId::Authors:
+    case core::ColumnId::Categories:
+    case core::ColumnId::Tags:
+    case core::ColumnId::Title:
+        // Shell property-store metadata is not loaded on the paint thread; show an honest
+        // placeholder instead of fabricated values.
+        return L"\u2014";
+    case core::ColumnId::FolderPath: {
+        const std::wstring parent = core::parent_path(entry.path);
+        return parent.empty() ? std::wstring(L"\u2014") : parent;
+    }
+    case core::ColumnId::FileExtension: {
+        const std::wstring ext = core::extension_lower(entry.name);
+        return ext.empty() ? std::wstring(L"\u2014") : ext;
+    }
+    case core::ColumnId::Attributes: {
+        if (entry.attrs == 0)
+            return L"\u2014";
+        std::wstring text;
+        auto add_flag = [&](DWORD flag, const wchar_t* label) {
+            if ((entry.attrs & flag) != 0) {
+                if (!text.empty())
+                    text += L", ";
+                text += label;
+            }
+        };
+        add_flag(FILE_ATTRIBUTE_READONLY, L"Read-only");
+        add_flag(FILE_ATTRIBUTE_HIDDEN, L"Hidden");
+        add_flag(FILE_ATTRIBUTE_SYSTEM, L"System");
+        add_flag(FILE_ATTRIBUTE_DIRECTORY, L"Folder");
+        add_flag(FILE_ATTRIBUTE_ARCHIVE, L"Archive");
+        return text.empty() ? std::wstring(L"\u2014") : text;
+    }
+    default:
+        return std::wstring();
+    }
+}
+
+core::ColumnPref* ExplorerApp::column_pref(core::ColumnId id)
+{
+    for (auto& c : columns_)
+        if (c.id == static_cast<int>(id))
+            return &c;
+    return nullptr;
+}
+
+const core::ColumnPref* ExplorerApp::column_pref(core::ColumnId id) const
+{
+    for (const auto& c : columns_)
+        if (c.id == static_cast<int>(id))
+            return &c;
+    return nullptr;
+}
+
+bool ExplorerApp::column_visible(core::ColumnId id) const
+{
+    const core::ColumnPref* p = column_pref(id);
+    return p && p->visible;
+}
+
+int ExplorerApp::column_width(core::ColumnId id) const
+{
+    const core::ColumnPref* p = column_pref(id);
+    return p ? p->width : 0;
+}
+
+int ExplorerApp::detail_col_fit_width(core::ColumnId id) const
+{
+    if (tabs_.empty())
+        return core::column_default_width(id);
+    const TabState& t = tab();
+    const bool sorted = t.view == core::ViewMode::Details && t.sort == core::column_sort_field(id) &&
+                        core::column_is_sortable(id);
+    const int pad_l = S(kColPadLeft);
+    const int pad_r = S(id == core::ColumnId::Size ? kColPadRightAlign : kColPadRight);
+    const int sort_w = sorted ? S(kColSortIndicator) : 0;
+    int header = pad_l + static_cast<int>(text_measure(fonts_.sub, core::column_label(id)).cx) + sort_w + pad_r;
+    int best = 0;
+    if (id == core::ColumnId::Name) {
+        best = header;
+        for (const auto& ord : t.arrangement.items) {
+            if (ord.index < 0 || static_cast<size_t>(ord.index) >= t.entries.size())
+                continue;
+            const core::FileEntry& e = t.entries[static_cast<size_t>(ord.index)];
+            const std::wstring name = core::display_name(e.name, e.is_dir, show_extensions_);
+            const int w = S(kColNameTextOffset) + static_cast<int>(text_measure(fonts_.item, name).cx) + pad_r +
+                          (item_check_boxes_ ? S(18) : 0);
+            best = std::max(best, w);
+        }
+    } else {
+        best = header;
+        for (const auto& ord : t.arrangement.items) {
+            if (ord.index < 0 || static_cast<size_t>(ord.index) >= t.entries.size())
+                continue;
+            const core::FileEntry& e = t.entries[static_cast<size_t>(ord.index)];
+            const std::wstring value = column_value(e, id);
+            if (value.empty())
+                continue;
+            best = std::max(best, pad_l + static_cast<int>(text_measure(fonts_.sub, value).cx) + pad_r);
+        }
+    }
+    const int min_w = core::column_min_width(id);
+    return std::clamp(static_cast<int>(std::lround(best * 96.0 / std::max(1, dpi_))), min_w, 1200);
+}
+
+void ExplorerApp::auto_fit_column(core::ColumnId id)
+{
+    core::ColumnPref* p = column_pref(id);
+    if (!p)
+        return;
+    p->width = detail_col_fit_width(id);
+    relayout();
+    platform_.save_settings(current_settings());
+    invalidate();
+}
+
+void ExplorerApp::auto_fit_all_columns()
+{
+    if (tabs_.empty())
+        return;
+    for (auto& c : columns_) {
+        if (!c.visible)
+            continue;
+        const core::ColumnId id = static_cast<core::ColumnId>(c.id);
+        c.width = std::clamp(detail_col_fit_width(id), core::column_min_width(id), 1200);
+    }
+    relayout();
+    platform_.save_settings(current_settings());
+    invalidate();
+}
+
+void ExplorerApp::reset_default_columns()
+{
+    columns_ = core::default_column_prefs();
+    detail_h_scroll_ = 0;
+    auto_fit_all_columns();  // fits every visible column including the last; saves + relayout
+}
+
+void ExplorerApp::toggle_column(core::ColumnId id)
+{
+    if (id == core::ColumnId::Name)
+        return;
+    core::ColumnPref* p = column_pref(id);
+    if (!p)
+        return;
+    p->visible = !p->visible;
+    relayout();
+    platform_.save_settings(current_settings());
+    invalidate();
+}
+
+void ExplorerApp::scroll_detail_horizontal(int logical_delta)
+{
+    if (tabs_.empty() || tab().view != core::ViewMode::Details || logical_delta == 0)
+        return;
+    const int max_logic = static_cast<int>(std::lround(layout_.detail_h_scroll_max * 96.0 / std::max(1, dpi_)));
+    const int want = std::clamp(detail_h_scroll_ + logical_delta, 0, std::max(0, max_logic));
+    if (want == detail_h_scroll_)
+        return;
+    detail_h_scroll_ = want;
+    relayout();
+    invalidate();
+}
+
+int ExplorerApp::header_drop_index_for_x(int x) const
+{
+    const auto& cols = layout_.detail_cols;
+    int out = 0;
+    for (const auto& col : cols) {
+        if (col.id == header_drag_id_)
+            continue;
+        const int mid = static_cast<int>((col.rect.left + col.rect.right) / 2);
+        if (x < mid)
+            return out;
+        ++out;
+    }
+    return out;
+}
+
+void ExplorerApp::move_column(core::ColumnId dragged, int to_visible_index)
+{
+    auto it = std::find_if(columns_.begin(), columns_.end(),
+                           [&](const core::ColumnPref& c) { return c.id == static_cast<int>(dragged); });
+    if (it == columns_.end())
+        return;
+    const core::ColumnPref moved = *it;
+    std::vector<int> remaining_visible;
+    for (const DetailCol& col : layout_.detail_cols) {
+        if (col.id != dragged)
+            remaining_visible.push_back(static_cast<int>(col.id));
+    }
+    columns_.erase(it);
+    const int drop = std::clamp(to_visible_index, 0, static_cast<int>(remaining_visible.size()));
+    if (remaining_visible.empty()) {
+        columns_.insert(columns_.begin(), moved);
+    } else if (drop < static_cast<int>(remaining_visible.size())) {
+        auto target = std::find_if(columns_.begin(), columns_.end(), [&](const core::ColumnPref& c) {
+            return c.id == remaining_visible[static_cast<size_t>(drop)];
+        });
+        columns_.insert(target == columns_.end() ? columns_.end() : target, moved);
+    } else {
+        auto target = std::find_if(columns_.begin(), columns_.end(), [&](const core::ColumnPref& c) {
+            return c.id == remaining_visible.back();
+        });
+        if (target == columns_.end())
+            columns_.push_back(moved);
+        else
+            columns_.insert(columns_.begin() + (target - columns_.begin()) + 1, moved);
+    }
+    relayout();
+    platform_.save_settings(current_settings());
+    invalidate();
+}
+
+void ExplorerApp::open_header_column_menu(int visible_col_index, POINT anchor)
+{
+    if (tabs_.empty() || visible_col_index < 0 ||
+        visible_col_index >= static_cast<int>(layout_.detail_cols.size()))
+        return;
+    column_menu_target_ = layout_.detail_cols[static_cast<size_t>(visible_col_index)].id;
+    open_menu(MenuKind::ColumnHeader, anchor, true);
+    hover_ = Hit{};
+    relayout();
+}
+
+void ExplorerApp::open_columns_dialog()
+{
+    columns_dialog_active_ = true;
+    columns_pending_.assign(static_cast<size_t>(core::ColumnId::Count), 0);
+    for (const core::ColumnPref& c : columns_) {
+        if (c.id >= 0 && c.id < static_cast<int>(core::ColumnId::Count))
+            columns_pending_[static_cast<size_t>(c.id)] = c.visible ? 1 : 0;
+    }
+    hover_ = Hit{};
+    relayout();
+    invalidate();
+}
+
+void ExplorerApp::close_columns_dialog()
+{
+    if (!columns_dialog_active_)
+        return;
+    columns_dialog_active_ = false;
+    columns_pending_.clear();
+    hover_ = Hit{};
+    relayout();
+    invalidate();
+}
+
+void ExplorerApp::apply_columns_dialog()
+{
+    if (!columns_dialog_active_)
+        return;
+    const int extra_first = static_cast<int>(core::ColumnId::FolderPath);
+    const int count = static_cast<int>(core::ColumnId::Count);
+    for (core::ColumnPref& c : columns_) {
+        if (c.id >= extra_first && c.id < count) {
+            const bool want = c.id < static_cast<int>(columns_pending_.size()) &&
+                              columns_pending_[static_cast<size_t>(c.id)] != 0;
+            c.visible = want;
+        }
+        if (c.id == static_cast<int>(core::ColumnId::Name))
+            c.visible = true;
+    }
+    columns_dialog_active_ = false;
+    columns_pending_.clear();
+    hover_ = Hit{};
+    relayout();
+    platform_.save_settings(current_settings());
+    invalidate();
 }
 
 // ---- thumbnails ----

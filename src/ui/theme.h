@@ -30,6 +30,7 @@ struct Theme {
     COLORREF control_border_bottom = 0;
     COLORREF control_focus_border = 0;
     COLORREF field_fill = 0;
+    COLORREF field_border = 0;
     COLORREF field_focus_fill = 0;
     COLORREF field_underline = 0;
     COLORREF edit_selection = 0;
@@ -107,6 +108,12 @@ struct Theme {
 
     // Dividers, scrollbars, drives, group header.
     COLORREF separator = 0;
+    // Details-view column header separators / drag-reorder pill / insertion marker.
+    COLORREF column_separator = 0;
+    COLORREF column_separator_hot = 0;
+    COLORREF column_drag_fill = 0;
+    COLORREF column_drag_border = 0;
+    COLORREF column_insert = 0;
     COLORREF pane_divider = 0;
     COLORREF nav_divider = 0;
     COLORREF nav_section_sep = 0;

@@ -25,10 +25,11 @@ constexpr int kNavDividerH = 1;
 constexpr int kCmdY = kTabStripH + kNavRowH + kNavDividerH;  // 89
 constexpr int kCmdH = 47;
 constexpr int kTopH = kCmdY + kCmdH;  // 136
-constexpr int kNavBtn = 32;
+constexpr int kNavBtn = 36;
+constexpr int kNavBtnW = 36;
 constexpr int kNavBtnPitch = 48;
 constexpr int kNavBtnFirstCx = 26;  // back center x (client coords)
-constexpr int kNavBtnY = 8;         // relative to tab strip bottom (40 + 8 = 48)
+constexpr int kNavBtnY = 6;         // relative to tab strip bottom (40 + 6 = 46, centered in 48 row)
 constexpr int kAddrLeft = 201;
 constexpr int kAddrTop = 8;  // 40 + 8 = 48
 constexpr int kAddrH = 32;
@@ -44,9 +45,6 @@ constexpr int kCmdPadX = 8;
 constexpr int kPillPad = 8;
 constexpr int kCmdChevronGap = 4;   // gap between a split label and its dropdown chevron
 constexpr int kCmdChevronSize = 12; // chevron glyph box (glyph_small)
-constexpr int kMoreDotDia = 3;     // Win11 "..." dot diameter (logical px, ~2.5-3 px)
-constexpr int kMoreDotGap = 4;     // clear gap between dots (logical px)
-constexpr int kMoreDotPitch = kMoreDotDia + kMoreDotGap;  // center-to-center spacing (7)
 constexpr int kMenuOpenMs = 150;   // Win11-style popup fade/slide duration (120-180 ms)
 
 constexpr int kStatusH = 28;
@@ -64,6 +62,14 @@ constexpr int kScrollbarW = 6;
 constexpr int kRowH = 28;
 constexpr int kListRowH = 26;
 constexpr int kDetailsHeaderH = 32;
+constexpr int kColPadLeft = 8;        // shared header/cell left text margin
+constexpr int kColPadRight = 6;       // shared left-aligned header/cell right margin
+constexpr int kColPadRightAlign = 10; // right-aligned numeric/size margin (header + cell)
+constexpr int kColSortIndicator = 18; // sort chevron slot in the header
+constexpr int kColNameIconX = 8;
+constexpr int kColNameTextOffset = 28;
+constexpr int kHScrollbarH = 10;      // Details horizontal scrollbar band at viewport bottom
+constexpr int kHScrollStep = 60;      // logical px per horizontal wheel notch
 constexpr int kGroupGridH = 34;
 constexpr int kGroupRowH = 32;
 
@@ -77,17 +83,8 @@ constexpr int kMenuSepH = 8;
 constexpr int kMenuPadY = 4;
 constexpr int kMenuRadius = 6;  // native Win11 flyout corner (~5-6 px logical)
 
-// Win11 "Delete File" task dialog: compact 500x236 logical surface with title row, recycle/trash
-// message row, item details and bottom-right Yes/No buttons.
-constexpr int kDialogW = 500;
-constexpr int kDialogH = 236;
-constexpr int kDialogPad = 24;
-constexpr int kDialogRadius = 8;
-constexpr int kDialogCloseSize = 32;
 constexpr int kButtonH = 32;
 constexpr int kButtonPadX = 18;
-constexpr int kDialogButtonPadX = 24;
-constexpr int kDialogButtonMinW = 88;
 
 // Settings overlay (Win11 Fluent card panel; shared by layout_settings and paint_settings).
 constexpr int kSettingsW = 560;

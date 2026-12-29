@@ -322,12 +322,13 @@ bool is_known_screen(const std::wstring& screen)
 {
     static const wchar_t* const kAll[] = {
         L"thispc", L"folder", L"view_menu", L"sort_menu", L"pictures_preview", L"new_menu",
-        L"details", L"details_group", L"context", L"context_bg", L"delete_confirm", L"more_menu",
-        L"delete_confirm_folder", L"delete_confirm_permanent", L"delete_confirm_multi", L"submenu",
-        L"show_sub", L"tiles", L"list", L"content", L"medium", L"small", L"xl", L"search",
+        L"details", L"details_group", L"context", L"context_bg", L"more_menu",
+        L"submenu", L"show_sub", L"tiles", L"list", L"content", L"medium", L"small", L"xl", L"search",
         L"rename", L"group_grid", L"home", L"marquee", L"caption_hover", L"sidebar_resized",
         L"settings", L"settings_checking", L"settings_uptodate", L"settings_available",
         L"settings_downloading", L"settings_error", L"settings_installed",
+        L"zip_actions", L"known_folder", L"details_columns", L"details_hover", L"details_drag",
+        L"column_menu", L"columns_more", L"shell_context",
     };
     for (const wchar_t* name : kAll)
         if (screen == name)
@@ -397,31 +398,6 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         click(app, vp.left + 40, vp.bottom - 30, false, false, true);
         return app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context &&
                core::selected_count(app.tab().selected) == 0;
-    }
-    if (screen == L"delete_confirm") {
-        app.navigate(home + L"\\Documents");
-        click_item_by_name(app, L"Welcome.txt");
-        app.key_down(VK_DELETE, false, false, false);
-        return true;
-    }
-    if (screen == L"delete_confirm_folder") {
-        app.navigate(home);
-        click_item_by_name(app, L"Projects");
-        app.key_down(VK_DELETE, false, false, false);
-        return true;
-    }
-    if (screen == L"delete_confirm_permanent") {
-        app.navigate(home + L"\\Documents");
-        click_item_by_name(app, L"Welcome.txt");
-        app.key_down(VK_DELETE, false, true, false);
-        return true;
-    }
-    if (screen == L"delete_confirm_multi") {
-        app.navigate(home + L"\\Documents");
-        click_item_by_name(app, L"Notes.txt");
-        click_item_by_name(app, L"Welcome.txt", true, false, false);
-        app.key_down(VK_DELETE, false, false, false);
-        return true;
     }
     if (screen == L"submenu") {
         app.navigate(home + L"\\Documents");
@@ -493,6 +469,82 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
     if (screen == L"home") {
         app.navigate(home);
         return true;
+    }
+    if (screen == L"zip_actions") {
+        app.navigate(home + L"\\Downloads");
+        click_item_by_name(app, L"Archive.zip");
+        return app.layout().show_zip_actions;
+    }
+    if (screen == L"known_folder") {
+        app.navigate(home + L"\\Documents");
+        return true;
+    }
+    if (screen == L"shell_context") {
+        app.navigate(home + L"\\Documents");
+        core::ShellMenuEntry open;
+        open.label = L"Open";
+        open.command_id = 1;
+        open.icon_w = 16;
+        open.icon_h = 16;
+        open.icon_bgra.assign(256, 0xFF2A6FB0u);
+        core::ShellMenuEntry ow;
+        ow.label = L"Open with";
+        core::ShellMenuEntry sub;
+        sub.label = L"Notepad";
+        sub.command_id = 2;
+        sub.icon_w = 16;
+        sub.icon_h = 16;
+        sub.icon_bgra.assign(256, 0xFF2E8B57u);
+        core::ShellMenuEntry sub_dis;
+        sub_dis.label = L"Unavailable handler";
+        sub_dis.command_id = 3;
+        sub_dis.enabled = false;
+        ow.submenu = { sub, sub_dis };
+        core::ShellMenuEntry sep;
+        sep.separator = true;
+        core::ShellMenuEntry cut;
+        cut.label = L"Cut";
+        cut.command_id = 4;
+        cut.enabled = false;
+        core::ShellMenuEntry third;
+        third.label = L"Third-party tool";
+        third.command_id = 5;
+        fake.shell_context_menu_entries = { open, ow, sep, cut, third };
+        fake.shell_context_menu_enabled = true;
+        click_item_by_name(app, L"Welcome.txt");
+        click_item_by_name(app, L"Welcome.txt", false, false, true);
+        return app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context;
+    }
+    if (screen == L"details_columns" || screen == L"details_hover" || screen == L"details_drag" ||
+        screen == L"column_menu" || screen == L"columns_more") {
+        app.navigate(home + L"\\Documents");
+        menu_choose(app, app.layout().btn_view, { L"Details" });
+        if (app.layout().detail_cols.size() < 2)
+            return false;
+        const RECT dm = app.layout().detail_cols[1].rect;  // Date modified
+        if (screen == L"details_columns")
+            return true;
+        if (screen == L"details_hover") {
+            app.mouse_move(cx(dm), cy(dm));
+            return true;
+        }
+        if (screen == L"details_drag") {
+            click_rect(app, dm);  // sorted column shows its chevron inside the dragged pill
+            app.mouse_down(cx(dm), cy(dm), false, false, false, false);
+            app.mouse_move(cx(dm) + 220, cy(dm));
+            return app.header_dragging();
+        }
+        click(app, cx(dm), cy(dm), false, false, true);
+        if (app.menus().size() != 1 || app.menus()[0].kind != MenuKind::ColumnHeader)
+            return false;
+        if (screen == L"column_menu")
+            return true;
+        app.finish_menu_animations();
+        if (!click_menu_label(app, L"More\u2026"))
+            return false;
+        if (app.columns_dialog_active() && !app.layout().col_dialog_rows.empty())
+            click_rect(app, app.layout().col_dialog_rows[0]);
+        return app.columns_dialog_active();
     }
     if (screen == L"marquee") {
         app.navigate(L"C:\\");
@@ -721,7 +773,9 @@ void flow_nav(FlowReport& r)
 
     // Ctrl+L, type a path (replaces the selected text), Enter.
     app.key_down('L', true, false, false);
-    r.check("address_edit_open", app.path_edit_active());
+    r.check("address_edit_open", app.path_edit_active() && app.path_edit_text() == app.tab().path &&
+                                     app.path_edit_text() == L"C:\\" && app.layout().crumbs.empty() &&
+                                     app.layout().address_icon.right > app.layout().address_icon.left);
     type_text(app, home + L"\\Pictures");
     app.key_down(VK_RETURN, false, false, false);
     r.check("address_navigate", app.tab().path == home + L"\\Pictures" && !app.path_edit_active() &&
@@ -737,6 +791,18 @@ void flow_nav(FlowReport& r)
                                           app.tab().path == home + L"\\Pictures");
     app.key_down(VK_ESCAPE, false, false, false);
     r.check("address_cancel", !app.path_edit_active());
+
+    // Known folders collapse to "<monitor icon> > Documents"; other paths keep the full trail.
+    app.navigate(home + L"\\Documents");
+    r.check("known_folder_breadcrumb", app.layout().crumbs.size() == 1 &&
+                                           app.layout().crumbs[0].label == L"Documents" &&
+                                           core::iequals(app.layout().crumbs[0].path, home + L"\\Documents") &&
+                                           app.layout().crumbs[0].rect.right > app.layout().crumbs[0].rect.left &&
+                                           app.layout().crumbs[0].rect.left > app.layout().address_icon.right);
+    app.navigate(home + L"\\Projects");
+    r.check("full_breadcrumb_other_path", app.layout().crumbs.size() >= 4 &&
+                                              app.layout().crumbs.back().label == L"Projects");
+    app.navigate(home + L"\\Pictures");
 
     // Leading PC glyph navigates to This PC, then back returns to Pictures.
     r.check("crumb_thispc_click", (click_rect(app, app.layout().address_icon), app.tab().path == L"::thispc"));
@@ -796,6 +862,38 @@ void flow_nav(FlowReport& r)
                                            core::selected_count(app.tab().selected) == 1 &&
                                            app.tab().entries.size() == 6);
     r.check("pictures_status_ready", core::first_selected(app.tab().selected) == 0);
+
+    // Disabled command-bar actions are dimmed and never show hover; enabled ones do.
+    {
+        app.navigate(home + L"\\Documents");
+        auto pixel = [](COLORREF c) {
+            return 0xFF000000u | (static_cast<uint32_t>(GetRValue(c)) << 16) |
+                   (static_cast<uint32_t>(GetGValue(c)) << 8) | static_cast<uint32_t>(GetBValue(c));
+        };
+        const RECT cut = app.layout().btn_cut;
+        const int hx = cut.left + 4;
+        const int hy = cy(cut);
+        const size_t idx = static_cast<size_t>(hy) * 1200 + hx;
+        render_pixels(app, 1200, 760, 96);
+        app.mouse_move(hx, hy);
+        const bool no_hits = app.hit_test(hx, hy).kind == Hit::Kind::None &&
+                             app.hit_test(cx(app.layout().btn_delete), cy(app.layout().btn_delete)).kind ==
+                                 Hit::Kind::None &&
+                             app.hit_test(cx(app.layout().btn_share), cy(app.layout().btn_share)).kind ==
+                                 Hit::Kind::None &&
+                             app.hit_test(cx(app.layout().btn_rename), cy(app.layout().btn_rename)).kind ==
+                                 Hit::Kind::None &&
+                             app.hit_test(cx(app.layout().btn_copy), cy(app.layout().btn_copy)).kind ==
+                                 Hit::Kind::None;
+        const auto px_disabled = render_pixels(app, 1200, 760, 96);
+        const bool disabled_ok = no_hits && px_disabled[idx] == pixel(app.theme().command_bar);
+        click_item(app, 0);
+        app.mouse_move(hx, hy);
+        const auto px_enabled = render_pixels(app, 1200, 760, 96);
+        const bool enabled_ok =
+            app.hit_test(hx, hy).kind == Hit::Kind::CmdCut && px_enabled[idx] == pixel(app.theme().cmd_hover);
+        r.check("disabled_actions_no_hover", disabled_ok && enabled_ok);
+    }
 
     // Resizable navigation pane: divider hit zone, live drag, clamps, double-click reset and
     // persistence through settings (nav_pane_width).
@@ -1244,7 +1342,7 @@ void flow_marquee(FlowReport& r)
     const bool right_item_menu =
         app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context &&
         menu_item_by_label(app.menus()[0], L"Open") != nullptr &&
-        menu_item_by_label(app.menus()[0], L"Show more options") != nullptr &&
+        menu_item_by_label(app.menus()[0], L"Properties") != nullptr &&
         menu_item_by_label(app.menus()[0], L"View") == nullptr;
     r.check("right_drag_release_opens_item_menu", !app.marquee_active() && !app.marquee_from_right() &&
                                                      core::selected_count(t.selected) == expected &&
@@ -1355,13 +1453,23 @@ void flow_icons(FlowReport& r)
     app.navigate(home + L"\\Downloads");
     f.fake_icons.request_count = 0;
     render_pixels(app, 1200, 760, 96);
-    r.check("path_icon_requests", f.fake_icons.request_count == 2 && f.fake_icons.pending_count() == 2);
+    r.check("path_icon_requests", f.fake_icons.request_count == 3 && f.fake_icons.pending_count() == 3);
     render_pixels(app, 1200, 760, 96);
-    r.check("path_icon_dedup_paint", f.fake_icons.request_count == 2);
+    r.check("path_icon_dedup_paint", f.fake_icons.request_count == 3);
     f.fake_icons.complete_pending();
-    r.check("path_icon_cache_stored", f.fake_icons.cache_count() == 2 && f.fake_icons.pending_count() == 0);
+    r.check("path_icon_cache_stored", f.fake_icons.cache_count() == 3 && f.fake_icons.pending_count() == 0);
     render_pixels(app, 1200, 760, 96);
-    r.check("path_icon_cache_no_rerequest", f.fake_icons.request_count == 2);
+    r.check("path_icon_cache_no_rerequest", f.fake_icons.request_count == 3);
+    {
+        // Active tab icon resolves through the shell icon provider (per-folder path key).
+        const RECT tr = app.layout().tab_rects[0];
+        const int isz = 16;
+        const int ix = tr.left + 8;
+        const int iy = tr.top + (static_cast<int>(tr.bottom - tr.top) - isz) / 2;
+        const auto px = render_pixels(app, 1200, 760, 96);
+        r.check("tab_shell_folder_icon",
+                px[static_cast<size_t>(iy + isz / 2) * 1200 + ix + isz / 2] == 0xFF2A6FB0u);
+    }
 
     app.navigate(home);
     f.fake.thumb_requests = 0;
@@ -1398,6 +1506,32 @@ void flow_theme(FlowReport& r)
     r.check("dark_content_dark", dark.dark && dark.content == RGB(32, 32, 32) && dark.content != light.content &&
                                      dark.text == RGB(255, 255, 255) && dark.menu_bg != light.menu_bg &&
                                      dark.accent != light.accent);
+    auto spread = [](COLORREF c) {
+        const int lo = std::min({ GetRValue(c), GetGValue(c), GetBValue(c) });
+        const int hi = std::max({ GetRValue(c), GetGValue(c), GetBValue(c) });
+        return hi - lo;
+    };
+    r.check("chrome_neutral_surfaces",
+            light.field_fill == RGB(255, 255, 255) && light.field_focus_fill == RGB(255, 255, 255) &&
+                light.command_bar != light.content && GetRValue(light.command_bar) >= 246 &&
+                GetRValue(light.chrome) >= 240 && light.field_border != light.field_fill &&
+                GetRValue(light.field_border) >= 200 && GetRValue(light.field_border) <= 236 &&
+                spread(light.chrome) <= 4 && spread(light.command_bar) <= 2 &&
+                spread(light.nav_row_divider) <= 4 && dark.field_fill != light.field_fill &&
+                dark.field_border > dark.field_fill && spread(dark.chrome) <= 4 &&
+                spread(dark.command_bar) <= 4 && spread(dark.field_fill) <= 4);
+    {
+        const std::wstring face = make_icon_font(16, 96).face;
+        r.check("icon_font_face",
+                face == L"Segoe Fluent Icons" || face == L"Segoe MDL2 Assets");
+    }
+    r.check("fluent_glyph_codepoints",
+            glyph::Back == L'\uE72B' && glyph::Forward == L'\uE72A' && glyph::Up == L'\uE74A' &&
+                glyph::Refresh == L'\uE72C' && glyph::Search == L'\uE721' && glyph::Cut == L'\uE8C6' &&
+                glyph::Copy == L'\uE8C8' && glyph::Paste == L'\uE77F' && glyph::Rename == L'\uE8AC' &&
+                glyph::Share == L'\uE72D' && glyph::Delete == L'\uE74D' && glyph::Sort == L'\uE8CB' &&
+                glyph::More == L'\uE712' && glyph::Monitor == L'\uE7F4' &&
+                glyph::ChevronRight == L'\uE76C' && glyph::ChevronDown == L'\uE70D');
     r.check("palette_follows_accent", make_theme(false, RGB(200, 40, 40)).sel_fill != light.sel_fill &&
                                           make_theme(false, RGB(200, 40, 40)).chrome != light.chrome &&
                                           make_theme(false, RGB(200, 40, 40)).menu_hover != light.menu_hover &&
@@ -1538,6 +1672,11 @@ void flow_fileops(FlowReport& r)
     const std::wstring documents = home + L"\\Documents";
     const std::wstring projects = home + L"\\Projects";
     app.navigate(documents);
+    r.check("sort_view_always_visible", app.layout().btn_sort.right > app.layout().btn_sort.left &&
+                                            app.layout().btn_view.right > app.layout().btn_view.left &&
+                                            app.layout().btn_view.left >= app.layout().btn_sort.right &&
+                                            !app.layout().show_zip_actions &&
+                                            app.layout().btn_extract_all.right <= app.layout().btn_extract_all.left);
 
     auto has_in = [&](const std::wstring& dir, const wchar_t* name) {
         const auto* table = fake.table(dir);
@@ -1596,13 +1735,20 @@ void flow_fileops(FlowReport& r)
                                    has_in(documents, L"Welcome.zip") && selected_name() == L"Welcome.zip" &&
                                    app.notice().find(L"Compressed") != std::wstring::npos);
     r.check("extract_all_visible", app.layout().show_zip_actions &&
-                                       app.layout().btn_extract_all.right > app.layout().btn_extract_all.left);
+                                       app.layout().btn_extract_all.right > app.layout().btn_extract_all.left &&
+                                       app.layout().btn_extract_all.left >= app.layout().btn_view.right &&
+                                       app.layout().btn_extract_all.right <= app.layout().btn_more.left &&
+                                       app.layout().btn_sort.right > app.layout().btn_sort.left &&
+                                       app.layout().btn_view.right > app.layout().btn_view.left &&
+                                       app.layout().btn_sort.left >= app.layout().btn_delete.right);
     {
         const RECT extract_btn = app.layout().btn_extract_all;
         click_rect(app, extract_btn);
     }
     r.check("extract_archive", has_in(documents, L"Welcome") && selected_name() == L"Welcome" &&
-                                   has_op(fake, L"extract_zip:"));
+                                   has_op(fake, L"extract_zip:") && !app.layout().show_zip_actions &&
+                                   app.layout().btn_sort.right > app.layout().btn_sort.left &&
+                                   app.layout().btn_view.right > app.layout().btn_view.left);
 
     // Copy Welcome.txt -> Projects.
     click_item_by_name(app, L"Welcome.txt");
@@ -1648,84 +1794,48 @@ void flow_fileops(FlowReport& r)
     r.check("paste_move", has_in(projects, L"Budget.xlsx") && !has_in(documents, L"Budget.xlsx") &&
                               !app.has_clipboard() && app.notice().find(L"Moved") != std::wstring::npos);
 
-    // Delete to Recycle Bin with confirmation (Cancel keeps the file).
+    // Delete goes straight to the platform (production shows only the native IFileOperation
+    // dialog; no in-app confirmation overlay). The FakePlatform seam can emulate cancel.
     app.navigate(documents);
+    const int del_before = fake.delete_calls;
     click_item_by_name(app, L"Notes.txt");
+    fake.cancel_next_delete = true;
     app.key_down(VK_DELETE, false, false, false);
-    r.check("delete_dialog_open", app.dialog_active() &&
-                                      app.layout().dialog_rect.right > app.layout().dialog_rect.left);
-    {
-        const RECT dr = app.layout().dialog_rect;
-        const bool dlg_ok = app.dialog_title() == L"Delete File" &&
-                            app.dialog_message() ==
-                                L"Are you sure you want to move this file to the Recycle Bin?" &&
-                            app.dialog_name() == L"Notes.txt" &&
-                            app.dialog_type_line() == L"Item type: Text Document" &&
-                            app.dialog_size_line().rfind(L"Size: ", 0) == 0 && app.dialog_focus() == 0 &&
-                            (dr.right - dr.left) == 500 && (dr.bottom - dr.top) == 236 &&
-                            app.layout().dialog_delete.right <= app.layout().dialog_cancel.left &&
-                            app.layout().dialog_delete.left < app.layout().dialog_delete.right &&
-                            app.layout().dialog_cancel.bottom <= dr.bottom &&
-                            app.layout().dialog_close.right <= dr.right &&
-                            app.layout().dialog_close.right > app.layout().dialog_close.left;
-        r.check("delete_dialog_win11_content", dlg_ok);
-        app.key_down(VK_TAB, false, false, false);
-        const bool focused_no = app.dialog_focus() == 1;
-        app.key_down(VK_TAB, false, false, false);
-        r.check("delete_dialog_tab_focus", focused_no && app.dialog_focus() == 0);
-    }
-    click_rect(app, app.layout().dialog_cancel);
-    r.check("delete_cancel", !app.dialog_active() && has_in(documents, L"Notes.txt"));
+    r.check("delete_platform_cancel_seam",
+            fake.delete_calls == del_before + 1 && has_in(documents, L"Notes.txt") &&
+                !app.notice_is_error() && app.notice().find(L"Delete canceled") != std::wstring::npos);
     app.key_down(VK_DELETE, false, false, false);
-    click_rect(app, app.layout().dialog_delete);
     bool recycled = false;
     for (const auto& op : fake.ops_log)
         if (op.rfind(L"delete_recycle:", 0) == 0 && op.find(L"Notes.txt") != std::wstring::npos)
             recycled = true;
-    r.check("delete_recycle", !app.dialog_active() && !has_in(documents, L"Notes.txt") && recycled &&
-                                  app.notice().find(L"Recycle Bin") != std::wstring::npos);
-
-    // Shift+Delete -> permanent delete with its own dialog/default Enter.
+    r.check("delete_recycle", fake.delete_calls == del_before + 2 && !has_in(documents, L"Notes.txt") &&
+                                  recycled && app.notice().find(L"Recycle Bin") != std::wstring::npos);
     click_item_by_name(app, L"Project Plan.md");
     app.key_down(VK_DELETE, false, true, false);
-    r.check("permanent_dialog", app.dialog_active());
-    r.check("permanent_dialog_text",
-            app.dialog_title() == L"Delete File" &&
-                app.dialog_message() == L"Are you sure you want to permanently delete this file?" &&
-                app.dialog_type_line() == L"Item type: Markdown Document");
-    app.key_down(VK_RETURN, false, false, false);
     bool permanent = false;
     for (const auto& op : fake.ops_log)
         if (op.rfind(L"delete_permanent:", 0) == 0 && op.find(L"Project Plan.md") != std::wstring::npos)
             permanent = true;
-    r.check("delete_permanent", !app.dialog_active() && !has_in(documents, L"Project Plan.md") && permanent &&
-                                    app.notice().find(L"Permanently") != std::wstring::npos);
-
-    // Folder and multi-select delete dialogs use the Win11 wording; close X / Esc cancel.
+    r.check("delete_permanent", fake.delete_calls == del_before + 3 && !has_in(documents, L"Project Plan.md") &&
+                                    permanent && app.notice().find(L"Permanently") != std::wstring::npos);
     {
         app.navigate(home);
         click_item_by_name(app, L"Projects");
+        fake.cancel_next_delete = true;
         app.key_down(VK_DELETE, false, false, false);
-        const bool folder_dlg = app.dialog_active() && app.dialog_title() == L"Delete Folder" &&
-                                app.dialog_message() ==
-                                    L"Are you sure you want to move this folder to the Recycle Bin?" &&
-                                app.dialog_name() == L"Projects" &&
-                                app.dialog_type_line() == L"Item type: File folder";
-        click_rect(app, app.layout().dialog_close);
-        r.check("delete_dialog_folder_text",
-                folder_dlg && !app.dialog_active() && has_in(home, L"Projects"));
+        r.check("delete_folder_no_overlay_cancel",
+                fake.delete_calls == del_before + 4 && has_in(home, L"Projects") &&
+                    app.notice().find(L"Delete canceled") != std::wstring::npos);
         app.navigate(documents);
         click_item_by_name(app, L"Welcome.txt");
         click_item_by_name(app, L"Welcome - Copy.txt", true, false, false);
+        fake.cancel_next_delete = true;
         app.key_down(VK_DELETE, false, false, false);
-        const bool multi_dlg = app.dialog_active() && app.dialog_title() == L"Delete Multiple Items" &&
-                               app.dialog_message() ==
-                                   L"Are you sure you want to move these 2 items to the Recycle Bin?" &&
-                               app.dialog_name() == L"2 items" &&
-                               app.dialog_size_line().rfind(L"Total size: ", 0) == 0;
-        app.key_down(VK_ESCAPE, false, false, false);
-        r.check("delete_dialog_multi_text",
-                multi_dlg && !app.dialog_active() && has_in(documents, L"Welcome.txt"));
+        r.check("delete_multi_no_overlay_cancel",
+                fake.delete_calls == del_before + 5 && has_in(documents, L"Welcome.txt") &&
+                    has_in(documents, L"Welcome - Copy.txt") &&
+                    app.notice().find(L"Delete canceled") != std::wstring::npos);
     }
 
     // Operation failure: paste error goes to the native/task error seam (not just a red status).
@@ -1742,9 +1852,9 @@ void flow_fileops(FlowReport& r)
         app.navigate(documents);
     }
 
-    // Context verbs (Win11 modern layout): Open (bold), Edit in Notepad, Open with >,
-    // Send to >, Copy as path, Share, Cut/Copy, Create shortcut, Delete/Rename, Properties,
-    // Show more options. "Show in File Explorer" is no longer part of the file menu.
+    // Built-in fallback context verbs (used when shell enumeration fails / DEV / harness):
+    // Open (bold), Edit in Notepad, Open with >, Send to >, Copy as path, Share, Cut/Copy,
+    // Create shortcut, Delete/Rename, Properties. No "Show more options" wrapper.
     click_item_by_name(app, L"Welcome.txt");
     click_item_by_name(app, L"Welcome.txt", false, false, true);
     r.check("context_menu_open", app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context);
@@ -1765,7 +1875,7 @@ void flow_fileops(FlowReport& r)
                             menu_item_by_label(app.menus()[0], L"Rename") != nullptr &&
                             menu_item_by_label(app.menus()[0], L"Delete") != nullptr &&
                             menu_item_by_label(app.menus()[0], L"Properties") != nullptr &&
-                            menu_item_by_label(app.menus()[0], L"Show more options") != nullptr &&
+                            menu_item_by_label(app.menus()[0], L"Show more options") == nullptr &&
                             menu_item_by_label(app.menus()[0], L"Show in File Explorer") == nullptr;
     r.check("context_menu_labels", ctx_labels);
     click_menu_label(app, L"Open");
@@ -1867,7 +1977,7 @@ void flow_context(FlowReport& r)
             const Menu& m = app.menus()[0];
             const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr, L"Paste",
                                           L"Undo Delete", nullptr, L"Add a network location", nullptr,
-                                          L"Properties", L"Show more options" };
+                                          L"Properties" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             bg_ok = m.items.size() == count;
             for (size_t i = 0; bg_ok && i < count; ++i) {
@@ -1882,27 +1992,16 @@ void flow_context(FlowReport& r)
                     m.items[6].command == Command::CtxUndoDelete && !m.items[6].enabled &&
                     m.items[6].shortcut == L"Ctrl+Z" &&
                     m.items[8].command == Command::CtxAddNetworkLocation && m.items[8].enabled &&
-                    m.items[11].command == Command::CtxShowMoreOptions && m.items[11].enabled &&
+                    m.items[10].command == Command::CtxProperties && m.items[10].enabled &&
+                    menu_item_by_label(m, L"Show more options") == nullptr &&
                     m.items[0].submenu == MenuKind::View && m.items[1].submenu == MenuKind::Sort &&
                     m.items[2].submenu == MenuKind::GroupSub &&
-                    (m.rect.right - m.rect.left) == 238 && (m.rect.bottom - m.rect.top) == 248 &&
+                    (m.rect.right - m.rect.left) == 238 && (m.rect.bottom - m.rect.top) == 224 &&
                     (m.items[0].rect.bottom - m.items[0].rect.top) == 24 &&
                     m.anim_scale && m.anim_dy > 0 && app.menu_animating();
         }
         r.check("background_context_win11_layout", bg_ok);
         app.key_down(VK_ESCAPE, false, false, false);
-    }
-
-    // Background "Show more options" invokes the classic shell context menu seam (no paths).
-    {
-        const RECT vp = app.layout().content_viewport;
-        click(app, vp.left + 40, vp.bottom - 30, false, false, true);
-        click_menu_label(app, L"Show more options");
-        bool logged = false;
-        for (const auto& op : fake.ops_log)
-            if (op.rfind(L"shell_menu:" + pictures + L"|@", 0) == 0)
-                logged = true;
-        r.check("background_show_more_options", logged && app.menus().empty());
     }
 
     // Add a network location (best-effort shell wizard through the platform seam).
@@ -1931,7 +2030,7 @@ void flow_context(FlowReport& r)
                                           L"Compress to ZIP file", L"Copy as path", L"Share",
                                           L"Send to", nullptr, L"Cut", L"Copy", nullptr,
                                           L"Create shortcut", nullptr, L"Delete", L"Rename", nullptr,
-                                          L"Properties", L"Show more options" };
+                                          L"Properties" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             ok = m.items.size() == count;
             for (size_t i = 0; ok && i < count; ++i) {
@@ -1946,7 +2045,7 @@ void flow_context(FlowReport& r)
                  m.items[1].command == Command::CtxEditNotepad &&
                  m.items[2].submenu == MenuKind::OpenWithSub &&
                  m.items[7].submenu == MenuKind::SendToSub &&
-                 m.items[18].command == Command::CtxShowMoreOptions && m.items[18].enabled &&
+                 menu_item_by_label(m, L"Show more options") == nullptr &&
                  (m.rect.right - m.rect.left) == 238 && m.anim_scale;
         }
         r.check("file_context_win11_structure", ok);
@@ -2011,27 +2110,91 @@ void flow_context(FlowReport& r)
             const MenuItem* del = menu_item_by_label(m, L"Delete");
             const MenuItem* ren = menu_item_by_label(m, L"Rename");
             const MenuItem* prop = menu_item_by_label(m, L"Properties");
-            const MenuItem* more = menu_item_by_label(m, L"Show more options");
             multi_ok = open && open->bold && open->enabled && !ow && !edit &&
                        cpath && cpath->enabled && share && share->enabled && send && send->enabled &&
                        cut && cut->enabled && copy && copy->enabled && cs && cs->enabled &&
                        del && del->enabled && ren && !ren->enabled && prop && !prop->enabled &&
-                       more && more->enabled;
+                       menu_item_by_label(m, L"Show more options") == nullptr;
         }
         r.check("multi_select_context_states", multi_ok);
         click_menu_label(app, L"Copy as path");
         r.check("copy_as_path_multi", fake.clipboard_text == docs + L"\\Notes.txt\r\n" + docs + L"\\Welcome.txt");
     }
     {
-        // "Show more options" logs the classic shell IContextMenu request for the selection.
+        // Real shell IContextMenu seam: FakePlatform enumerates a bounded item tree (separator,
+        // submenu, icons, disabled/checked); rendered in our classic-metrics popup; leaf click
+        // invokes through the shell command id. No "Show more options" wrapper item.
+        core::ShellMenuEntry open;
+        open.label = L"&Open";
+        open.command_id = 7;
+        open.icon_w = 2;
+        open.icon_h = 2;
+        open.icon_bgra.assign(4, 0xFF2A6FB0u);
+        core::ShellMenuEntry sep;
+        sep.separator = true;
+        core::ShellMenuEntry ow;
+        ow.label = L"Open &with";
+        core::ShellMenuEntry sub;
+        sub.label = L"Notepad";
+        sub.command_id = 11;
+        sub.icon_w = 1;
+        sub.icon_h = 1;
+        sub.icon_bgra.assign(1, 0xFF00FF00u);
+        core::ShellMenuEntry sub_dis;
+        sub_dis.label = L"Broken handler";
+        sub_dis.command_id = 12;
+        sub_dis.enabled = false;
+        ow.submenu = { sub, sub_dis };
+        core::ShellMenuEntry third;
+        third.label = L"Third-party &Tool";
+        third.command_id = 21;
+        third.checked = true;
+        fake.shell_context_menu_entries = { open, sep, ow, third };
+        fake.shell_context_menu_enabled = true;
         click_item_by_name(app, L"Welcome.txt");
         click_item_by_name(app, L"Welcome.txt", false, false, true);
-        click_menu_label(app, L"Show more options");
-        bool logged = false;
-        for (const auto& op : fake.ops_log)
-            if (op.rfind(L"shell_menu:" + docs + L"|" + docs + L"\\Welcome.txt@", 0) == 0)
-                logged = true;
-        r.check("show_more_options_selection", logged && app.menus().empty());
+        bool shell_ok = false;
+        if (app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context) {
+            const Menu& m = app.menus()[0];
+            const auto& it = m.items;
+            shell_ok = it.size() == 4 && it[0].label == L"Open" && it[0].enabled && it[0].data == 7 &&
+                       it[0].shell_icon_w == 2 && it[0].shell_icon_bgra.size() == 4 &&
+                       it[1].kind == MenuItem::Kind::Separator && it[2].label == L"Open with" &&
+                       it[2].submenu == MenuKind::ShellSub && it[2].children.size() == 2 &&
+                       it[2].children[0].label == L"Notepad" && it[2].children[0].enabled &&
+                       it[2].children[1].label == L"Broken handler" && !it[2].children[1].enabled &&
+                       it[3].label == L"Third-party Tool" && it[3].checked && it[3].data == 21 &&
+                       menu_item_by_label(m, L"Show more options") == nullptr &&
+                       (m.rect.right - m.rect.left) >= 238 && (it[0].rect.bottom - it[0].rect.top) == 24;
+        }
+        r.check("shell_menu_items_icons_submenu", shell_ok);
+        bool sub_open = false;
+        if (app.menus().size() == 1) {
+            const MenuItem* ow_item = menu_item_by_label(app.menus()[0], L"Open with");
+            if (ow_item) {
+                app.mouse_move(cx(ow_item->rect), cy(ow_item->rect));
+                sub_open = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::ShellSub &&
+                           menu_item_by_label(app.menus()[1], L"Notepad") != nullptr &&
+                           menu_item_by_label(app.menus()[1], L"Broken handler") != nullptr &&
+                           menu_item_by_label(app.menus()[1], L"Notepad")->shell_icon_w == 1;
+            }
+        }
+        const bool disabled_ignored = !click_menu_label(app, L"Broken handler") &&
+                                      app.menus().size() == 2 && fake.shell_context_menu_invoked.empty();
+        const bool sub_click = click_menu_label(app, L"Notepad");
+        const bool invoked = sub_click && fake.shell_context_menu_invoked.size() == 1 &&
+                             fake.shell_context_menu_invoked[0] == 11 && app.menus().empty();
+        r.check("shell_menu_submenu_disabled_invoke",
+                sub_open && disabled_ignored && invoked);
+        fake.shell_context_menu_invoked.clear();
+        click_item_by_name(app, L"Welcome.txt", false, false, true);
+        const bool leaf_click = click_menu_label(app, L"Open");
+        r.check("shell_menu_leaf_invoke",
+                leaf_click && fake.shell_context_menu_invoked.size() == 1 &&
+                    fake.shell_context_menu_invoked[0] == 7 && app.menus().empty());
+        fake.shell_context_menu_enabled = false;
+        fake.shell_context_menu_entries.clear();
+        fake.shell_context_menu_invoked.clear();
     }
     {
         // Folder contextual verbs.
@@ -2093,10 +2256,9 @@ void flow_context(FlowReport& r)
             const MenuItem* del = menu_item_by_label(m, L"Delete");
             const MenuItem* ren = menu_item_by_label(m, L"Rename");
             const MenuItem* prop = menu_item_by_label(m, L"Properties");
-            const MenuItem* more = menu_item_by_label(m, L"Show more options");
             drive_ok = cut && !cut->enabled && copy && !copy->enabled && cs && !cs->enabled &&
                        del && !del->enabled && ren && !ren->enabled && prop && prop->enabled &&
-                       more && more->enabled;
+                       menu_item_by_label(m, L"Show more options") == nullptr;
         }
         r.check("drive_context_guarded", drive_ok);
         app.key_down(VK_ESCAPE, false, false, false);
@@ -2109,7 +2271,6 @@ void flow_context(FlowReport& r)
         app.navigate(docs);
         click_item_by_name(app, L"Notes.txt");
         app.key_down(VK_DELETE, false, false, false);
-        click_rect(app, app.layout().dialog_delete);
         auto docs_has = [&](const wchar_t* name) {
             for (const auto& e : app.tab().entries)
                 if (e.name == name)
@@ -2167,26 +2328,26 @@ void flow_context(FlowReport& r)
             rotated_left = true;
     r.check("rotate_left_context", rotated_left);
 
-    // DEV disables classic shell "Show more options" on both file and background menus.
+    // DEV/harness never enumerates real shell extensions: safe built-in fallback items, no
+    // "Show more options" wrapper, and no shell command invocation.
     {
+        core::ShellMenuEntry entry;
+        entry.label = L"Shell only verb";
+        entry.command_id = 3;
+        fake.shell_context_menu_entries = { entry };
+        fake.shell_context_menu_enabled = true;
         fake.dev_flag = true;
         app.navigate(docs);
         click_item_by_name(app, L"Welcome.txt", false, false, true);
-        const MenuItem* fm = app.menus().size() == 1
-                                 ? menu_item_by_label(app.menus()[0], L"Show more options")
-                                 : nullptr;
-        const bool file_disabled = fm && !fm->enabled;
-        app.key_down(VK_ESCAPE, false, false, false);
-        app.navigate(pictures);
-        const RECT vp = app.layout().content_viewport;
-        click(app, vp.left + 40, vp.bottom - 30, false, false, true);
-        const MenuItem* bm = app.menus().size() == 1
-                                 ? menu_item_by_label(app.menus()[0], L"Show more options")
-                                 : nullptr;
-        const bool bg_disabled = bm && !bm->enabled;
+        const bool file_fallback =
+            app.menus().size() == 1 && menu_item_by_label(app.menus()[0], L"Open") != nullptr &&
+            menu_item_by_label(app.menus()[0], L"Shell only verb") == nullptr &&
+            menu_item_by_label(app.menus()[0], L"Show more options") == nullptr;
         app.key_down(VK_ESCAPE, false, false, false);
         fake.dev_flag = false;
-        r.check("dev_show_more_options_disabled", file_disabled && bg_disabled);
+        fake.shell_context_menu_enabled = false;
+        fake.shell_context_menu_entries.clear();
+        r.check("dev_shell_fallback_builtin", file_fallback && fake.shell_context_menu_invoked.empty());
     }
 
     // DEV wall blocks changing the desktop background.
@@ -2265,7 +2426,7 @@ void flow_context(FlowReport& r)
             const RECT r = app.menus()[0].rect;
             edge_ok = r.left >= 8 && r.top >= 8 && r.right <= 1200 - 8 && r.bottom <= 760 - 8 &&
                       r.right <= ex && r.bottom <= ey && r.left < ex && r.top < ey &&
-                      (r.right - r.left) == 238 && (r.bottom - r.top) == 248;
+                      (r.right - r.left) == 238 && (r.bottom - r.top) == 224;
         }
         r.check("context_flip_bottom_right", edge_ok);
 
@@ -2375,107 +2536,64 @@ void flow_delete(FlowReport& r)
         return false;
     };
     app.navigate(docs);
-    r.check("native_flag_fake_confirm_model", !fake.platform_handles_delete_confirmation() &&
-                                                  app.layout().dialog_rect.right == 0);
+    r.check("delete_no_custom_overlay_state",
+            fake.delete_calls == 0 && !app.columns_dialog_active() && !app.settings_active() &&
+                app.layout().col_dialog_rect.right == 0);
 
-    // Recycle Bin delete confirmation model: Win11 title/message/item lines, Yes left of No.
+    // Recycle delete: exactly one platform delete_items call; no in-app confirmation dialog.
     click_item_by_name(app, L"Welcome.txt");
     app.key_down(VK_DELETE, false, false, false);
-    {
-        const RECT dr = app.layout().dialog_rect;
-        const bool open_ok = app.dialog_active() && app.dialog_title() == L"Delete File" &&
-                             app.dialog_message() ==
-                                 L"Are you sure you want to move this file to the Recycle Bin?" &&
-                             app.dialog_name() == L"Welcome.txt" &&
-                             app.dialog_type_line() == L"Item type: Text Document" &&
-                             app.dialog_size_line().rfind(L"Size: ", 0) == 0 && app.dialog_focus() == 0 &&
-                             (dr.right - dr.left) == 500 && (dr.bottom - dr.top) == 236 &&
-                             app.layout().dialog_delete.right <= app.layout().dialog_cancel.left;
-        r.check("confirm_file_text_layout", open_ok);
-        app.key_down(VK_TAB, false, false, false);
-        const bool focused_no = app.dialog_focus() == 1;
-        app.key_down(VK_TAB, false, false, false);
-        r.check("confirm_tab_focus_cycle", focused_no && app.dialog_focus() == 0);
-        // Escape = No, close X = No.
-        app.key_down(VK_ESCAPE, false, false, false);
-        r.check("confirm_escape_cancels",
-                !app.dialog_active() && has_in(docs, L"Welcome.txt") && !fake.can_undo_delete());
-        app.key_down(VK_DELETE, false, false, false);
-        click_rect(app, app.layout().dialog_close);
-        r.check("confirm_close_x_cancels", !app.dialog_active() && has_in(docs, L"Welcome.txt"));
-        // Enter = focused Yes (default) -> recycle delete.
-        app.key_down(VK_DELETE, false, false, false);
-        app.key_down(VK_RETURN, false, false, false);
-        bool recycled = false;
-        for (const auto& op : fake.ops_log)
-            if (op.rfind(L"delete_recycle:", 0) == 0 && op.find(L"Welcome.txt") != std::wstring::npos)
-                recycled = true;
-        r.check("confirm_enter_yes_recycles",
-                !app.dialog_active() && !has_in(docs, L"Welcome.txt") && recycled &&
-                    app.notice().find(L"Recycle Bin") != std::wstring::npos && fake.can_undo_delete());
-    }
-    // Permanent delete wording + Enter; focal No + Enter cancels instead of deleting.
-    click_item_by_name(app, L"Notes.txt");
+    bool recycled = false;
+    for (const auto& op : fake.ops_log)
+        if (op.rfind(L"delete_recycle:", 0) == 0 && op.find(L"Welcome.txt") != std::wstring::npos)
+            recycled = true;
+    r.check("delete_recycle_direct",
+            fake.delete_calls == 1 && !has_in(docs, L"Welcome.txt") && recycled &&
+                app.notice().find(L"Recycle Bin") != std::wstring::npos && fake.can_undo_delete());
+
+    // Canceled native shell dialog seam: single call, item kept, neutral canceled notice.
+    click_item_by_name(app, L"Project Plan.md");
+    fake.cancel_next_delete = true;
+    app.key_down(VK_DELETE, false, false, false);
+    r.check("delete_native_cancel_seam",
+            fake.delete_calls == 2 && has_in(docs, L"Project Plan.md") && !app.notice_is_error() &&
+                app.notice().find(L"Delete canceled") != std::wstring::npos);
+
+    // Shift+Delete permanent: one direct platform call, no in-app dialog.
     app.key_down(VK_DELETE, false, true, false);
-    r.check("confirm_permanent_text",
-            app.dialog_active() && app.dialog_title() == L"Delete File" &&
-                app.dialog_message() == L"Are you sure you want to permanently delete this file?");
-    app.key_down(VK_TAB, false, false, false);
-    app.key_down(VK_RETURN, false, false, false);
-    r.check("confirm_no_enter_cancels", !app.dialog_active() && has_in(docs, L"Notes.txt"));
-    app.key_down(VK_DELETE, false, true, false);
-    app.key_down(VK_RETURN, false, false, false);
     bool permanent = false;
     for (const auto& op : fake.ops_log)
-        if (op.rfind(L"delete_permanent:", 0) == 0 && op.find(L"Notes.txt") != std::wstring::npos)
+        if (op.rfind(L"delete_permanent:", 0) == 0 && op.find(L"Project Plan.md") != std::wstring::npos)
             permanent = true;
-    r.check("confirm_enter_yes_permanent",
-            !has_in(docs, L"Notes.txt") && permanent &&
+    r.check("delete_permanent_direct",
+            fake.delete_calls == 3 && !has_in(docs, L"Project Plan.md") && permanent &&
                 app.notice().find(L"Permanently") != std::wstring::npos);
-    // Folder + multi-select wording.
+
+    // Folder and multi-select deletes each invoke the platform delete exactly once.
     app.navigate(home);
     click_item_by_name(app, L"Projects");
+    fake.cancel_next_delete = true;
     app.key_down(VK_DELETE, false, false, false);
-    r.check("confirm_folder_text",
-            app.dialog_active() && app.dialog_title() == L"Delete Folder" &&
-                app.dialog_message() == L"Are you sure you want to move this folder to the Recycle Bin?" &&
-                app.dialog_type_line() == L"Item type: File folder" && app.dialog_name() == L"Projects");
-    click_rect(app, app.layout().dialog_cancel);
-    r.check("confirm_folder_no_keeps", !app.dialog_active() && has_in(home, L"Projects"));
+    r.check("delete_folder_single_call",
+            fake.delete_calls == 4 && has_in(home, L"Projects") &&
+                app.notice().find(L"Delete canceled") != std::wstring::npos);
     app.navigate(docs);
-    click_item_by_name(app, L"Project Plan.md");
+    click_item_by_name(app, L"Notes.txt");
     click_item_by_name(app, L"Readme.docx", true, false, false);
+    fake.cancel_next_delete = true;
     app.key_down(VK_DELETE, false, false, false);
-    r.check("confirm_multi_text",
-            app.dialog_active() && app.dialog_title() == L"Delete Multiple Items" &&
-                app.dialog_message() ==
-                    L"Are you sure you want to move these 2 items to the Recycle Bin?" &&
-                app.dialog_name() == L"2 items" && app.dialog_size_line().rfind(L"Total size: ", 0) == 0);
-    click_rect(app, app.layout().dialog_cancel);
+    r.check("delete_multi_single_call",
+            fake.delete_calls == 5 && has_in(docs, L"Notes.txt") && has_in(docs, L"Readme.docx") &&
+                app.notice().find(L"Delete canceled") != std::wstring::npos);
 
-    // Native-delete seam (production IFileOperation path): no in-app dialog and no custom
-    // question; delete_items is called directly; failures go to the native error dialog seam.
-    fake.native_delete_confirmation = true;
-    app.navigate(docs);
-    click_item_by_name(app, L"Project Plan.md");
-    app.key_down(VK_DELETE, false, false, false);
-    r.check("native_delete_no_custom_dialog",
-            !app.dialog_active() && !has_in(docs, L"Project Plan.md") && !app.notice_is_error() &&
-                app.notice().find(L"Recycle Bin") != std::wstring::npos);
-    click_item_by_name(app, L"Readme.docx");
-    app.key_down(VK_DELETE, false, true, false);
-    r.check("native_delete_permanent_no_dialog",
-            !app.dialog_active() && !has_in(docs, L"Readme.docx") &&
-                app.notice().find(L"Permanently deleted") != std::wstring::npos);
+    // Failure goes to the native error dialog seam; single platform call, item kept.
     fake.fail_delete = true;
-    click_item_by_name(app, L"Budget.xlsx");
     app.key_down(VK_DELETE, false, false, false);
     fake.fail_delete = false;
-    r.check("native_delete_failure_error_dialog",
-            !app.dialog_active() && has_in(docs, L"Budget.xlsx") &&
+    r.check("delete_failure_error_dialog",
+            fake.delete_calls == 6 && has_in(docs, L"Notes.txt") &&
                 app.notice().find(L"Delete failed") != std::wstring::npos && !app.notice_is_error() &&
                 has_error_dialog(fake, L"Delete failed|Access is denied"));
-    fake.native_delete_confirmation = false;
     app.shutdown();
 }
 
@@ -2653,6 +2771,268 @@ void flow_settings(FlowReport& r)
     dev_app.shutdown();
 }
 
+void flow_columns(FlowReport& r)
+{
+    const std::wstring docs = L"C:\\Users\\Alex\\Documents";
+    auto test_dpi = [&](int dpi, const char* tag) {
+        auto name = [&](const char* suffix) { return std::string("columns_") + tag + "_" + suffix; };
+        AppFixture f;
+        const int w = MulDiv(1200, dpi, 96);
+        const int h = MulDiv(760, dpi, 96);
+        boot(f, w, h, dpi, 1);
+        tests::FakePlatform& fake = f.fake;
+        ExplorerApp& app = *f.app;
+        app.navigate(docs);
+        menu_choose(app, app.layout().btn_view, { L"Details" });
+        auto rect_w = [](const RECT& x) { return static_cast<int>(x.right - x.left); };
+        auto col_ptr = [&](core::ColumnId id) -> const DetailCol* {
+            for (const auto& c : app.layout().detail_cols)
+                if (c.id == id)
+                    return &c;
+            return nullptr;
+        };
+        auto col_rect = [&](core::ColumnId id) -> RECT {
+            const DetailCol* c = col_ptr(id);
+            return c ? c->rect : RECT{};
+        };
+        auto labels = [&]() {
+            std::vector<std::wstring> out;
+            for (const auto& c : app.layout().detail_cols)
+                out.push_back(c.label);
+            return out;
+        };
+        auto header_cell_match = [&]() {
+            for (const auto& c : app.layout().detail_cols) {
+                const int stored = [&]() {
+                    for (const auto& p : app.columns())
+                        if (p.id == static_cast<int>(c.id))
+                            return p.width;
+                    return 0;
+                }();
+                if (c.rect.left != c.body_rect.left || c.rect.right != c.body_rect.right ||
+                    rect_w(c.rect) != MulDiv(stored, dpi, 96))
+                    return false;
+            }
+            return true;
+        };
+
+        // Default: explicit widths, no auto-fill, header/cell aligned.
+        const auto defaults = labels();
+        const int vp_w = static_cast<int>(app.layout().content_viewport.right - app.layout().content_viewport.left);
+        const int last_right = app.layout().detail_cols.empty() ? 0 : app.layout().detail_cols.back().rect.right;
+        r.check(name("default").c_str(),
+                defaults == std::vector<std::wstring>({ L"Name", L"Date modified", L"Type", L"Size" }) &&
+                    app.column_width(core::ColumnId::Name) == 280 &&
+                    app.column_width(core::ColumnId::DateModified) == 160 &&
+                    app.column_width(core::ColumnId::Type) == 160 &&
+                    app.column_width(core::ColumnId::Size) == 90 && header_cell_match() &&
+                    MulDiv(690, dpi, 96) < vp_w && last_right < app.layout().content_viewport.right &&
+                    app.layout().detail_h_scroll_max == 0);
+
+        // Move: drag Date modified after Type (whole column by id; widths unchanged).
+        const auto before_move = app.columns();
+        const RECT dm0 = col_rect(core::ColumnId::DateModified);
+        const RECT ty0 = col_rect(core::ColumnId::Type);
+        const int target_x = cx(ty0) + MulDiv(20, dpi, 96);
+        app.mouse_down(cx(dm0), cy(dm0), false, false, false, false);
+        app.mouse_move(target_x, cy(dm0));
+        const bool drag_state = app.header_dragging() &&
+                                app.header_drag_source() == static_cast<int>(core::ColumnId::DateModified) &&
+                                app.header_drop_index() == 2 && app.mouse_captured();
+        app.mouse_up(target_x, cy(dm0));
+        bool widths_same = app.columns().size() == before_move.size();
+        for (size_t i = 0; widths_same && i < before_move.size(); ++i)
+            widths_same = app.columns()[i].width == before_move[i].width;
+        r.check(name("move").c_str(),
+                drag_state && !app.header_dragging() &&
+                    labels() == std::vector<std::wstring>({ L"Name", L"Type", L"Date modified", L"Size" }) &&
+                    widths_same && header_cell_match());
+
+        // Sort click without drag still works.
+        click_rect(app, col_rect(core::ColumnId::Type));
+        r.check(name("sort_click").c_str(),
+                app.tab().sort == core::SortField::Type && app.tab().dir == core::SortDirection::Ascending);
+
+        // Hide/show Type by header menu; stored widths of other columns never change.
+        const auto before_toggle = app.columns();
+        click(app, cx(col_rect(core::ColumnId::Type)), cy(col_rect(core::ColumnId::Type)), false, false, true);
+        bool menu_ok = false;
+        if (app.menus().size() == 1 && app.menus()[0].kind == MenuKind::ColumnHeader) {
+            const auto& it = app.menus()[0].items;
+            menu_ok = it.size() == 15 && it[0].label == L"Size Column to Fit" &&
+                      it[1].label == L"Size All Columns to Fit" &&
+                      it[2].label == L"Default (fit all columns)" &&
+                      it[3].kind == MenuItem::Kind::Separator && it[13].kind == MenuItem::Kind::Separator &&
+                      it[4].label == L"Name" && it[4].checked && !it[4].enabled &&
+                      it[5].label == L"Type" && it[5].checked && it[5].enabled &&
+                      it[14].label == L"More\u2026" && app.menus()[0].rect.left == cx(col_rect(core::ColumnId::Type));
+        }
+        const bool hide_click = click_menu_label(app, L"Type");
+        bool toggle_widths_ok = app.columns().size() == before_toggle.size();
+        for (size_t i = 0; toggle_widths_ok && i < before_toggle.size(); ++i)
+            toggle_widths_ok = app.columns()[i].width == before_toggle[i].width;
+        const bool hidden_ok = !app.column_visible(core::ColumnId::Type) && labels().size() == 3 &&
+                               header_cell_match();
+        click(app, cx(col_rect(core::ColumnId::Name)), cy(col_rect(core::ColumnId::Name)), false, false, true);
+        const bool show_click = click_menu_label(app, L"Type");
+        toggle_widths_ok = toggle_widths_ok && app.columns().size() == before_toggle.size();
+        for (size_t i = 0; toggle_widths_ok && i < before_toggle.size(); ++i)
+            toggle_widths_ok = app.columns()[i].width == before_toggle[i].width;
+        r.check(name("hide_show").c_str(),
+                menu_ok && hide_click && hidden_ok && show_click &&
+                    app.column_visible(core::ColumnId::Type) && labels().size() == 4 &&
+                    toggle_widths_ok && header_cell_match());
+
+        // Resize: divider drag changes only its left column (by id); right columns shift; min clamp.
+        const RECT name0 = col_rect(core::ColumnId::Name);
+        const int div_x = name0.right;
+        const int div_y = (name0.top + name0.bottom) / 2;
+        const int dm_left_before_resize = col_rect(core::ColumnId::DateModified).left;
+        const auto widths_pre_resize = app.columns();
+        app.mouse_down(div_x, div_y, false, false, false, false);
+        const bool capture = app.detail_resizing() && app.mouse_captured();
+        app.mouse_move(div_x + MulDiv(30, dpi, 96), div_y);
+        app.mouse_up(div_x + MulDiv(30, dpi, 96), div_y);
+        int changed_count = 0;
+        bool only_name = app.columns().size() == widths_pre_resize.size();
+        for (size_t i = 0; only_name && i < widths_pre_resize.size(); ++i) {
+            if (app.columns()[i].width != widths_pre_resize[i].width) {
+                ++changed_count;
+                only_name = app.columns()[i].id == static_cast<int>(core::ColumnId::Name);
+            }
+        }
+        const int name_after30 = app.column_width(core::ColumnId::Name);
+        const int dm_left_after_resize = col_rect(core::ColumnId::DateModified).left;
+        const int shift_px = MulDiv(30, dpi, 96);
+        const bool right_shifted = std::abs((dm_left_after_resize - dm_left_before_resize) - shift_px) <= 1;
+        r.check(name("resize").c_str(),
+                capture && !app.detail_resizing() && only_name && changed_count == 1 &&
+                    std::abs(name_after30 - (widths_pre_resize[0].width + 30)) <= 1 && right_shifted &&
+                    header_cell_match() && fake.save_count > 0);
+        // Min clamp on Name divider.
+        const RECT name1 = col_rect(core::ColumnId::Name);
+        app.mouse_down(name1.right, div_y, false, false, false, false);
+        app.mouse_move(name1.right - MulDiv(2000, dpi, 96), div_y);
+        app.mouse_up(name1.right - MulDiv(2000, dpi, 96), div_y);
+        r.check(name("resize_min_clamp").c_str(),
+                app.column_width(core::ColumnId::Name) == core::column_min_width(core::ColumnId::Name) &&
+                    header_cell_match());
+
+        // Size Column to Fit includes the sort indicator on Type; Size All fits every visible
+        // column including the last; Default resets order/visibility and fits all (no auto-fill).
+        click(app, cx(col_rect(core::ColumnId::Type)), cy(col_rect(core::ColumnId::Type)), false, false, true);
+        const int type_before = app.column_width(core::ColumnId::Type);
+        const bool fit_click = click_menu_label(app, L"Size Column to Fit");
+        const int type_after = app.column_width(core::ColumnId::Type);
+        const int need_header_px = static_cast<int>(text_measure(app.fonts().sub, L"Type").cx) +
+                                   MulDiv(ui::metrics::kColPadLeft + ui::metrics::kColSortIndicator +
+                                              ui::metrics::kColPadRight,
+                                          dpi, 96);
+        const int type_px = MulDiv(type_after, dpi, 96);
+        r.check(name("size_to_fit").c_str(),
+                fit_click && type_after > 0 && type_after != type_before && type_px >= need_header_px - 1 &&
+                    header_cell_match());
+
+        const int size_before_all = app.column_width(core::ColumnId::Size);
+        click(app, cx(col_rect(core::ColumnId::Name)), cy(col_rect(core::ColumnId::Name)), false, false, true);
+        const bool fit_all_click = click_menu_label(app, L"Size All Columns to Fit");
+        bool all_changed = true;
+        for (core::ColumnId id : { core::ColumnId::Name, core::ColumnId::Type, core::ColumnId::DateModified,
+                                   core::ColumnId::Size }) {
+            all_changed = all_changed && app.column_width(id) >= core::column_min_width(id);
+        }
+        const int last_w = app.column_width(core::ColumnId::Size);
+        const int last_right_after = app.layout().detail_cols.empty() ? 0
+                                                                        : app.layout().detail_cols.back().rect.right;
+        r.check(name("size_all_fit_includes_last").c_str(),
+                fit_all_click && all_changed && last_w != size_before_all && last_w < size_before_all &&
+                    header_cell_match() && last_right_after < app.layout().content_viewport.right);
+
+        // Default (fit all columns): resets order/visibility and fits all visible incl. last.
+        click(app, cx(col_rect(core::ColumnId::Name)), cy(col_rect(core::ColumnId::Name)), false, false, true);
+        const bool default_click = click_menu_label(app, L"Default (fit all columns)");
+        const int default_size_w = app.column_width(core::ColumnId::Size);
+        r.check(name("default_fit_all").c_str(),
+                default_click && labels() == std::vector<std::wstring>({ L"Name", L"Date modified", L"Type", L"Size" }) &&
+                    default_size_w < 90 && header_cell_match() &&
+                    app.layout().detail_cols.back().rect.right < app.layout().content_viewport.right);
+
+        // Stored widths stable across relayout/refresh/view toggle.
+        const auto stable_before = app.columns();
+        app.relayout();
+        app.refresh();
+        menu_choose(app, app.layout().btn_view, { L"Tiles" });
+        menu_choose(app, app.layout().btn_view, { L"Details" });
+        bool stable = app.columns().size() == stable_before.size();
+        for (size_t i = 0; stable && i < stable_before.size(); ++i)
+            stable = app.columns()[i].id == stable_before[i].id &&
+                     app.columns()[i].width == stable_before[i].width &&
+                     app.columns()[i].visible == stable_before[i].visible;
+        r.check(name("widths_stable").c_str(), stable && header_cell_match());
+
+        // Horizontal overflow: header + row cells share the same shifted x rects.
+        app.set_size(MulDiv(640, dpi, 96), MulDiv(720, dpi, 96));
+        const bool overflow = app.layout().detail_h_scroll_max > 0 &&
+                              app.layout().detail_hscroll_track.right > app.layout().detail_hscroll_track.left &&
+                              app.layout().content_viewport.bottom < app.layout().detail_hscroll_track.bottom + 1;
+        const int before_x = col_rect(core::ColumnId::DateModified).left;
+        const int before_body_x = col_ptr(core::ColumnId::DateModified)
+                                      ? col_ptr(core::ColumnId::DateModified)->body_rect.left
+                                      : 0;
+        app.mouse_wheel(-120, true);
+        const int off = app.layout().detail_h_scroll;
+        const int after_x = col_rect(core::ColumnId::DateModified).left;
+        const int after_body_x = col_ptr(core::ColumnId::DateModified)
+                                     ? col_ptr(core::ColumnId::DateModified)->body_rect.left
+                                     : 0;
+        r.check(name("hscroll_together").c_str(),
+                overflow && off > 0 && before_x == before_body_x && after_x == after_body_x &&
+                    before_x - after_x == off && header_cell_match());
+        app.mouse_wheel(120, true);
+        r.check(name("hscroll_back").c_str(), app.detail_h_scroll() == 0 && app.layout().detail_h_scroll == 0);
+        app.set_size(w, h);
+
+        // Persist a customized state and reload it in a fresh app (stable after restart).
+        click_rect(app, col_rect(core::ColumnId::DateModified));
+        app.mouse_down(cx(col_rect(core::ColumnId::DateModified)), cy(col_rect(core::ColumnId::DateModified)),
+                       false, false, false, false);
+        app.mouse_move(cx(col_rect(core::ColumnId::Type)) + MulDiv(20, dpi, 96),
+                       cy(col_rect(core::ColumnId::DateModified)));
+        app.mouse_up(cx(col_rect(core::ColumnId::Type)) + MulDiv(20, dpi, 96),
+                     cy(col_rect(core::ColumnId::DateModified)));
+        click(app, cx(col_rect(core::ColumnId::Name)), cy(col_rect(core::ColumnId::Name)), false, false, true);
+        click_menu_label(app, L"More\u2026");
+        click_rect(app, app.layout().col_dialog_rows[0]);
+        click_rect(app, app.layout().col_dialog_ok);
+        const auto saved = app.columns();
+        app.shutdown();
+        ExplorerApp app2(fake, &f.fake_icons);
+        app2.set_dpi(dpi);
+        app2.set_size(w, h);
+        app2.initialize();
+        app2.relayout();
+        bool reloaded = app2.columns().size() == saved.size();
+        for (size_t i = 0; reloaded && i < saved.size(); ++i)
+            reloaded = app2.columns()[i].id == saved[i].id && app2.columns()[i].width == saved[i].width &&
+                       app2.columns()[i].visible == saved[i].visible;
+        bool align2 = app2.tab().view == core::ViewMode::Details;
+        for (const auto& c : app2.layout().detail_cols)
+            align2 = align2 && c.rect.left == c.body_rect.left && c.rect.right == c.body_rect.right;
+        int saved_dm_width = -1;
+        for (const auto& p : saved)
+            if (p.id == static_cast<int>(core::ColumnId::DateModified))
+                saved_dm_width = p.width;
+        r.check(name("persist_restart").c_str(),
+                reloaded && align2 && app2.column_visible(core::ColumnId::FolderPath) &&
+                    app2.column_width(core::ColumnId::DateModified) == saved_dm_width &&
+                    saved_dm_width > 0);
+        app2.shutdown();
+    };
+    test_dpi(96, "100");
+    test_dpi(144, "150");
+    test_dpi(192, "200");
+}
+
 void flow_lightlink(FlowReport& r)
 {
     AppFixture f;
@@ -2751,6 +3131,9 @@ void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
     } else if (name == L"lightlink") {
         report.flow = "lightlink";
         flow_lightlink(report);
+    } else if (name == L"columns") {
+        report.flow = "columns";
+        flow_columns(report);
     }
     reports.push_back(report);
 }
@@ -2761,7 +3144,8 @@ int run_flows(const std::filesystem::path& out_dir, const std::wstring& selector
     std::filesystem::create_directories(out_dir, ec);
     std::vector<FlowReport> reports;
     const wchar_t* const kFlows[] = { L"nav",     L"menus",   L"tabs",     L"selection", L"marquee", L"icons",
-                                      L"theme",   L"fileops", L"context",  L"delete",    L"settings", L"lightlink" };
+                                      L"theme",   L"fileops", L"context",  L"delete",    L"settings", L"lightlink",
+                                      L"columns" };
     if (selector == L"all" || selector.empty()) {
         for (const wchar_t* flow : kFlows)
             run_flow(flow, reports);

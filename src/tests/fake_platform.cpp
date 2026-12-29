@@ -705,6 +705,16 @@ core::OpResult FakePlatform::rename_item(const std::wstring& path, const std::ws
 core::OpResult FakePlatform::delete_items(const std::vector<std::wstring>& paths, bool permanent)
 {
     core::OpResult result;
+    ++delete_calls;
+    if (cancel_next_delete) {
+        cancel_next_delete = false;
+        ops_log.push_back(std::wstring(permanent ? L"delete_permanent_cancel:" : L"delete_recycle_cancel:") +
+                          (paths.empty() ? std::wstring() : paths[0]));
+        result.ok = false;
+        result.cancelled = true;
+        result.error = L"The operation was canceled.";
+        return result;
+    }
     if (fail_delete) {
         ops_log.push_back(std::wstring(permanent ? L"delete_permanent:" : L"delete_recycle:") +
                           (paths.empty() ? std::wstring() : paths[0]));
@@ -858,9 +868,9 @@ void FakePlatform::open_new_window(const std::wstring& path) { ops_log.push_back
 void FakePlatform::open_folder_options() { ops_log.push_back(L"folder_options"); }
 void FakePlatform::add_network_location() { ops_log.push_back(L"add_network_location"); }
 
-bool FakePlatform::show_classic_context_menu(const std::vector<std::wstring>& paths,
-                                             const std::wstring& folder_path, int screen_x,
-                                             int screen_y)
+bool FakePlatform::enumerate_shell_context_menu(const std::vector<std::wstring>& paths,
+                                                const std::wstring& folder_path,
+                                                std::vector<core::ShellMenuEntry>& out)
 {
     std::wstring line = L"shell_menu:" + folder_path + L"|";
     for (size_t i = 0; i < paths.size(); ++i) {
@@ -868,9 +878,20 @@ bool FakePlatform::show_classic_context_menu(const std::vector<std::wstring>& pa
             line += L";";
         line += paths[i];
     }
-    line += L"@" + std::to_wstring(screen_x) + L"," + std::to_wstring(screen_y);
     ops_log.push_back(line);
-    return invoke_shell_menu;
+    if (!shell_context_menu_enabled || dev_flag || shell_context_menu_entries.empty()) {
+        out.clear();
+        return false;
+    }
+    out = shell_context_menu_entries;
+    return true;
+}
+
+bool FakePlatform::invoke_shell_context_menu_command(uint32_t command_id)
+{
+    shell_context_menu_invoked.push_back(command_id);
+    ops_log.push_back(L"shell_menu_cmd:" + std::to_wstring(command_id));
+    return true;
 }
 
 void FakePlatform::open_in_notepad(const std::wstring& path) { ops_log.push_back(L"notepad:" + path); }

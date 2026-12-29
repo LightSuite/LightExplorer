@@ -64,6 +64,21 @@ struct UpdateInstallResult {
     std::wstring error;
 };
 
+// One enumerated shell IContextMenu entry (bounded tree; icons are premultiplied BGRA).
+struct ShellMenuEntry {
+    std::wstring label;
+    std::wstring shortcut;
+    uint32_t command_id = 0;  // relative idCmdFirst offset for leaf commands
+    bool separator = false;
+    bool enabled = true;
+    bool checked = false;
+    bool radio = false;
+    int icon_w = 0;
+    int icon_h = 0;
+    std::vector<uint32_t> icon_bgra;
+    std::vector<ShellMenuEntry> submenu;
+};
+
 // UI-free platform seam. The real implementation lives in src/platform/win32_platform.cpp;
 // tests and the windowless harness use FakePlatform. Async completion callbacks are always
 // delivered on the UI thread (the real platform posts through its dispatcher).
@@ -113,9 +128,6 @@ public:
     virtual OpResult undo_delete() = 0;
     virtual OpResult copy_items(const std::vector<std::wstring>& paths,
                                 const std::wstring& dest_dir, bool move) = 0;
-    // True when delete_items itself shows the native Windows shell delete confirmation
-    // (IFileOperation); false for the deterministic in-app confirmation seam in the harness.
-    virtual bool platform_handles_delete_confirmation() const = 0;
     // Native Win11-style task dialog for failed file operations (operation name + OS error text).
     virtual void show_error_dialog(const std::wstring& title, const std::wstring& message) = 0;
 
@@ -132,13 +144,14 @@ public:
     virtual void open_folder_options() = 0;
     // Opens the Windows "Add a network location" wizard (best-effort shell dialog).
     virtual void add_network_location() = 0;
-    // Opens the native classic shell context menu (IContextMenu, including third-party
-    // extension verbs) at the given screen point for `paths`, or for the background of
-    // `folder_path` when `paths` is empty. Returns true when a verb was invoked. DEV/harness
-    // never touches the real shell (real platform refuses in DEV; fake records the request).
-    virtual bool show_classic_context_menu(const std::vector<std::wstring>& paths,
-                                           const std::wstring& folder_path, int screen_x,
-                                           int screen_y) = 0;
+    // Enumerates the real shell IContextMenu for the selection (or folder background when
+    // paths is empty) into a bounded item tree; invoke_shell_context_menu_command runs the
+    // chosen leaf command through the same live IContextMenu session. DEV/harness return false
+    // and the UI uses its built-in fallback items.
+    virtual bool enumerate_shell_context_menu(const std::vector<std::wstring>& paths,
+                                              const std::wstring& folder_path,
+                                              std::vector<ShellMenuEntry>& out) = 0;
+    virtual bool invoke_shell_context_menu_command(uint32_t command_id) = 0;
     // Opens a file in Notepad (context menu "Edit in Notepad" / "Open with > Notepad").
     virtual void open_in_notepad(const std::wstring& path) = 0;
     // Opens an https URL in the default browser (GitHub project link in Settings).

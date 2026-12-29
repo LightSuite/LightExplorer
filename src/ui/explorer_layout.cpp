@@ -47,9 +47,15 @@ MenuStyle ExplorerApp::menu_style(MenuKind kind)
     case MenuKind::MoreOptions:
         s.width = 324; s.icon_x = 22; s.icon_size = 18; s.text_x = 44; s.chevron_right = 12;
         break;
+    case MenuKind::ColumnHeader:
+        s.width = 240; s.row_h = 32; s.sep_h = 8; s.pad_top = 4; s.pad_bottom = 4;
+        s.mark_x = 18; s.text_x = 36; s.chevron_right = 14; s.sep_inset = 8;
+        s.check_marks = true;
+        break;
     case MenuKind::Context:
     case MenuKind::OpenWithSub:
     case MenuKind::SendToSub:
+    case MenuKind::ShellSub:
         // Real classic Win11 context menu measurements: 238 px wide, 24 px rows, 8 px separator
         // blocks with 4 px horizontal margin, 4 px top/bottom padding, text at 36 px leaving a
         // 16 px icon slot at 10 px for shell/third-party items (standard rows stay text-only),
@@ -89,7 +95,7 @@ void ExplorerApp::relayout()
     relayout_content_frame();
     relayout_nav_pane();
     layout_visuals();
-    layout_dialog();
+    layout_columns_dialog();
     layout_settings();
     position_menus();
 }
@@ -140,7 +146,7 @@ void ExplorerApp::relayout_nav_row()
     RECT* buttons[4] = { &layout_.back, &layout_.forward, &layout_.up, &layout_.refresh };
     for (int i = 0; i < 4; ++i) {
         const int cx = S(kNavBtnFirstCx + i * kNavBtnPitch);
-        *buttons[i] = { cx - S(kNavBtnPitch / 2), btn_y, cx + S(kNavBtnPitch / 2), btn_y + btn_h };
+        *buttons[i] = { cx - S(kNavBtnW / 2), btn_y, cx + S(kNavBtnW / 2), btn_y + btn_h };
     }
 
     const int top = S(kTabStripH + kAddrTop);
@@ -186,6 +192,15 @@ std::vector<Crumb> ExplorerApp::build_crumbs(const std::wstring& path) const
         return all;
     }
     const std::wstring norm = core::normalize_path_lexical(path);
+    // Known folders collapse to "<monitor icon> > Documents" instead of the full drive path.
+    static const wchar_t* const kKnownLabels[] = { L"Desktop", L"Downloads", L"Documents",
+                                                   L"Pictures", L"Music", L"Videos" };
+    for (int i = 0; i < static_cast<int>(core::KnownFolder::Count); ++i) {
+        const std::wstring kf =
+            core::normalize_path_lexical(platform_.known_folder(static_cast<core::KnownFolder>(i)));
+        if (!kf.empty() && core::iequals(kf, norm))
+            return { Crumb{ kKnownLabels[i], kf, {}, false, false } };
+    }
     std::wstring drive_root;
     if (core::is_drive_root(norm))
         drive_root = norm;
@@ -263,12 +278,32 @@ void ExplorerApp::compute_crumbs()
     }
 }
 
+bool ExplorerApp::cmd_new_enabled() const
+{
+    return !tabs_.empty() && !core::is_this_pc(tab().path);
+}
+
+bool ExplorerApp::cmd_selection_enabled() const
+{
+    return !tabs_.empty() && !core::is_this_pc(tab().path) &&
+           core::selected_count(tab().selected) > 0;
+}
+
+bool ExplorerApp::cmd_rename_enabled() const
+{
+    return cmd_selection_enabled() && core::selected_count(tab().selected) == 1;
+}
+
+bool ExplorerApp::cmd_paste_enabled() const
+{
+    return !tabs_.empty() && !core::is_this_pc(tab().path);
+}
+
 void ExplorerApp::relayout_command_bar()
 {
     layout_.command_bar = { 0, S(kCmdY), client_w_, S(kTopH) };
     const int top = S(kCmdY + kCmdTop);
     const int bottom = top + S(kCmdBtnH);
-    const int btn_h = S(kCmdBtnH);
     const int gap = S(kCmdGap);
     const int pad = S(kCmdPadX);
     const UiFont& cmd = fonts_.cmd;
@@ -287,7 +322,8 @@ void ExplorerApp::relayout_command_bar()
         const auto entries = selected_entries();
         if (!entries.empty()) {
             image_selected = entries[0]->is_image && !entries[0]->is_dir && !entries[0]->is_drive;
-            zip_selected = !entries[0]->is_dir && core::extension_lower(entries[0]->name) == L".zip";
+            zip_selected = !entries[0]->is_dir && !entries[0]->is_drive &&
+                           core::is_archive_file(entries[0]->name);
         }
     }
 
@@ -321,10 +357,18 @@ void ExplorerApp::relayout_command_bar()
             layout_.btn_rotate_left = {};
             layout_.btn_rotate_right = {};
             layout_.btn_extract_all = {};
-            layout_.btn_sort = {};
-            layout_.btn_view = {};
         }
+        // Sort and View stay visible in every state (compact icon pills in narrow windows).
+        const int sw = compact_pills ? icon_pill_w : sort_w;
+        const int vw = compact_pills ? icon_pill_w : view_w;
+        RECT s{ x, top, x + sw, bottom };
+        if (store) layout_.btn_sort = s;
+        x += sw + S(2);
+        RECT v{ x, top, x + vw, bottom };
+        if (store) layout_.btn_view = v;
+        x += vw;
         if (image_mode) {
+            x += S(4);
             RECT a{ x, top, x + bg_w, bottom };
             if (store) layout_.btn_set_bg = a;
             x += bg_w + S(2);
@@ -335,18 +379,12 @@ void ExplorerApp::relayout_command_bar()
             if (store) layout_.btn_rotate_right = c;
             x += rotr_w + S(8) + S(6);
         } else if (zip_mode) {
+            x += S(4);
             RECT e{ x, top, x + extract_w, bottom };
             if (store) layout_.btn_extract_all = e;
             x += extract_w + S(8) + S(6);
         } else {
-            const int sw = compact_pills ? icon_pill_w : sort_w;
-            const int vw = compact_pills ? icon_pill_w : view_w;
-            RECT s{ x, top, x + sw, bottom };
-            if (store) layout_.btn_sort = s;
-            x += sw + S(2);
-            RECT v{ x, top, x + vw, bottom };
-            if (store) layout_.btn_view = v;
-            x += vw + S(8) + S(6);
+            x += S(8) + S(6);
         }
         RECT m{ x, top, x + more_w, bottom };
         if (store) layout_.btn_more = m;
@@ -357,17 +395,13 @@ void ExplorerApp::relayout_command_bar()
     bool image_mode = image_selected;
     bool zip_mode = !image_mode && zip_selected;
     bool compact_pills = false;
-    int end = compute(image_mode, zip_mode, false, false);
-    if (end > layout_.btn_preview.left - S(8)) {
-        // Contextual groups do not fit in narrow windows: fall back to the standard bar.
+    const int limit = layout_.btn_preview.left - S(8);
+    if (compute(image_mode, zip_mode, false, false) > limit) {
+        // Contextual groups drop first in narrow windows; Sort/View remain (compact pills).
         image_mode = false;
         zip_mode = false;
-        compact_pills = true;
-        end = compute(false, false, true, false);
-        if (end > layout_.btn_preview.left - S(8))
-            compact_pills = false;
+        compact_pills = compute(false, false, false, false) > limit;
     }
-    (void)btn_h;
     compute(image_mode, zip_mode, compact_pills, true);
     layout_.show_image_actions = image_mode;
     layout_.show_zip_actions = zip_mode;
@@ -419,31 +453,62 @@ void ExplorerApp::relayout_content_frame()
 
     layout_.details_header = {};
     layout_.detail_cols.clear();
+    layout_.detail_total_w = 0;
+    layout_.detail_h_scroll = 0;
+    layout_.detail_h_scroll_max = 0;
+    layout_.detail_hscroll_track = {};
+    layout_.detail_hscroll_thumb = {};
     const TabState& t = tab();
     if (t.view == core::ViewMode::Details) {
-        const int vp_w = vp_r - vp_l;
-        const bool show_mod = vp_w >= S(380);
-        const bool show_type = vp_w >= S(560);
-        const int size_w = std::min(S(86), std::max(S(64), vp_w / 5));
-        const int mod_w = show_mod ? std::min(S(164), std::max(S(110), vp_w / 4)) : 0;
-        const int type_w = show_type ? std::min(S(176), std::max(S(110), vp_w / 4)) : 0;
-        const int name_w = std::max(S(80), vp_w - mod_w - type_w - size_w);
-        int x = vp_l;
-        auto add_col = [&](core::SortField field, const wchar_t* label, int w, bool right) {
-            DetailCol col;
-            col.field = field;
-            col.label = label;
-            col.right_align = right;
-            col.rect = { x, vp_t, x + w, vp_t + S(kDetailsHeaderH) };
-            layout_.detail_cols.push_back(col);
-            x += w;
+        const int vp_w = std::max(1, vp_r - vp_l);
+        struct VisibleCol {
+            core::ColumnId id;
+            int w;
         };
-        add_col(core::SortField::Name, L"Name", name_w, false);
-        if (show_mod)
-            add_col(core::SortField::DateModified, L"Date modified", mod_w, false);
-        if (show_type)
-            add_col(core::SortField::Type, L"Type", type_w, false);
-        add_col(core::SortField::Size, L"Size", size_w, true);
+        std::vector<VisibleCol> vis;
+        int total_w = 0;
+        for (const core::ColumnPref& pref : columns_) {
+            if (!pref.visible || pref.id < 0 || pref.id >= static_cast<int>(core::ColumnId::Count))
+                continue;
+            const core::ColumnId id = static_cast<core::ColumnId>(pref.id);
+            const int w = S(std::clamp(pref.width, core::column_min_width(id), 1200));
+            vis.push_back({ id, w });
+            total_w += w;
+        }
+        layout_.detail_total_w = total_w;
+        layout_.detail_h_scroll_max = std::max(0, total_w - vp_w);
+        const int max_logic =
+            static_cast<int>(std::lround(layout_.detail_h_scroll_max * 96.0 / std::max(1, dpi_)));
+        detail_h_scroll_ = std::clamp(detail_h_scroll_, 0, std::max(0, max_logic));
+        const int offset = std::min(S(detail_h_scroll_), layout_.detail_h_scroll_max);
+        layout_.detail_h_scroll = offset;
+        int body_bottom = vp_b;
+        if (layout_.detail_h_scroll_max > 0 && !vis.empty()) {
+            const int hh = S(kHScrollbarH);
+            body_bottom = std::max(vp_t + S(40), vp_b - hh);
+            layout_.content_viewport.bottom = body_bottom;
+            layout_.scrollbar_track.bottom = body_bottom;
+            layout_.detail_hscroll_track = { vp_l, body_bottom, vp_r, vp_b };
+            const int track_w = std::max(1, vp_r - vp_l);
+            const int thumb_w = std::max(
+                S(24), static_cast<int>((static_cast<long long>(track_w) * vp_w) / std::max(1, total_w)));
+            const int thumb_x = vp_l + static_cast<int>(static_cast<long long>(track_w - thumb_w) * offset /
+                                                       std::max(1, layout_.detail_h_scroll_max));
+            layout_.detail_hscroll_thumb = { thumb_x, body_bottom + S(2), thumb_x + thumb_w, vp_b - S(2) };
+        }
+        int x = vp_l - offset;
+        for (const VisibleCol& v : vis) {
+            DetailCol col;
+            col.id = v.id;
+            col.field = core::column_sort_field(v.id);
+            col.sortable = core::column_is_sortable(v.id);
+            col.label = core::column_label(v.id);
+            col.right_align = v.id == core::ColumnId::Size;
+            col.rect = { x, vp_t, x + v.w, vp_t + S(kDetailsHeaderH) };
+            col.body_rect = { x, vp_t + S(kDetailsHeaderH), x + v.w, body_bottom };
+            layout_.detail_cols.push_back(col);
+            x += v.w;
+        }
         layout_.details_header = { vp_l, vp_t, vp_r, vp_t + S(kDetailsHeaderH) };
     }
 }
@@ -656,32 +721,40 @@ void ExplorerApp::layout_visuals()
     }
 }
 
-void ExplorerApp::layout_dialog()
+void ExplorerApp::layout_columns_dialog()
 {
-    layout_.dialog_rect = {};
-    layout_.dialog_delete = {};
-    layout_.dialog_cancel = {};
-    layout_.dialog_close = {};
-    if (!confirm_active_)
+    layout_.col_dialog_rect = {};
+    layout_.col_dialog_ok = {};
+    layout_.col_dialog_cancel = {};
+    layout_.col_dialog_rows.clear();
+    if (!columns_dialog_active_)
         return;
-    const int w = std::min(S(kDialogW), std::max(S(300), client_w_ - S(24)));
-    const int h = std::min(S(kDialogH), std::max(S(190), client_h_ - S(24)));
+    const int extra_first = static_cast<int>(core::ColumnId::FolderPath);
+    const int count = static_cast<int>(core::ColumnId::Count);
+    const int row_count = std::max(0, count - extra_first);
+    const int w = std::min(S(340), std::max(S(260), client_w_ - S(24)));
+    const int pad = S(24);
+    const int title_h = S(52);
+    const int row_h = S(32);
+    const int btn_h = S(kButtonH);
+    const int h = title_h + S(4) + row_count * row_h + S(14) + btn_h + S(16);
     const int l = (client_w_ - w) / 2;
     const int t = (client_h_ - h) / 2;
-    layout_.dialog_rect = { l, t, l + w, t + h };
-    layout_.dialog_close = { l + w - S(12) - S(kDialogCloseSize), t + S(8),
-                             l + w - S(12), t + S(8) + S(kDialogCloseSize) };
-    const int btn_h = S(kButtonH);
-    const int yes_w = std::max(S(kDialogButtonMinW), static_cast<int>(text_measure(fonts_.body_strong, L"Yes").cx) +
-                                                      S(kDialogButtonPadX) * 2);
-    const int no_w = std::max(S(kDialogButtonMinW), static_cast<int>(text_measure(fonts_.body_strong, L"No").cx) +
-                                                     S(kDialogButtonPadX) * 2);
-    const int btn_y = layout_.dialog_rect.bottom - S(16) - btn_h;
-    const int right = layout_.dialog_rect.right - S(20);
-    // Win11 order: Yes (default, left) then No (right), bottom-right aligned.
-    layout_.dialog_cancel = { right - no_w, btn_y, right, btn_y + btn_h };
-    layout_.dialog_delete = { layout_.dialog_cancel.left - S(8) - yes_w, btn_y,
-                              layout_.dialog_cancel.left - S(8), btn_y + btn_h };
+    layout_.col_dialog_rect = { l, t, l + w, t + h };
+    int y = t + title_h + S(4);
+    for (int i = 0; i < row_count; ++i) {
+        layout_.col_dialog_rows.push_back(RECT{ l + S(8), y, l + w - S(8), y + row_h });
+        y += row_h;
+    }
+    const int btn_y = t + h - S(16) - btn_h;
+    const int right = l + w - pad;
+    const int ok_w = std::max(S(88), static_cast<int>(text_measure(fonts_.body_strong, L"OK").cx) +
+                                          S(kButtonPadX) * 2);
+    const int cancel_w = std::max(S(88), static_cast<int>(text_measure(fonts_.body_strong, L"Cancel").cx) +
+                                              S(kButtonPadX) * 2);
+    layout_.col_dialog_cancel = { right - cancel_w, btn_y, right, btn_y + btn_h };
+    layout_.col_dialog_ok = { layout_.col_dialog_cancel.left - S(8) - ok_w, btn_y,
+                              layout_.col_dialog_cancel.left - S(8), btn_y + btn_h };
 }
 
 void ExplorerApp::layout_settings()
@@ -758,7 +831,7 @@ void ExplorerApp::position_menus()
         const MenuStyle st = menu_style(m.kind);
         int w = S(st.width);
         if (m.kind == MenuKind::Context || m.kind == MenuKind::OpenWithSub ||
-            m.kind == MenuKind::SendToSub) {
+            m.kind == MenuKind::SendToSub || m.kind == MenuKind::ShellSub) {
             // Fit text + shortcut/chevron with the context insets; keep the 238 logical floor.
             for (const auto& it : m.items) {
                 if (it.kind != MenuItem::Kind::Item)

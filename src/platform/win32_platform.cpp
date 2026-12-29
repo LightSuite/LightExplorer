@@ -1260,11 +1260,6 @@ core::OpResult Win32Platform::copy_items(const std::vector<std::wstring>& paths,
     return r;
 }
 
-bool Win32Platform::platform_handles_delete_confirmation() const
-{
-    return true;
-}
-
 void Win32Platform::show_error_dialog(const std::wstring& title, const std::wstring& message)
 {
     TASKDIALOGCONFIG cfg{};
@@ -1533,25 +1528,23 @@ void Win32Platform::open_in_notepad(const std::wstring& path)
     }
 }
 
-bool Win32Platform::handle_menu_message(unsigned int msg, unsigned long long wparam, long long lparam,
-                                        long long* result)
+Win32Platform::~Win32Platform()
 {
-    if (result)
-        *result = 0;
-    auto* menu2 = static_cast<IContextMenu2*>(active_menu_);
-    if (!menu2)
-        return false;
-    if (msg != WM_DRAWITEM && msg != WM_MEASUREITEM && msg != WM_MENUCHAR &&
-        msg != WM_INITMENUPOPUP)
-        return false;
-    menu2->HandleMenuMsg(msg, static_cast<WPARAM>(wparam), static_cast<LPARAM>(lparam));
-    return true;
+    if (shell_menu_) {
+        static_cast<IContextMenu*>(shell_menu_)->Release();
+        shell_menu_ = nullptr;
+    }
 }
 
-bool Win32Platform::show_classic_context_menu(const std::vector<std::wstring>& paths,
-                                              const std::wstring& folder_path, int screen_x,
-                                              int screen_y)
+bool Win32Platform::enumerate_shell_context_menu(const std::vector<std::wstring>& paths,
+                                                  const std::wstring& folder_path,
+                                                  std::vector<core::ShellMenuEntry>& out)
 {
+    out.clear();
+    if (shell_menu_) {
+        static_cast<IContextMenu*>(shell_menu_)->Release();
+        shell_menu_ = nullptr;
+    }
     // DEV never loads third-party shell extensions; the harness uses FakePlatform instead.
     if (dev_ || !owner_)
         return false;
@@ -1568,19 +1561,18 @@ bool Win32Platform::show_classic_context_menu(const std::vector<std::wstring>& p
         Pidl(const Pidl&) = delete;
         Pidl& operator=(const Pidl&) = delete;
     };
-    auto parse = [](const std::wstring& path, PIDLIST_ABSOLUTE* out) {
-        *out = nullptr;
+    auto parse = [](const std::wstring& path, PIDLIST_ABSOLUTE* pidl) {
+        *pidl = nullptr;
         if (path.empty())
             return false;
         SFGAOF attrs = 0;
-        return SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, out, 0, &attrs)) && *out;
+        return SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, pidl, 0, &attrs)) && *pidl;
     };
 
-    // COM STA is already initialized on the UI thread; every interface below is released on
-    // all paths so a misbehaving handler cannot leak or keep the popup alive.
+    // COM STA on the UI thread; every interface is released on all paths, and enumeration is
+    // bounded (item/depth caps) so a misbehaving shell extension cannot hang the popup build.
     IContextMenu* menu = nullptr;
     if (paths.empty()) {
-        // Folder background: IContextMenu for the folder itself with an empty child list.
         if (folder_path.empty())
             return false;
         Pidl folder;
@@ -1606,7 +1598,6 @@ bool Win32Platform::show_classic_context_menu(const std::vector<std::wstring>& p
         }
         if (abs.empty())
             return false;
-        // Items in different folders (e.g. drives) fall back to the first item only.
         bool same_parent = true;
         for (size_t i = 1; i < abs.size(); ++i) {
             if (!core::iequals(core::parent_path(paths[i]), core::parent_path(paths[0]))) {
@@ -1642,36 +1633,159 @@ bool Win32Platform::show_classic_context_menu(const std::vector<std::wstring>& p
         menu->Release();
         return false;
     }
-    bool invoked = false;
-    if (SUCCEEDED(menu->QueryContextMenu(popup, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE))) {
-        // Forward owner-draw/menu messages to the handler so extension items render properly.
+    const UINT id_first = 1;
+    const UINT id_last = 0x7FFF;
+    bool ok = false;
+    if (SUCCEEDED(menu->QueryContextMenu(popup, 0, id_first, id_last, CMF_NORMAL | CMF_EXPLORE))) {
         IContextMenu2* menu2 = nullptr;
-        menu->QueryInterface(IID_IContextMenu2, reinterpret_cast<void**>(&menu2));
-        active_menu_ = menu2;
-        SetForegroundWindow(hwnd);
-        const UINT cmd = static_cast<UINT>(
-            TrackPopupMenuEx(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen_x, screen_y, hwnd, nullptr));
-        active_menu_ = nullptr;
-        if (menu2)
+        if (SUCCEEDED(menu->QueryInterface(IID_IContextMenu2, reinterpret_cast<void**>(&menu2))) && menu2) {
+            menu2->HandleMenuMsg(WM_INITMENUPOPUP, reinterpret_cast<WPARAM>(popup), 0);
             menu2->Release();
-        PostMessageW(hwnd, WM_NULL, 0, 0);
-        if (cmd >= 1) {
-            CMINVOKECOMMANDINFOEX info{};
-            info.cbSize = sizeof(info);
-            info.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
-            info.hwnd = hwnd;
-            info.lpVerb = MAKEINTRESOURCEA(cmd - 1);
-            info.lpVerbW = MAKEINTRESOURCEW(cmd - 1);
-            info.nShow = SW_SHOWNORMAL;
-            info.ptInvoke.x = screen_x;
-            info.ptInvoke.y = screen_y;
-            if (SUCCEEDED(menu->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&info))))
-                invoked = true;
         }
+        auto convert_icon = [](HBITMAP hbmp, core::ShellMenuEntry& entry) {
+            if (!hbmp || reinterpret_cast<ULONG_PTR>(hbmp) <= 0xFFFF)
+                return;
+            BITMAP bm{};
+            if (!GetObjectW(hbmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0 ||
+                bm.bmWidth > 256 || bm.bmHeight > 256)
+                return;
+            const int w = bm.bmWidth;
+            const int h = bm.bmHeight;
+            BITMAPINFO bi{};
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            std::vector<uint32_t> pixels(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+            HDC dc = CreateCompatibleDC(nullptr);
+            if (!dc)
+                return;
+            const int lines = GetDIBits(dc, hbmp, 0, static_cast<UINT>(h), pixels.data(), &bi, DIB_RGB_COLORS);
+            DeleteDC(dc);
+            if (lines <= 0)
+                return;
+            bool any_alpha = false;
+            for (uint32_t px : pixels)
+                if ((px >> 24) != 0) {
+                    any_alpha = true;
+                    break;
+                }
+            for (uint32_t& px : pixels) {
+                const uint32_t a = any_alpha ? (px >> 24) : 255u;
+                const uint32_t r = (px >> 16) & 0xFF;
+                const uint32_t g = (px >> 8) & 0xFF;
+                const uint32_t b = px & 0xFF;
+                if (a == 255u) {
+                    px = 0xFF000000u | (r << 16) | (g << 8) | b;
+                } else {
+                    const uint32_t pr = (r * a + 127) / 255;
+                    const uint32_t pg = (g * a + 127) / 255;
+                    const uint32_t pb = (b * a + 127) / 255;
+                    px = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                }
+            }
+            entry.icon_w = w;
+            entry.icon_h = h;
+            entry.icon_bgra = std::move(pixels);
+        };
+        int budget = 200;
+        auto walk = [&](auto&& self, HMENU hm, int depth, std::vector<core::ShellMenuEntry>& dst) -> void {
+            if (!hm || budget <= 0)
+                return;
+            int count = GetMenuItemCount(hm);
+            if (count < 0)
+                return;
+            if (count > 200)
+                count = 200;
+            for (int i = 0; i < count && budget > 0; ++i) {
+                MENUITEMINFOW mii{};
+                mii.cbSize = sizeof(mii);
+                mii.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_BITMAP;
+                if (!GetMenuItemInfoW(hm, static_cast<UINT>(i), TRUE, &mii))
+                    continue;
+                core::ShellMenuEntry entry;
+                if (mii.fType & MFT_SEPARATOR) {
+                    entry.separator = true;
+                    dst.push_back(std::move(entry));
+                    --budget;
+                    continue;
+                }
+                std::wstring text;
+                const int len = GetMenuStringW(hm, static_cast<UINT>(i), nullptr, 0, MF_BYPOSITION);
+                if (len > 0) {
+                    text.assign(static_cast<size_t>(len) + 1, L'\0');
+                    const int got = GetMenuStringW(hm, static_cast<UINT>(i), text.data(), len + 1, MF_BYPOSITION);
+                    text.resize(got > 0 ? static_cast<size_t>(got) : 0);
+                }
+                const size_t tab = text.find(L'\t');
+                if (tab != std::wstring::npos) {
+                    entry.shortcut = core::trim(text.substr(tab + 1));
+                    text.resize(tab);
+                }
+                std::wstring clean;
+                for (size_t c = 0; c < text.size(); ++c) {
+                    if (text[c] == L'&') {
+                        if (c + 1 < text.size() && text[c + 1] == L'&') {
+                            clean.push_back(L'&');
+                            ++c;
+                        }
+                        continue;
+                    }
+                    clean.push_back(text[c]);
+                }
+                entry.label = core::trim(clean);
+                if (entry.label.empty() && !mii.hSubMenu)
+                    continue;
+                entry.enabled = (mii.fState & (MF_GRAYED | MF_DISABLED)) == 0;
+                entry.checked = (mii.fState & MF_CHECKED) != 0;
+                entry.radio = (mii.fType & MFT_RADIOCHECK) != 0;
+                if (mii.wID >= id_first && mii.wID <= id_last)
+                    entry.command_id = static_cast<uint32_t>(mii.wID - id_first);
+                convert_icon(mii.hbmpItem, entry);
+                if (mii.hSubMenu && depth < 2)
+                    self(self, mii.hSubMenu, depth + 1, entry.submenu);
+                dst.push_back(std::move(entry));
+                --budget;
+            }
+        };
+        walk(walk, popup, 0, out);
+        bool has_item = false;
+        for (const auto& e : out) {
+            if (!e.separator) {
+                has_item = true;
+                break;
+            }
+        }
+        ok = has_item;
     }
     DestroyMenu(popup);
+    if (ok) {
+        shell_menu_ = menu;
+    } else {
+        out.clear();
+        menu->Release();
+    }
+    return ok;
+}
+
+bool Win32Platform::invoke_shell_context_menu_command(uint32_t command_id)
+{
+    if (dev_ || !shell_menu_)
+        return false;
+    auto* menu = static_cast<IContextMenu*>(shell_menu_);
+    shell_menu_ = nullptr;
+    CMINVOKECOMMANDINFOEX info{};
+    info.cbSize = sizeof(info);
+    info.fMask = CMIC_MASK_UNICODE;
+    info.hwnd = owner_ ? static_cast<HWND>(owner_) : nullptr;
+    info.lpVerb = MAKEINTRESOURCEA(command_id);
+    info.lpVerbW = MAKEINTRESOURCEW(command_id);
+    info.nShow = SW_SHOWNORMAL;
+    const HRESULT hr = menu->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&info));
     menu->Release();
-    return invoked;
+    return SUCCEEDED(hr);
 }
 
 core::OpResult Win32Platform::run_as_admin(const std::wstring& path)

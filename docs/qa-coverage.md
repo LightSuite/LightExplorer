@@ -1,17 +1,26 @@
 # LightExplorer — QA Coverage
 
 Reference map of automated checks. `PASS` means the check ran and passed in
-`build\LightExplorer-tests.exe` or `build\LightExplorerRender.exe` (2026-12-29, v0.1.10
-native IFileOperation delete dialog + harness confirm seam, Explorer `- Copy` collision names,
-classic context menu metrics (24 px rows, 36 px text, neutral chevrons, icon slot), submenu
-flip/clamp/scroll/keyboard anchoring, shell type names, native error task dialog, Fluent
-toolbar glyphs).
+`build\LightExplorer-tests.exe` or `build\LightExplorerRender.exe` (2026-12-29, v0.1.13:
+custom delete confirmation removed — Delete/Shift+Delete call `delete_items` once and show
+only the native IFileOperation dialog; Details view ordered `{id,width,visible}` column model
+with NO auto-fill (explicit logical widths, trailing space allowed), drag resize/reorder,
+double-click auto-fit, size-to-fit / size-all (incl. last) / Default (fit all columns), header
+context menu + More columns dialog, Shift+wheel + horizontal scrollbar moving header/rows
+together, persisted order/visibility/widths; real shell `IContextMenu` enumeration rendered in
+the themed classic-metrics popup with nested submenus/icons/disabled entries and invoke-by-id,
+built-in fallback without the "Show more options" wrapper; v0.1.12 top-chrome
+polish: Fluent icon glyphs, neutral light/dark chrome surfaces, known-folder breadcrumb, shell
+tab icon, disabled command no-hover, Sort/View always visible + Extract all after View;
+v0.1.10 native IFileOperation delete dialog, Explorer `- Copy` collision names, classic
+context menu metrics, submenu flip/clamp/scroll/keyboard anchoring, shell type names, native
+error task dialog, Fluent toolbar glyphs).
 
-## Pure core + FakePlatform (`build\LightExplorer-tests.exe`, marker `TEST_OK 236 checks`)
+## Pure core + FakePlatform (`build\LightExplorer-tests.exe`, marker `TEST_OK 241 checks`)
 - Identity and DEV fail-closed validation (production/DEV identity, exe-name DEV, isolated data
   dir valid/invalid cases).
-- Path/type helpers (incl. `is_audio_file`), formatting (size, capacity, item/selection
-  summary, drive labels).
+- Path/type helpers (incl. `is_audio_file`, `is_archive_file`), formatting (size, capacity,
+  item/selection summary, drive labels).
 - Icon/thumbnail cache identity: `icon_path_based` (.lnk/.exe/.zip/folders vs .txt/.pdf),
   `path_icon_cache_key` (case/path stable, changes with mtime/px/path), `ext_icon_cache_key`,
   `thumb_cache_key` (distinct from icon keys).
@@ -36,27 +45,64 @@ toolbar glyphs).
 - New-item names (folder/text/bitmap/shortcut/tabs), selection math.
 - Settings round-trip + clamping: includes `show_nav_pane`, `compact_view`,
   `item_check_boxes`, `nav_pane_width` (160..420 clamp, legacy `nav_width` key read),
-  reference defaults (Tiles, 222 nav, 275 pane).
+  reference defaults (Tiles, 222 nav, 275 pane); Details column settings normalized to a
+  12-column ordered `{id,width,visible}` permutation (`settings.columns_permutation`), Name
+  always visible + explicit width (`settings.columns_name_always_visible`), widths clamped
+  80/40..1200 with defaults for <=0 (`settings.columns_widths_clamped`), serialize/parse
+  round-trip (`settings.columns_roundtrip`).
 - FakePlatform: fixture counts (16/17), drives, preview text, folder/text/bitmap/shortcut/
   zip creation, copy/move/recycle/permanent delete (+ undo of last recycle delete),
   clipboard files + text, DEV-blocked background/integration/run-as-admin, integration
   on/off, sync enum, 4:3 thumbnails, archive logs (compress/extract, new window, folder
   options, add network location).
 
-## Windowless harness flows (`--flows build\qa\flows`, `FLOWS_DONE flows=12 checks=305 failures=0`)
+## Windowless harness flows (`--flows build\qa\flows`, `FLOWS_DONE flows=13 checks=340 failures=0`)
+- 0.1.13 `columns` (39 checks = 13 per DPI at 96 / 144 / 192 = 100% / 150% / 200%):
+  default explicit widths (Name 280 / Date modified 160 / Type 160 / Size 90 logical),
+  header/cell same x/width, no auto-fill (last.right < pane.right, no hscroll), drag reorder
+  Date modified after Type by id (widths unchanged), click-sort, hide/show Type by menu
+  (order/widths unchanged, exact 15-item ColumnHeader menu incl. Default), divider drag resize
+  changes only left column and shifts right columns, min clamp, Size Column to Fit includes
+  sort indicator, Size All Columns to Fit includes the last column (no fill), Default (fit all
+  columns) resets order/visibility and fits all, stored widths stable across relayout/refresh/
+  view switch, narrow-window horizontal overflow (reserved vertical scrollbar + bottom
+  hscroll track) where Shift+wheel shifts header and body rects together and back, shutdown +
+  fresh app reload preserves order/visibility/widths and alignment.
+- 0.1.13 real shell context menu seam (`context`): `shell_menu_items_icons_submenu` (fake
+  IContextMenu entries rendered with classic metrics 24 px rows/238+ width, stripped & labels,
+  separator, icon BGRA, nested ShellSub with enabled/disabled children, checked state, no
+  "Show more options" wrapper), `shell_menu_submenu_disabled_invoke` (hover opens submenu,
+  disabled click ignored, enabled leaf invokes shell id 11 once), `shell_menu_leaf_invoke`
+  (root leaf invokes id 7), `dev_shell_fallback_builtin` (DEV/failed enumeration uses built-in
+  items with no shell verb and no invoke).
+- 0.1.13 delete flow rewrite (`delete` 7 checks; `fileops` delete checks):
+  `delete_no_custom_overlay_state` (no in-app overlay/state), `delete_recycle_direct`
+  (1 platform `delete_items`, item recycled, notice, undo), `delete_native_cancel_seam`
+  (`fake.cancel_next_delete`, single call, item kept, neutral canceled notice),
+  `delete_permanent_direct` (Shift+Delete, 1 call), `delete_folder_single_call` /
+  `delete_multi_single_call` (single call each, cancel seam keeps items),
+  `delete_failure_error_dialog` (single call, item kept, native error seam); `fileops`
+  covers platform cancel seam + recycle + permanent + folder/multi no-overlay cancel.
+- 0.1.12 top-chrome checks: `nav` known-folder breadcrumb (`Documents` single crumb, monitor
+  icon rect before crumb, full `C: > Users > Alex > Projects` trail for other paths, address
+  edit keeps full `C:\` text + empty crumbs), `disabled_actions_no_hover` (nothing selected:
+  Cut/Copy/Rename/Share/Delete hit-test None and hover pixel stays `command_bar`; selected:
+  Cut hit + hover pixel `cmd_hover`), `theme` `chrome_neutral_surfaces` (pure-white light
+  fields, near-white command bar, neutral light/dark chrome, subtle `field_border`, dark
+  neutral equivalents), `icon_font_face` (Segoe Fluent Icons / MDL2 fallback) +
+  `fluent_glyph_codepoints` (all required E-codepoints), `icons` path requests now 3 incl.
+  tab folder path + `tab_shell_folder_icon` rendered from FakeIconProvider cache, `fileops`
+  `sort_view_always_visible` (no selection) and `extract_all_visible` (Extract all after
+  View/before More, Sort/View visible, hidden after extraction).
 - `nav`, `menus`, `tabs`, `selection`, `marquee`, `icons`, `theme`, `fileops`, `context`,
   `delete`, `settings`, `lightlink`.
 - `core`/FakePlatform additions: `unique_copy_name` (free keeps name, `image - Copy.png`,
   `image - Copy (2).png`, case-insensitive, `.gitignore - Copy`, README no ext, folder
   `Folder - Copy`/`(2)`, `.env - Copy.local`, 255-unit long name); Fake copy/move same-folder
   `- Copy`/`- Copy (2)`, folder copy, same-folder cut no-op, destination collision rename;
-  native-delete seam flag on/off; `show_error_dialog` logs `error_dialog:title|message`.
-- `delete` (15 checks): deterministic confirm model file/folder/multi text & 500x236 layout,
-  Tab focus, Enter=Yes default, No+Enter cancels, Esc/close X cancel, permanent wording,
-  recycle/permanent ops; native seam `native_delete_confirmation=true` calls delete_items
-  directly with no in-app dialog for recycle + permanent; injected delete failure opens the
-  error-dialog seam (`Delete failed|Access is denied`) with neutral status trail.
-- `context` additions: 24 px rows / 248 px tall background menu, cursor anchor, bottom-right
+  deterministic delete call counter / cancel-next / fail seams; `show_error_dialog` logs
+  `error_dialog:title|message`.
+- `context` additions: 24 px rows / 224 px tall fallback background menu, cursor anchor, bottom-right
   flip left+up, submenu attached at parent edge and top-aligned, flips left at right edge,
   switches with parent row, 300 px-high window clamps a tall submenu and wheel-scrolls it,
   Apps-key context menu anchored to selection + Up/Down/Right/Left/Esc navigation.
@@ -86,27 +132,26 @@ toolbar glyphs).
   hairline outline contrast 8..40, small-radius corner pixel, derived selection fill, dark
   content); caption hit rects 46x32 logical, close rightmost, centered in 40 px strip,
   `hit_test` returns CaptionClose/CaptionMax/CaptionMin on centers.
-- `context` (34 checks): background menu exact 12-row Win11 sequence (View / Sort by / Group
-  by / Refresh / sep / disabled Paste / sep / Undo Delete Ctrl+Z / sep / Add a network
-  location / sep / Properties / Show more options), icon-less rows, 238x328 logical panel,
-  scale+slide animation; background Show more options logs the classic shell seam; file
-  context exact ordering for a text file (bold Open / Edit in Notepad / Open with > / sep /
-  Compress to ZIP file / Copy as path / Share / Send to > / sep / Cut / Copy / sep / Create
-  shortcut / sep / Delete / Rename / sep / Properties / Show more options) with icon-less
-  rows and 238 width; Open with > (Choose another app / Notepad) and Send to > (Desktop /
-  Documents / Compressed (zipped) folder) submenus; Send to Desktop/Documents copy via
-  platform seam; multi-select states (Open/Cut/Copy/Create shortcut/Delete/Copy as path/
-  Share/Send to/Show more options enabled, Rename/Properties disabled, no single-only
-  entries) and multi-line Copy as path; Show more options logs selected paths + folder;
-  folder verbs (Open in new tab/window, Pin to Quick access, no Open with/Edit in Notepad);
-  archive verbs (Extract All... / Extract here) with extract-here platform seam; This PC
-  drive guard (Cut/Copy/Create shortcut/Delete/Rename disabled, Properties/Show more options
-  enabled); DEV disables Show more options on file + background; Undo Delete and network
-  location; image verbs, rotate, DEV background wall, Share notice.
+- `context`: built-in fallback background menu exact sequence (View / Sort by / Group by /
+  Refresh / sep / disabled Paste / sep / Undo Delete Ctrl+Z / sep / Add a network location /
+  sep / Properties), icon-less rows, 238x224 logical panel, scale+slide animation; fallback
+  file context exact ordering for a text file (bold Open / Edit in Notepad / Open with > / sep
+  / Compress to ZIP file / Copy as path / Share / Send to > / sep / Cut / Copy / sep / Create
+  shortcut / sep / Delete / Rename / sep / Properties) with icon-less rows and 238 width;
+  Open with > (Choose another app / Notepad) and Send to > (Desktop / Documents / Compressed
+  (zipped) folder) submenus; Send to Desktop/Documents copy via platform seam; multi-select
+  states (Open/Cut/Copy/Create shortcut/Delete/Copy as path/Share/Send to enabled,
+  Rename/Properties disabled, no single-only entries) and multi-line Copy as path; folder
+  verbs (Open in new tab/window, Pin to Quick access, no Open with/Edit in Notepad); archive
+  verbs (Extract All... / Extract here) with extract-here platform seam; This PC drive guard
+  (Cut/Copy/Create shortcut/Delete/Rename disabled, Properties enabled); real shell menu seam
+  (fake IContextMenu entries with separator/icon/submenu/disabled/checked/invoke + DEV
+  fallback); Undo Delete and network location; image verbs, rotate, DEV background wall,
+  Share notice.
 - `fileops` (47 checks): adds Explorer `- Copy` same-folder/collision/folder copy checks and
   paste-failure error dialog; context menu labels assert bold Open, Open with > and Send to >
   submenus, Edit in Notepad, Copy as path, Share, Cut/Copy, Create shortcut, Delete/Rename,
-  Properties, Show more options, and absence of Show in File Explorer; Open with > Choose
+  Properties, absence of Show more options and Show in File Explorer; Open with > Choose
   another app logs `open_with`; Edit in Notepad logs `notepad`; Properties/delete/copy/etc.
   unchanged.
 - `settings` (28 checks): More > Settings opens the modal overlay (blocks content clicks);
@@ -135,18 +180,45 @@ toolbar glyphs).
   `new_menu` — `RENDER_OK images=6`.
 - `all` matrix: 24 PNGs (light/dark x 96/144) — `RENDER_OK images=24`.
 - Extras: `details`, `details_group`, `group_grid`, `context` (richer Win11 file menu),
-  `context_bg` (empty-background Win11 context menu), `delete_confirm`, `more_menu`,
+  `context_bg` (empty-background Win11 context menu), `more_menu`,
   `show_sub`, `tiles`, `list`, `content`, `medium`, `small`, `xl`, `search`, `rename`,
-  `home`, `marquee`, `caption_hover`, `sidebar_resized`, and Settings/Updates states:
+  `home`, `marquee`, `caption_hover`, `sidebar_resized`, `zip_actions` (Archive.zip selected:
+  Sort/View + Extract all after View), `known_folder` (Documents: monitor > Documents),
+  `details_columns` (Details header normal), `details_hover` (Date modified hover pill),
+  `details_drag` (Date modified blue drag pill with chevron + insertion marker),
+  `column_menu` (Win11 ColumnHeader popup), `columns_more` (More columns dialog with Folder path
+  checked), `shell_context` (fake IContextMenu entries with icon/submenu/separator/disabled),
+  and Settings/Updates states:
   `settings` (idle), `settings_checking`, `settings_uptodate`, `settings_available`,
   `settings_downloading` (42% progress + Cancel), `settings_error`, `settings_installed`.
   Selector supports `screen@variant` (e.g. `context_bg@dark-96`, `settings@dark-96`).
+- Inspected 0.1.13 (targeted light-96 + dark-96): `details_columns` (explicit widths 280/160/
+  160/90 logical, empty space right of last Size column — no auto-fill — thin 1 px separators,
+  Name sort chevron, header/cell aligned), `details_hover` (Date modified rounded hover pill),
+  `details_drag` (Date modified sorted, blue-tinted rounded pill with chevron + accent
+  insertion marker), `column_menu` (cursor-anchored 240 px Win11 popup: Size Column to Fit /
+  Size All Columns to Fit / Default (fit all columns) / sep / Name muted disabled checked /
+  Date modified / Type / Size checked / Date created / Authors / Categories / Tags / Title /
+  sep / More…), `columns_more` (compact More columns dialog: Folder path checked + File
+  extension/Attributes unchecked, OK accent + Cancel), `details` light/dark (default 4 columns
+  + details pane; horizontal scrollbar appears only when columns overflow), `shell_context`
+  light/dark (fake shell IContextMenu popup: 24 px rows, 16 px icon at 10 px slot, text at
+  36 px, chevron for nested submenu, disabled Cut muted, separator), `context` & `context_bg`
+  fallback menus without Show more options; top-chrome renders folder/thispc/view_menu unchanged.
+- Inspected 0.1.12 (targeted light-96 + dark-96): `folder` (C:\, disabled Cut/Copy/Rename/
+  Share/Delete dimmed, neutral light nav row + near-white command bar + white bordered
+  address/search, 12 px nav arrows, 16 px Fluent command glyphs, monitor > Windows (C:)),
+  `thispc` (This PC: New disabled, Paste enabled, Cut/Copy/Rename/Share/Delete dimmed,
+  monitor > This PC), `view_menu` (active View pill, Fluent Sort/View glyphs, menu intact),
+  `zip_actions` (Archive.zip selected: Sort/View + Extract all between View and ..., enabled
+  Cut/Copy/Rename/Share/Delete), `known_folder` (Documents: monitor > Documents, full path
+  hidden in crumbs). No clipping/overlap/off-center glyphs found.
 - Inspected 0.1.10 (targeted): `context` light-96 + dark-96 (238 px wide, 24 px rows, 36 px
   text start, 4 px padding/separator inset, neutral thin chevrons, bold Open, icon-less standard
   rows), `submenu_light-96` (`Send to >` attached to parent edge, top-aligned with hovered row,
-  previous submenu replaced, soft shadow), `delete_confirm` light/dark-96 (harness-only
-  deterministic confirm model: 500x236 surface, title/close, recycle icon 32 px, item icon
-  48 px, name/type/size, Yes accent outlined left + No right), `details_light-96` and
+  previous submenu replaced, soft shadow), `delete_confirm` light/dark-96 (historical:
+  harness-only deterministic confirm model, removed in 0.1.13 in favor of the single native
+  IFileOperation dialog), `details_light-96` and
   `folder_light-96` (Fluent Copy/Rename/Share toolbar glyphs, type column/details pane read
   `entry.type_name`).
 - Inspected 0.1.9 (targeted): `context` light-96 + dark-96 (bold Open, text-only rows,
@@ -210,11 +282,11 @@ toolbar glyphs).
   command dispatch.
 - Real-window DWM minimize/maximize/restore animation, close alpha fade and hover cursor
   (`IDC_SIZEWE`) were not captured from a live DEV window; verified by code + build only.
-- Real `Show more options` classic `IContextMenu` popup (query/invoke, owner-draw
-  `IContextMenu2` forwarding, third-party shell extensions like WinRAR/7-Zip/VS Code) was not
-  executed live in this pass: POSIX shell/GitHub CI can't exercise it and the harness uses
-  the FakePlatform seam + DEV wall. Code is STA COM on the UI thread, releases interfaces on
-  all paths, and refuses in DEV.
+- Live real-shell `IContextMenu` enumeration/invoke (QueryContextMenu bounded tree, submenu
+  `MFT_*` items, HBITMAP icon conversion, third-party shell extensions like WinRAR/7-Zip/VS
+  Code) was not executed against the real shell in this pass: the harness uses the
+  FakePlatform fake-list seam + DEV wall. Code is STA COM on the UI thread, bounds items/depth,
+  releases interfaces on all paths, falls back to built-in items, and refuses in DEV.
 - Live GitHub update check/download/install (WinHTTP GET releases/latest, `%TEMP%\LightExplorer-update`,
   BCrypt SHA-256 sidecar verification, silent setup `--wait-pid ... --relaunch`, portable zip
   tar fallback) was not executed against the real network in this pass; pure parsing/

@@ -55,6 +55,35 @@ enum class KnownFolder {
     Count,
 };
 
+// Details-view columns. Name..Title are listed in the header context menu; the remaining
+// columns are offered in the More columns dialog.
+enum class ColumnId {
+    Name = 0,
+    DateModified,
+    Type,
+    Size,
+    DateCreated,
+    Authors,
+    Categories,
+    Tags,
+    Title,
+    FolderPath,
+    FileExtension,
+    Attributes,
+    Count,
+};
+
+// One ordered persisted Details-view column entry; all column operations use the id.
+struct ColumnPref {
+    int id = static_cast<int>(ColumnId::Name);
+    int width = 0;  // logical 96-DPI px, always explicit
+    bool visible = true;
+};
+
+std::vector<ColumnPref> default_column_prefs();
+int column_default_width(ColumnId id);
+int column_min_width(ColumnId id);
+
 struct FileEntry {
     std::wstring name;       // on-disk name
     std::wstring path;       // absolute path
@@ -119,6 +148,9 @@ struct Settings {
     std::vector<std::wstring> tabs;
     int active_tab = 0;
     std::vector<std::wstring> pinned;  // quick access folder paths (known folder keys or paths)
+    // Details-view columns: one ordered list { id, width_logical, visible }. Name is always
+    // present/visible; widths are explicit logical px (never auto-filled by layout).
+    std::vector<ColumnPref> columns = default_column_prefs();
 };
 
 // ---- identity / DEV ----
@@ -152,6 +184,7 @@ std::wstring thumb_cache_key(const std::wstring& path, uint64_t mtime, int px);
 std::wstring display_name(const std::wstring& name, bool is_dir, bool show_extensions);
 bool is_image_file(const std::wstring& name);
 bool is_audio_file(const std::wstring& name);
+bool is_archive_file(const std::wstring& name);
 bool is_text_file(const std::wstring& name);
 std::wstring type_name_for(const std::wstring& name, bool is_dir);
 std::wstring format_drive_name(const std::wstring& label, const std::wstring& type_name, wchar_t letter);
@@ -216,6 +249,9 @@ std::wstring default_new_shortcut_name(const std::vector<std::wstring>& existing
 const wchar_t* view_mode_label(ViewMode mode);
 const wchar_t* sort_field_label(SortField field);
 const wchar_t* group_field_label(GroupField field);
+const wchar_t* column_label(ColumnId id);
+bool column_is_sortable(ColumnId id);
+SortField column_sort_field(ColumnId id);
 std::wstring tab_title_for(const std::wstring& path, const std::vector<DriveInfo>& drives);
 
 // ---- settings ----

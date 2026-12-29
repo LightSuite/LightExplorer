@@ -3,6 +3,31 @@
 Extends global (`~/.config/opencode/AGENTS.md`) and workspace (`windows_tools/AGENTS.md`).
 Read `docs/agents/memory.md` first and update it at task close.
 
+## UI layout & columns contract (mandatory)
+
+Follow the workspace contract in `windows_tools/AGENTS.md` ("UI layout & columns contract")
+verbatim for this repo. Summary of non-negotiables:
+- Pure single-source layout in `explorer_layout.cpp` (`layout_columns`/relayout) returns every
+  header/cell/divider/scrollbar rect; paint, hit-test, menus and tests only read them (no extra
+  offsets/widths, metrics from `metrics.h`, DPI-scaled).
+- One ordered persisted list `{id, width_logical, visible}` used by id (never index) for header,
+  rows, sort, resize, reorder and visibility; `Name` always present; order/widths/visibility survive
+  refresh/view/DPI/window resize and restart (validated on load).
+- **No auto-fill**: last column keeps its own width; empty space to its right is allowed; if
+  columns overflow use horizontal scroll with header+rows moving together. Never assert/align
+  `last_column.right == pane.right`. Dragging a divider changes only the left column (min clamp);
+  window/splitter resize never changes stored widths. `Size Column to Fit` = widest header/cell text
+  + margins; `Size All Columns to Fit` fits all visible columns including the last; `Default (fit
+  all columns)` resets order/visibility + fits all.
+- Classic file context menus: items/actions come from real shell `IContextMenu`, custom-drawn only
+  with classic metrics (24px rows, ~36px text start, subtle 1px dividers); no "Show more options"
+  wrapper; no hardcoded third-party verbs. Native-first elsewhere: `IFileOperation`,
+  `IProgressDialog`, `IFileOpenDialog`/`IFileSaveDialog`, `TaskDialogIndirect`,
+  `IShellItemImageFactory`, Segoe Fluent Icons (+ MDL2 fallback), system font.
+- Before claiming done: extend `render_main.cpp` tests for move/resize/autofit columns at
+  100/150/200% DPI (header/cell same x/width, persistence, fit-all includes last, stable after
+  relayout/restart, no clipping); report failures/could-not-run and show actual test output.
+
 ## Purpose and architecture
 
 - Native Win32 C++17 file manager with Windows 11 File Explorer look & feel (Mica Alt
@@ -33,14 +58,17 @@ Read `docs/agents/memory.md` first and update it at task close.
 ## Build, tests, and harness
 
 - Fast iteration: `scripts\build.bat skip-tests` (compile only; app + DEV copy + setup).
-- Full gate: `cmd /c scripts\build.bat` -> `TEST_OK 236 checks`, builds
+- Full gate: `cmd /c scripts\build.bat` -> `TEST_OK 241 checks`, builds
   `LightExplorer.exe`, `LightExplorer-DEV.exe`, `LightExplorerSetup.exe`,
   `LightExplorerRender.exe`, prints `BUILD_OK`. MinGW-w64 UCRT64 required.
 - Harness: `build\LightExplorerRender.exe --render build\qa\renders [screen|all]` (default
   light-96 primary screens; `all` = light/dark x 96/144 matrix; extras incl. `home`,
-  `marquee`, `caption_hover`, `settings*`, `submenu`); `--flows build\qa\flows [flow|all]`
-  (nav, menus, tabs, selection, marquee, icons, theme, fileops, context, delete, settings,
-  lightlink -> `ASSERT`, `FLOWS_DONE flows=12 checks=305`). No `--qa` flag.
+  `marquee`, `caption_hover`, `settings*`, `submenu`, `zip_actions`, `known_folder`,
+  `details_columns`, `details_hover`, `details_drag`, `column_menu`, `columns_more`,
+  `shell_context`);
+  `--flows build\qa\flows [flow|all]` (nav, menus, tabs, selection, marquee, icons, theme,
+  fileops, context, delete, settings, lightlink, columns -> `ASSERT`,
+  `FLOWS_DONE flows=13 checks=340`). No `--qa` flag.
 - Real-file DEV fixtures: `python scripts\make-fixtures.py [--out <dir>]` (default
   `build\qa\fixtures`; dev-only, never packaged). Use it + `LightExplorer-DEV.exe --dev
   --path <folder>` for PrintWindow smoke of real icons/thumbnails/previews/toggles.
@@ -63,10 +91,12 @@ Read `docs/agents/memory.md` first and update it at task close.
   files, registry, clipboard or shell.
 - Delete in production uses native `IFileOperation` UI (`delete_items`: owner window,
   Recycle Bin default `FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD`, Shift+Delete
-  permanent with `FOF_WANTNUKEWARNING`, no `FOF_NOCONFIRMATION`); Windows shows its own Win11
-  "Delete File/Folder/Multiple Items" dialog. `FakePlatform` keeps the deterministic in-app
-  confirm model (`platform_handles_delete_confirmation() == false`); operation failures go to
-  `Platform::show_error_dialog` (Win32 `TaskDialogIndirect`, Fake logs `error_dialog:`).
+  permanent with `FOF_WANTNUKEWARNING`, no `FOF_NOCONFIRMATION`); Windows shows its own single
+  Win11 "Delete File/Folder/Multiple Items" dialog. There is NO in-app delete confirmation
+  overlay/state in `ExplorerApp`: `request_delete` always calls `delete_items` once.
+  `FakePlatform` keeps deterministic `cancel_next_delete` / `fail_delete` / `delete_calls`
+  seams; operation failures go to `Platform::show_error_dialog` (Win32 `TaskDialogIndirect`,
+  Fake logs `error_dialog:`).
 - Shell integration is HKCU-only and reversible: folder/background/drive verb keys and
   `LightExplorer.Open` for the default manager; uninstall restores `none` defaults when
   LightExplorer owned them, and never deletes user settings. Setup is per-user `asInvoker`.

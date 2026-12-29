@@ -29,6 +29,8 @@ enum class MenuKind {
     MoreOptions,
     OpenWithSub,
     SendToSub,
+    ColumnHeader,
+    ShellSub,
 };
 
 enum class Command {
@@ -113,8 +115,13 @@ enum class Command {
     CtxSendDesktop,
     CtxSendDocuments,
     CtxSendZip,
-    CtxShowMoreOptions,
     MoreSettings,
+    ColumnSizeToFit,
+    ColumnSizeAllToFit,
+    ColumnDefaultFit,
+    ColumnToggle,
+    ColumnMore,
+    CtxShellCommand,
 };
 
 // Settings > Updates card state machine (one adaptive primary button + progress bar).
@@ -179,8 +186,11 @@ struct NavRow {
 };
 
 struct DetailCol {
+    core::ColumnId id = core::ColumnId::Name;
     core::SortField field = core::SortField::Name;
-    RECT rect{};  // absolute client rect of the header cell
+    bool sortable = true;
+    RECT rect{};       // absolute client rect of the header cell
+    RECT body_rect{};  // same x/width span for every row cell (layout single source)
     std::wstring label;
     bool right_align = false;
 };
@@ -226,13 +236,19 @@ struct Layout {
     RECT content_viewport{};
     RECT details_header{};
     std::vector<DetailCol> detail_cols;
+    int detail_total_w = 0;       // physical px sum of visible column widths
+    int detail_h_scroll = 0;      // physical px horizontal offset (clamped)
+    int detail_h_scroll_max = 0;  // physical px max horizontal scroll
+    RECT detail_hscroll_track{}, detail_hscroll_thumb{};
     RECT scrollbar_track{}, scrollbar_thumb{};
 
     RECT status_details_toggle{}, status_preview_toggle{};
 
-    RECT dialog_rect{}, dialog_delete{}, dialog_cancel{}, dialog_close{};
+    // Details-view "More columns" dialog (compact overlay with checkbox rows + OK/Cancel).
+    RECT col_dialog_rect{}, col_dialog_ok{}, col_dialog_cancel{};
+    std::vector<RECT> col_dialog_rows;
 
-    // Settings overlay (Win11 Fluent panel rendered in-window like the delete dialog).
+    // Settings overlay (Win11 Fluent panel rendered in-window).
     RECT settings_rect{}, settings_card{}, settings_close{}, settings_link{};
     RECT settings_update{}, settings_cancel{}, settings_progress{};
 };
@@ -250,6 +266,11 @@ struct MenuItem {
     bool bold = false;
     std::wstring shortcut;
     RECT rect{};
+    int data = -1;  // command payload (ColumnId or shell command id)
+    int shell_icon_w = 0;
+    int shell_icon_h = 0;
+    std::vector<uint32_t> shell_icon_bgra;  // premultiplied BGRA (real shell icon)
+    std::vector<MenuItem> children;         // dynamic submenu items (shell IContextMenu)
 };
 
 struct Menu {
@@ -304,9 +325,10 @@ struct Hit {
         CmdNew, CmdCut, CmdCopy, CmdPaste, CmdRename, CmdShare, CmdDelete,
         CmdSetBg, CmdRotateLeft, CmdRotateRight, CmdExtractAll,
         CmdSort, CmdView, CmdMore, CmdPreview,
-        NavChevron, NavRow, NavDivider, DetailHeader, Item,
+        NavChevron, NavRow, NavDivider, DetailHeader, DetailDivider, DetailHScroll, Item,
         StatusDetails, StatusPreview,
-        MenuItem, SubMenuItem, DialogDelete, DialogCancel, DialogClose,
+        MenuItem, SubMenuItem,
+        ColumnDialogRow, ColumnDialogOk, ColumnDialogCancel,
         SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink,
     };
     Kind kind = Kind::None;
@@ -348,7 +370,7 @@ public:
     void mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click);
     // `right` selects the right-button release path (held right-drag marquee then menu).
     void mouse_up(int x, int y, bool right = false);
-    void mouse_wheel(int delta);
+    void mouse_wheel(int delta, bool horizontal = false);
     bool key_down(int vk, bool ctrl, bool shift, bool alt);
     void char_input(wchar_t ch);
 
@@ -402,15 +424,19 @@ public:
     const std::vector<Menu>& menus() const { return menus_; }
     const std::wstring& notice() const { return notice_; }
     bool notice_is_error() const { return notice_error_; }
-    bool dialog_active() const { return confirm_active_; }
-    const std::wstring& dialog_title() const { return confirm_title_; }
-    const std::wstring& dialog_message() const { return confirm_message_; }
-    const std::wstring& dialog_name() const { return confirm_name_; }
-    const std::wstring& dialog_type_line() const { return confirm_type_line_; }
-    const std::wstring& dialog_size_line() const { return confirm_size_line_; }
-    int dialog_focus() const { return dialog_focus_; }  // 0 = Yes, 1 = No
+    bool columns_dialog_active() const { return columns_dialog_active_; }
+    bool detail_resizing() const { return column_resize_active_; }
+    bool header_dragging() const { return header_press_active_ && header_drag_active_; }
+    int header_drag_source() const { return static_cast<int>(header_drag_id_); }
+    int header_drop_index() const { return header_drop_index_; }
+    int header_menu_target() const { return static_cast<int>(column_menu_target_); }
+    int detail_h_scroll() const { return detail_h_scroll_; }
+    bool column_visible(core::ColumnId id) const;
+    int column_width(core::ColumnId id) const;
+    const std::vector<core::ColumnPref>& columns() const { return columns_; }
     bool rename_active() const { return rename_active_; }
     bool path_edit_active() const { return path_edit_active_; }
+    const std::wstring& path_edit_text() const { return path_edit_text_; }
     bool search_focused() const { return search_focus_; }
     bool preview_pane() const { return preview_pane_; }
     bool details_pane() const { return details_pane_; }
@@ -420,7 +446,8 @@ public:
     // True while a mouse press owns capture (rubber band, caption button press, nav resize).
     bool mouse_captured() const
     {
-        return marquee_active_ || nav_resize_active_ || pressed_.kind != Hit::Kind::None;
+        return marquee_active_ || nav_resize_active_ || column_resize_active_ || hscroll_drag_active_ ||
+               header_press_active_ || pressed_.kind != Hit::Kind::None;
     }
     bool nav_resizing() const { return nav_resize_active_; }
     int nav_width() const { return nav_width_; }
@@ -453,6 +480,11 @@ public:
 private:
     // layout
     int S(int logical) const;
+    // Command-bar enablement (single source for layout, paint, hit-test and input).
+    bool cmd_new_enabled() const;
+    bool cmd_selection_enabled() const;
+    bool cmd_rename_enabled() const;
+    bool cmd_paste_enabled() const;
     static MenuStyle menu_style(MenuKind kind);
     void relayout_tabs();
     void relayout_nav_row();
@@ -460,7 +492,7 @@ private:
     void relayout_content_frame();
     void relayout_nav_pane();
     void layout_visuals();
-    void layout_dialog();
+    void layout_columns_dialog();
     void layout_settings();
     void compute_crumbs();
     std::vector<Crumb> build_crumbs(const std::wstring& path) const;
@@ -488,8 +520,23 @@ private:
     void paint_status(Canvas& c);
     void paint_rename_overlay(Canvas& c);
     void paint_menus(Canvas& c);
-    void paint_dialog(Canvas& c);
+    void paint_columns_dialog(Canvas& c);
     void paint_settings(Canvas& c);
+    std::wstring column_value(const core::FileEntry& entry, core::ColumnId id) const;
+    int detail_col_fit_width(core::ColumnId id) const;
+    void auto_fit_column(core::ColumnId id);
+    void auto_fit_all_columns();
+    void reset_default_columns();
+    void toggle_column(core::ColumnId id);
+    void move_column(core::ColumnId dragged, int to_visible_index);
+    int header_drop_index_for_x(int x) const;
+    core::ColumnPref* column_pref(core::ColumnId id);
+    const core::ColumnPref* column_pref(core::ColumnId id) const;
+    void open_header_column_menu(int visible_col_index, POINT anchor);
+    void scroll_detail_horizontal(int logical_delta);
+    void open_columns_dialog();
+    void close_columns_dialog();
+    void apply_columns_dialog();
     uint64_t menu_clock_now() const;
     double menu_open_progress(const Menu& menu) const;
     void draw_menu(Canvas& c, const Menu& menu, bool submenu);
@@ -535,9 +582,7 @@ private:
     void commit_rename();
     void cancel_rename();
     void request_delete(bool permanent);
-    void confirm_delete();
     void perform_delete(const std::vector<std::wstring>& paths, bool permanent);
-    void cancel_dialog();
     void report_operation_error(const std::wstring& title, const std::wstring& detail);
     void copy_selection(bool cut);
     void paste_clipboard();
@@ -558,7 +603,7 @@ private:
     void cmd_extract_here();
     void cmd_edit_notepad();
     void cmd_send_to(core::KnownFolder folder);
-    void cmd_show_more_options();
+    void refresh_shell_context_menu();
     void settings_start_check();
     void settings_start_download();
     void settings_start_install();
@@ -592,14 +637,14 @@ private:
     void activate_hit(const Hit& hit, bool ctrl, bool shift, bool double_click);
     void open_menu(MenuKind kind, POINT anchor, bool from_context);
     void open_anchored_menu(MenuKind kind);
-    void open_submenu(MenuKind kind, bool focus_first = false);
+    void open_submenu(MenuKind kind, bool focus_first = false, int parent_row = -1);
     void open_context_menu_keyboard();
     void menu_move_focus(int delta);
     bool menu_activate_hover();
     void close_menus();
     std::vector<MenuItem> build_menu_items(MenuKind kind) const;
     void position_menus();
-    void execute_command(Command command);
+    void execute_command(Command command, int data = -1);
     void invalidate();
     void set_notice(const std::wstring& text, bool error = false);
     const core::ThumbResult* thumb_for(const core::FileEntry& entry, int px);
@@ -668,17 +713,29 @@ private:
     std::vector<char> marquee_base_;
     POINT context_anchor_{};  // client point where the open context menu was requested
 
-    bool confirm_active_ = false;
-    std::vector<std::wstring> confirm_paths_;
-    bool confirm_permanent_ = false;
-    int dialog_focus_ = 0;  // 0 = Yes (default), 1 = No
-    std::wstring confirm_title_;
-    std::wstring confirm_message_;
-    std::wstring confirm_name_;
-    std::wstring confirm_type_line_;
-    std::wstring confirm_size_line_;
-    core::FileEntry confirm_icon_entry_;
-    bool confirm_has_entry_ = false;
+    // Details-view columns: one ordered persisted list { id, width_logical, visible }.
+    std::vector<core::ColumnPref> columns_;
+    int detail_h_scroll_ = 0;  // logical px (clamped by layout)
+    bool hscroll_drag_active_ = false;
+    int hscroll_drag_offset_ = 0;
+    bool column_resize_active_ = false;
+    core::ColumnId column_resize_id_ = core::ColumnId::Name;
+    int column_resize_start_x_ = 0;
+    int column_resize_start_width_ = 0;  // logical px
+    bool header_press_active_ = false;
+    bool header_drag_active_ = false;
+    core::ColumnId header_drag_id_ = core::ColumnId::Name;
+    int header_press_x_ = 0;
+    int header_drop_index_ = -1;
+    core::ColumnId column_menu_target_ = core::ColumnId::Name;
+    bool columns_dialog_active_ = false;
+    std::vector<char> columns_pending_;
+    // Real shell IContextMenu snapshot for the open context menu (fallback built-in items
+    // when enumeration fails / DEV / FakePlatform default).
+    bool shell_menu_active_ = false;
+    std::vector<core::ShellMenuEntry> shell_entries_;
+    std::vector<std::wstring> shell_menu_paths_;
+    std::wstring shell_menu_folder_;
 
     std::vector<std::wstring> clipboard_paths_;
     bool clipboard_cut_ = false;

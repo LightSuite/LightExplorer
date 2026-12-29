@@ -438,7 +438,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             if (point_in_client_border(hwnd_, pt.x, pt.y, border, hit))
                 return hit;
         }
-        if (!app_->menus().empty() || app_->dialog_active() || app_->settings_active())
+        if (!app_->menus().empty() || app_->columns_dialog_active() || app_->settings_active())
             return HTCLIENT;
         if (pt.y < MulDiv(ui::metrics::kTabStripH, dpi_, 96)) {
             const ui::Hit h = app_->hit_test(pt.x, pt.y);
@@ -492,10 +492,13 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_SETCURSOR:
         if (LOWORD(lparam) == HTCLIENT && app_ && !closing_) {
             POINT pt{};
-            if (GetCursorPos(&pt) && ScreenToClient(hwnd_, &pt) &&
-                (app_->nav_resizing() || app_->hit_test(pt.x, pt.y).kind == ui::Hit::Kind::NavDivider)) {
-                SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-                return TRUE;
+            if (GetCursorPos(&pt) && ScreenToClient(hwnd_, &pt)) {
+                const ui::Hit::Kind hk = app_->hit_test(pt.x, pt.y).kind;
+                if (app_->nav_resizing() || app_->detail_resizing() || hk == ui::Hit::Kind::NavDivider ||
+                    hk == ui::Hit::Kind::DetailDivider) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
             }
         }
         break;
@@ -607,23 +610,12 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (GetCapture() == hwnd_)
             ReleaseCapture();
         return 0;
-    case WM_DRAWITEM:
-    case WM_MEASUREITEM:
-    case WM_MENUCHAR:
-    case WM_INITMENUPOPUP: {
-        // Classic shell context menu (Show more options) owner-draw/menu messages.
-        long long result = 0;
-        if (platform_ && platform_->handle_menu_message(msg, static_cast<unsigned long long>(wparam),
-                                                        static_cast<long long>(lparam), &result))
-            return static_cast<LRESULT>(result);
-        break;
-    }
     case WM_MOUSEWHEEL: {
         if (app_) {
             POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
             ScreenToClient(hwnd_, &pt);
             app_->mouse_move(pt.x, pt.y);
-            app_->mouse_wheel(GET_WHEEL_DELTA_WPARAM(wparam));
+            app_->mouse_wheel(GET_WHEEL_DELTA_WPARAM(wparam), (LOWORD(wparam) & MK_SHIFT) != 0);
         }
         return 0;
     }

@@ -22,10 +22,15 @@ constexpr wchar_t ChevronRight = L'\uE76C';
 constexpr wchar_t More = L'\uE712';
 constexpr wchar_t Check = L'\uE73E';
 constexpr wchar_t Pin = L'\uE718';
-// Real Explorer command-bar Segoe Fluent Icons glyphs (copy, rename, share).
+// Real Explorer command-bar / address-bar Segoe Fluent Icons glyphs.
+constexpr wchar_t Cut = L'\uE8C6';
 constexpr wchar_t Copy = L'\uE8C8';
+constexpr wchar_t Paste = L'\uE77F';
 constexpr wchar_t Rename = L'\uE8AC';
 constexpr wchar_t Share = L'\uE72D';
+constexpr wchar_t Delete = L'\uE74D';
+constexpr wchar_t Sort = L'\uE8CB';
+constexpr wchar_t Monitor = L'\uE7F4';
 }  // namespace glyph
 
 // Reference icon set (EXPLORER_UI_SPEC.md §17) drawn as vector line art so it stays crisp
@@ -50,8 +55,6 @@ enum class IconId {
     StatusList, StatusPreview, ContextShare, ContextRunAsAdmin, ContextPin, ContextTerminal,
     ContextOpenNew, ContextExtract, ContextPrint, ContextShield, ContextNewFolder, ChevronRight,
     CheckMark, AddressChevron, Magnifier, CloseIcon, NewTabPlus, PinIcon,
-    // Delete task dialog
-    DialogRecycle, DialogWarning,
 };
 
 // Draws a vector icon in a size×size box at (x, y). `color` is the primary stroke color,

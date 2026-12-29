@@ -25,6 +25,26 @@ bool rect_empty(const RECT& r)
 int rect_w(const RECT& r) { return std::max(0, static_cast<int>(r.right - r.left)); }
 int rect_h(const RECT& r) { return std::max(0, static_cast<int>(r.bottom - r.top)); }
 
+void draw_bgra_scaled(Canvas& c, const std::vector<uint32_t>& src, int sw, int sh, int dx, int dy, int dst)
+{
+    if (sw <= 0 || sh <= 0 || dst <= 0 || src.size() < static_cast<size_t>(sw) * static_cast<size_t>(sh))
+        return;
+    if (sw == dst && sh == dst) {
+        c.blend_premul(dx, dy, dst, dst, src.data(), sw * 4);
+        return;
+    }
+    std::vector<uint32_t> out(static_cast<size_t>(dst) * static_cast<size_t>(dst));
+    for (int y = 0; y < dst; ++y) {
+        const int sy = std::min(sh - 1, y * sh / dst);
+        for (int x = 0; x < dst; ++x) {
+            const int sx = std::min(sw - 1, x * sw / dst);
+            out[static_cast<size_t>(y) * static_cast<size_t>(dst) + static_cast<size_t>(x)] =
+                src[static_cast<size_t>(sy) * static_cast<size_t>(sw) + static_cast<size_t>(sx)];
+        }
+    }
+    c.blend_premul(dx, dy, dst, dst, out.data(), dst * 4);
+}
+
 void stroke_rect(Canvas& c, const RECT& r, int th, COLORREF color)
 {
     c.fill_rect(r.left, r.top, r.right, r.top + th, color);
@@ -88,10 +108,10 @@ void ExplorerApp::draw_field(Canvas& c, const RECT& r, bool focused)
 {
     const int radius = S(4);
     if (focused) {
-        c.fill_rect(r.left, r.top, r.right, r.bottom, theme_.field_focus_fill);
+        c.boxed(r.left, r.top, r.right, r.bottom, radius, theme_.field_focus_fill, theme_.field_border);
         c.fill_rect(r.left + S(2), r.bottom - S(2), r.right - S(2), r.bottom, theme_.field_underline);
     } else {
-        c.round_fill(r.left, r.top, r.right, r.bottom, radius, theme_.field_fill);
+        c.boxed(r.left, r.top, r.right, r.bottom, radius, theme_.field_fill, theme_.field_border);
     }
 }
 
@@ -164,7 +184,7 @@ void ExplorerApp::paint(Canvas& c)
     paint_status(c);
     paint_rename_overlay(c);
     paint_menus(c);
-    paint_dialog(c);
+    paint_columns_dialog(c);
     paint_settings(c);
 }
 
@@ -199,6 +219,25 @@ void ExplorerApp::paint_tab_strip(Canvas& c)
         else if (hovered)
             c.round_fill(r.left + S(1), r.top + S(2), r.right - S(1), r.bottom - S(2), S(6), theme_.tab_hover);
     }
+    // Real shell folder icon for the tab (async path cache; vector fallback while pending).
+    auto tab_folder_icon = [&](const std::wstring& path, int x, int y, int px) {
+        if (!icons_ || core::is_this_pc(path) || px <= 0)
+            return false;
+        core::FileEntry e;
+        e.path = path;
+        e.name = core::file_name(path);
+        if (e.name.empty())
+            e.name = path;
+        e.is_dir = true;
+        if (const core::IconImage* img = icons_->file_icon(e, px)) {
+            if (img->w == px && img->h == px && !img->bgra.empty()) {
+                c.blend_premul(x, y, img->w, img->h, img->bgra.data(), img->w * 4);
+                return true;
+            }
+        }
+        icons_->request_icon(e, px, [this]() { invalidate(); });
+        return false;
+    };
     for (size_t i = 0; i < layout_.tab_rects.size(); ++i) {
         const RECT r = layout_.tab_rects[i];
         const bool active = static_cast<int>(i) == active_;
@@ -209,8 +248,8 @@ void ExplorerApp::paint_tab_strip(Canvas& c)
         const int iy = r.top + (rect_h(r) - isz) / 2;
         if (core::is_this_pc(t.path))
             draw_pc_icon(c, ix, iy, isz);
-        else
-            draw_icon(c, IconId::NewFolder, ix, iy, isz, theme_.title_text_active, theme_.accent, &fonts_);
+        else if (!tab_folder_icon(t.path, ix, iy, isz))
+            draw_icon(c, IconId::NewFolder, ix, iy, isz, theme_.title_text_active, theme_.title_text_active, &fonts_);
         const RECT close = layout_.tab_close_rects[i];
         RECT tr{ r.left + S(34), r.top, close.left - S(2), r.bottom };
         c.text(active ? fonts_.tab : fonts_.tab_inactive, title, tr, DT_LEFT | DT_END_ELLIPSIS,
@@ -313,10 +352,9 @@ void ExplorerApp::paint_nav_row(Canvas& c)
     const int cy = S(kTabStripH + kNavBtnY + kNavBtn / 2);
     auto nav_button = [&](Hit::Kind kind, const RECT& r, wchar_t code, bool enabled) {
         if (enabled && hover_.kind == kind)
-            c.round_fill(r.left + S(8), r.top + S(2), r.right - S(8), r.bottom - S(2), S(4), theme_.cmd_hover);
-        const int gs = S(16);
-        RECT gr{ (r.left + r.right) / 2 - gs / 2, cy - gs / 2, (r.left + r.right) / 2 + gs / 2, cy + gs / 2 };
-        draw_glyph(c, fonts_.glyph, code, gr, enabled ? theme_.text : theme_.nav_disabled);
+            c.round_fill(r.left + S(2), r.top + S(2), r.right - S(2), r.bottom - S(2), S(4), theme_.cmd_hover);
+        // 12 px Fluent glyph centered in the 36x36 hit target (lighter than the 16 px toolbar icons).
+        draw_glyph(c, fonts_.glyph_small, code, r, enabled ? theme_.cmd_icon : theme_.cmd_disabled_icon);
     };
     nav_button(Hit::Kind::Back, layout_.back, glyph::Back, !t.back.empty());
     nav_button(Hit::Kind::Forward, layout_.forward, glyph::Forward, !t.forward.empty());
@@ -364,17 +402,17 @@ void ExplorerApp::paint_nav_row(Canvas& c)
         draw_icon(c, IconId::CloseIcon, ccx - cs / 2, cy - cs / 2, cs, theme_.text_secondary, theme_.text_secondary,
                   &fonts_);
     } else {
-        // Leading PC icon (also clickable -> This PC).
+        // Leading monochrome monitor glyph (still clickable -> This PC).
         const RECT ic = layout_.address_icon;
         if (!rect_empty(ic))
-            draw_pc_icon(c, ic.left, ic.top, rect_w(ic));
+            draw_glyph(c, fonts_.glyph, glyph::Monitor, ic, theme_.breadcrumb_text);
         for (size_t i = 0; i < layout_.crumbs.size(); ++i) {
             const Crumb& cr = layout_.crumbs[i];
             if (cr.chevron_before) {
                 const int cs = S(12);
                 const int ccx = cr.rect.left - S(10);
-                draw_icon(c, IconId::AddressChevron, ccx - cs / 2, cy - cs / 2, cs, theme_.breadcrumb_chevron,
-                          theme_.breadcrumb_chevron, &fonts_);
+                const RECT gr{ ccx - cs / 2, cy - cs / 2, ccx + cs / 2, cy + cs / 2 };
+                draw_glyph(c, fonts_.glyph_small, glyph::ChevronRight, gr, theme_.breadcrumb_chevron);
             }
             const bool hovered = !cr.is_ellipsis && hover_.kind == Hit::Kind::Crumb && hover_.index == static_cast<int>(i);
             if (hovered)
@@ -387,9 +425,10 @@ void ExplorerApp::paint_nav_row(Canvas& c)
             const RECT lr = layout_.crumbs.back().rect;
             const int cs = S(12);
             const int ccx = lr.right + S(6);
-            if (ccx + cs / 2 < addr.right - S(6))
-                draw_icon(c, IconId::AddressChevron, ccx - cs / 2, cy - cs / 2, cs, theme_.breadcrumb_chevron,
-                          theme_.breadcrumb_chevron, &fonts_);
+            if (ccx + cs / 2 < addr.right - S(6)) {
+                const RECT gr{ ccx - cs / 2, cy - cs / 2, ccx + cs / 2, cy + cs / 2 };
+                draw_glyph(c, fonts_.glyph_small, glyph::ChevronRight, gr, theme_.breadcrumb_chevron);
+            }
         }
     }
 
@@ -406,8 +445,9 @@ void ExplorerApp::paint_nav_row(Canvas& c)
         if (search_focus_)
             c.fill_rect(text_l, sr.top + S(7), text_l + std::max(1, S(1)), sr.bottom - S(9), theme_.text);
         const int ms = S(16);
-        draw_icon(c, IconId::Magnifier, sr.right - S(28), cy - ms / 2, ms, theme_.breadcrumb_chevron,
-                  theme_.breadcrumb_chevron, &fonts_);
+        const int mx = sr.right - S(28);
+        const RECT mr{ mx, cy - ms / 2, mx + ms, cy + ms / 2 };
+        draw_glyph(c, fonts_.glyph, glyph::Search, mr, theme_.breadcrumb_chevron);
     } else {
         c.text(fonts_.breadcrumb, t.search, RECT{ text_l, sr.top, text_r, sr.bottom },
                DT_LEFT | DT_END_ELLIPSIS, theme_.text);
@@ -420,8 +460,9 @@ void ExplorerApp::paint_nav_row(Canvas& c)
         if (hover_.kind == Hit::Kind::SearchClear)
             c.round_fill(clr.left + S(2), clr.top + S(2), clr.right - S(2), clr.bottom - S(2), S(4), theme_.cmd_hover);
         const int cs = S(12);
-        draw_icon(c, IconId::CloseIcon, (clr.left + clr.right) / 2 - cs / 2, cy - cs / 2, cs, theme_.text_secondary,
-                  theme_.text_secondary, &fonts_);
+        const RECT cr{ (clr.left + clr.right) / 2 - cs / 2, cy - cs / 2, (clr.left + clr.right) / 2 + cs / 2,
+                       cy + cs / 2 };
+        draw_glyph(c, fonts_.glyph_small, glyph::Cancel, cr, theme_.text_secondary);
     }
 }
 
@@ -431,22 +472,16 @@ void ExplorerApp::paint_command_bar(Canvas& c)
         return;
     const RECT nb = layout_.btn_new;
     const int cy = (nb.top + nb.bottom) / 2;
-    const bool this_pc = core::is_this_pc(tab().path);
-    const size_t sel = core::selected_count(tab().selected);
-    const bool has_sel = sel > 0 && !this_pc;
+    const bool new_enabled = cmd_new_enabled();
+    const bool sel_enabled = cmd_selection_enabled();
+    const bool paste_enabled = cmd_paste_enabled();
+    const bool rename_enabled = cmd_rename_enabled();
     const int isz = S(16);
     auto pill_bg = [&](const RECT& r, bool active) {
         if (active)
             c.round_fill(r.left, r.top, r.right, r.bottom, S(4), theme_.cmd_hover);
     };
-    auto icon_only = [&](Hit::Kind kind, const RECT& r, IconId icon, bool enabled) {
-        if (enabled && hover_.kind == kind && !rect_empty(r))
-            pill_bg(r, true);
-        draw_icon(c, icon, (r.left + r.right) / 2 - isz / 2, cy - isz / 2, isz,
-                  enabled ? theme_.cmd_icon : theme_.cmd_disabled_icon,
-                  enabled ? theme_.accent : theme_.cmd_disabled_icon, &fonts_);
-    };
-    // Real Explorer toolbar glyphs (Segoe Fluent Icons) for Copy / Rename / Share.
+    // Real Explorer toolbar glyphs (Segoe Fluent Icons, monochrome) at ~16 px logical.
     auto glyph_only = [&](Hit::Kind kind, const RECT& r, wchar_t code, bool enabled) {
         if (enabled && hover_.kind == kind && !rect_empty(r))
             pill_bg(r, true);
@@ -463,7 +498,7 @@ void ExplorerApp::paint_command_bar(Canvas& c)
             pill_bg(r, true);
         const int ix = compact_icon_only ? (r.left + r.right) / 2 - isz / 2 : r.left + S(kCmdPadX);
         draw_icon(c, icon, ix, cy - isz / 2, isz, enabled ? theme_.cmd_icon : theme_.cmd_disabled_icon,
-                  enabled ? theme_.accent : theme_.cmd_disabled_icon, &fonts_);
+                  enabled ? theme_.cmd_icon : theme_.cmd_disabled_icon, &fonts_);
         if (compact_icon_only)
             return;
         const int lx = ix + isz + S(4);
@@ -474,19 +509,42 @@ void ExplorerApp::paint_command_bar(Canvas& c)
             const int cs = S(kCmdChevronSize);
             const int cl = lx + lw + S(kCmdChevronGap);
             draw_glyph(c, fonts_.glyph_small, glyph::ChevronDown,
-                       RECT{ cl, cy - cs / 2, cl + cs, cy + cs / 2 }, theme_.cmd_icon);
+                       RECT{ cl, cy - cs / 2, cl + cs, cy + cs / 2 },
+                       enabled ? theme_.cmd_icon : theme_.cmd_disabled_icon);
+        }
+    };
+    auto text_pill_glyph = [&](Hit::Kind kind, const RECT& r, wchar_t code, const wchar_t* label, bool enabled,
+                               bool show_chevron, bool compact_icon_only) {
+        if (rect_empty(r))
+            return;
+        if (enabled && hover_.kind == kind)
+            pill_bg(r, true);
+        const int ix = compact_icon_only ? (r.left + r.right) / 2 - isz / 2 : r.left + S(kCmdPadX);
+        draw_glyph(c, fonts_.glyph, code, RECT{ ix, cy - isz / 2, ix + isz, cy + isz / 2 },
+                   enabled ? theme_.cmd_icon : theme_.cmd_disabled_icon);
+        if (compact_icon_only)
+            return;
+        const int lx = ix + isz + S(4);
+        const int lw = static_cast<int>(text_measure(fonts_.cmd, label).cx);
+        c.text(fonts_.cmd, label, RECT{ lx, r.top, lx + lw + S(2), r.bottom }, DT_LEFT | DT_END_ELLIPSIS,
+               enabled ? theme_.cmd_text : theme_.text_disabled);
+        if (show_chevron) {
+            const int cs = S(kCmdChevronSize);
+            const int cl = lx + lw + S(kCmdChevronGap);
+            draw_glyph(c, fonts_.glyph_small, glyph::ChevronDown,
+                       RECT{ cl, cy - cs / 2, cl + cs, cy + cs / 2 },
+                       enabled ? theme_.cmd_icon : theme_.cmd_disabled_icon);
         }
     };
 
-    // New (+ circle, accent; disabled on This PC).
-    const bool new_enabled = !this_pc;
+    // New (+ circle, monochrome; disabled on This PC).
     const bool new_active = (!menus_.empty() && menus_[0].kind == MenuKind::New) ||
                             (hover_.kind == Hit::Kind::CmdNew && new_enabled);
     if (new_active)
         pill_bg(nb, true);
     const int nix = nb.left + S(kCmdPadX);
     draw_icon(c, IconId::CmdNew, nix, cy - isz / 2, isz, new_enabled ? theme_.cmd_icon : theme_.cmd_disabled_icon,
-              new_enabled ? theme_.accent : theme_.cmd_disabled_icon, &fonts_);
+              new_enabled ? theme_.cmd_icon : theme_.cmd_disabled_icon, &fonts_);
     const int nlx = nix + isz + S(5);
     const int nlw = static_cast<int>(text_measure(fonts_.cmd, L"New").cx);
     c.text(fonts_.cmd, L"New", RECT{ nlx, nb.top, nlx + nlw + S(2), nb.bottom }, DT_LEFT | DT_END_ELLIPSIS,
@@ -495,60 +553,58 @@ void ExplorerApp::paint_command_bar(Canvas& c)
         const int cs = S(kCmdChevronSize);
         const int cl = nlx + nlw + S(kCmdChevronGap);
         draw_glyph(c, fonts_.glyph_small, glyph::ChevronDown,
-                   RECT{ cl, cy - cs / 2, cl + cs, cy + cs / 2 }, theme_.cmd_icon);
+                   RECT{ cl, cy - cs / 2, cl + cs, cy + cs / 2 },
+                   new_enabled ? theme_.cmd_icon : theme_.cmd_disabled_icon);
     }
 
-    icon_only(Hit::Kind::CmdCut, layout_.btn_cut, IconId::CmdCut, has_sel);
-    glyph_only(Hit::Kind::CmdCopy, layout_.btn_copy, glyph::Copy, has_sel);
-    icon_only(Hit::Kind::CmdPaste, layout_.btn_paste, IconId::CmdPaste, !this_pc);
-    glyph_only(Hit::Kind::CmdRename, layout_.btn_rename, glyph::Rename, has_sel && sel == 1);
-    glyph_only(Hit::Kind::CmdShare, layout_.btn_share, glyph::Share, has_sel);
-    icon_only(Hit::Kind::CmdDelete, layout_.btn_delete, IconId::CmdDelete, has_sel);
+    glyph_only(Hit::Kind::CmdCut, layout_.btn_cut, glyph::Cut, sel_enabled);
+    glyph_only(Hit::Kind::CmdCopy, layout_.btn_copy, glyph::Copy, sel_enabled);
+    glyph_only(Hit::Kind::CmdPaste, layout_.btn_paste, glyph::Paste, paste_enabled);
+    glyph_only(Hit::Kind::CmdRename, layout_.btn_rename, glyph::Rename, rename_enabled);
+    glyph_only(Hit::Kind::CmdShare, layout_.btn_share, glyph::Share, sel_enabled);
+    glyph_only(Hit::Kind::CmdDelete, layout_.btn_delete, glyph::Delete, sel_enabled);
 
     const int sep_top = nb.top + S(2);
     const int sep_bottom = nb.bottom - S(2);
     draw_separator_v(c, (nb.right + layout_.btn_cut.left) / 2 - S(1), sep_top, sep_bottom);
+    draw_separator_v(c, (layout_.btn_delete.right + layout_.btn_sort.left) / 2 - S(1), sep_top, sep_bottom);
 
-    if (layout_.show_image_actions) {
-        text_pill(Hit::Kind::CmdSetBg, layout_.btn_set_bg, IconId::CmdSetBackground, L"Set as background", true,
-                  false, false);
-        text_pill(Hit::Kind::CmdRotateLeft, layout_.btn_rotate_left, IconId::CmdRotateLeft, L"Rotate left", true,
-                  false, false);
-        text_pill(Hit::Kind::CmdRotateRight, layout_.btn_rotate_right, IconId::CmdRotateRight, L"Rotate right", true,
-                  false, false);
-        draw_separator_v(c, (layout_.btn_rotate_right.right + layout_.btn_more.left) / 2 - S(1), sep_top, sep_bottom);
-    } else if (layout_.show_zip_actions) {
-        text_pill(Hit::Kind::CmdExtractAll, layout_.btn_extract_all, IconId::CmdExtractAll, L"Extract all", true,
-                  false, false);
-        draw_separator_v(c, (layout_.btn_extract_all.right + layout_.btn_more.left) / 2 - S(1), sep_top, sep_bottom);
-    } else if (!rect_empty(layout_.btn_sort)) {
-        draw_separator_v(c, (layout_.btn_delete.right + layout_.btn_sort.left) / 2 - S(1), sep_top, sep_bottom);
+    // Sort and View always stay visible, then contextual groups, then overflow.
+    int group_right = layout_.btn_view.right;
+    if (!rect_empty(layout_.btn_sort)) {
         const bool sort_active = (!menus_.empty() && menus_[0].kind == MenuKind::Sort);
         const bool view_active = (!menus_.empty() && menus_[0].kind == MenuKind::View);
         if (sort_active)
             pill_bg(layout_.btn_sort, true);
         if (view_active)
             pill_bg(layout_.btn_view, true);
-        text_pill(Hit::Kind::CmdSort, layout_.btn_sort, IconId::CmdSort, L"Sort", true, true,
-                  layout_.cmd_compact_pills);
+        text_pill_glyph(Hit::Kind::CmdSort, layout_.btn_sort, glyph::Sort, L"Sort", true, true,
+                        layout_.cmd_compact_pills);
         text_pill(Hit::Kind::CmdView, layout_.btn_view, IconId::CmdView, L"View", true, true,
                   layout_.cmd_compact_pills);
-        draw_separator_v(c, (layout_.btn_view.right + layout_.btn_more.left) / 2 - S(1), sep_top, sep_bottom);
+        if (layout_.show_image_actions) {
+            text_pill(Hit::Kind::CmdSetBg, layout_.btn_set_bg, IconId::CmdSetBackground, L"Set as background",
+                      true, false, false);
+            text_pill(Hit::Kind::CmdRotateLeft, layout_.btn_rotate_left, IconId::CmdRotateLeft, L"Rotate left",
+                      true, false, false);
+            text_pill(Hit::Kind::CmdRotateRight, layout_.btn_rotate_right, IconId::CmdRotateRight,
+                      L"Rotate right", true, false, false);
+            group_right = layout_.btn_rotate_right.right;
+        } else if (layout_.show_zip_actions) {
+            text_pill(Hit::Kind::CmdExtractAll, layout_.btn_extract_all, IconId::CmdExtractAll, L"Extract all",
+                      true, false, false);
+            group_right = layout_.btn_extract_all.right;
+        }
+        draw_separator_v(c, (group_right + layout_.btn_more.left) / 2 - S(1), sep_top, sep_bottom);
     }
 
-    // More "..." button: three larger, clearly spaced Win11 dots centered in the button.
+    // More "..." Fluent glyph (E712), monochrome.
     {
         const RECT r = layout_.btn_more;
         const bool active = (!menus_.empty() && menus_[0].kind == MenuKind::More) || hover_.kind == Hit::Kind::CmdMore;
         if (active)
             pill_bg(r, true);
-        const double scale = dpi_ / 96.0;
-        const double cx = (r.left + r.right) / 2.0;
-        const double dot_cy = (r.top + r.bottom) / 2.0;
-        const double radius = kMoreDotDia * scale / 2.0;
-        const double pitch = kMoreDotPitch * scale;
-        for (int i = -1; i <= 1; ++i)
-            c.fill_disc(cx + i * pitch, dot_cy, radius, theme_.cmd_icon);
+        draw_glyph(c, fonts_.glyph, glyph::More, r, theme_.cmd_icon);
     }
 
     // Preview toggle (right aligned).
@@ -556,12 +612,10 @@ void ExplorerApp::paint_command_bar(Canvas& c)
         const RECT r = layout_.btn_preview;
         const bool active = preview_pane_;
         const bool hovered = hover_.kind == Hit::Kind::CmdPreview;
-        if (active)
-            pill_bg(r, true);
-        else if (hovered)
+        if (active || hovered)
             pill_bg(r, true);
         const int ix = r.left + S(kCmdPadX);
-        draw_icon(c, IconId::CmdPreview, ix, cy - isz / 2, isz, active ? theme_.cmd_icon : theme_.cmd_icon,
+        draw_icon(c, IconId::CmdPreview, ix, cy - isz / 2, isz, theme_.cmd_icon,
                   active ? theme_.accent : theme_.cmd_icon, &fonts_);
         const int lx = ix + isz + S(5);
         c.text(fonts_.cmd, L"Preview", RECT{ lx, r.top, r.right - S(4), r.bottom }, DT_LEFT | DT_END_ELLIPSIS,
@@ -782,38 +836,35 @@ void ExplorerApp::paint_row_item(Canvas& c, const TabState& t, const Visual& v, 
         return;
     }
 
-    const RECT vp = layout_.content_viewport;
+    // Rows and header read the same DetailCol x/width rects computed once in relayout; both
+    // clip to the viewport and shift together with the horizontal scroll offset.
     for (size_t i = 0; i < layout_.detail_cols.size(); ++i) {
         const DetailCol& col = layout_.detail_cols[i];
-        const int col_x = r.left + (col.rect.left - vp.left);
-        const int col_w = rect_w(col.rect);
-        if (i == 0) {
-            const int ix = col_x + S(8) + shift;
+        const int col_x = col.body_rect.left;
+        const int col_w = rect_w(col.body_rect);
+        if (col_x >= r.right || col_x + col_w <= r.left)
+            continue;
+        if (col.id == core::ColumnId::Name) {
+            const int ix = col_x + S(kColNameIconX) + shift;
             const int iy = r.top + (rect_h(r) - isz) / 2;
-            draw_thumb_or_icon(c, entry, RECT{ ix, iy, ix + isz, iy + isz }, isz, true);
-            c.text(fonts_.item, core::display_name(entry.name, entry.is_dir, show_extensions_),
-                   RECT{ col_x + S(28) + shift, r.top, col_x + col_w - S(6), r.bottom },
-                   DT_LEFT | DT_END_ELLIPSIS, theme_.item_text);
+            if (col_x >= r.left && col_x + col_w > r.left + S(20))
+                draw_thumb_or_icon(c, entry, RECT{ ix, iy, ix + isz, iy + isz }, isz, true);
+            const int text_l = std::max(static_cast<int>(r.left) + S(4), col_x + S(kColNameTextOffset) + shift);
+            const int text_r = std::min(static_cast<int>(r.right), col_x + col_w) - S(kColPadRight);
+            if (text_r > text_l)
+                c.text(fonts_.item, core::display_name(entry.name, entry.is_dir, show_extensions_),
+                       RECT{ text_l, r.top, text_r, r.bottom }, DT_LEFT | DT_END_ELLIPSIS, theme_.item_text);
             continue;
         }
-        std::wstring value;
-        switch (col.field) {
-        case core::SortField::DateModified:
-            value = core::format_filetime(entry.mtime);
-            break;
-        case core::SortField::Type:
-            value = entry.type_name;
-            break;
-        case core::SortField::Size:
-            value = entry.is_dir ? std::wstring() : core::format_size(entry.size);
-            break;
-        default:
-            break;
-        }
+        const std::wstring value = column_value(entry, col.id);
         if (value.empty())
             continue;
-        const RECT cell{ col_x + (col.right_align ? S(4) : S(8)), r.top,
-                         col_x + col_w - (col.right_align ? S(10) : S(6)), r.bottom };
+        const int pad_r = col.right_align ? S(kColPadRightAlign) : S(kColPadRight);
+        const int cell_l = std::max(static_cast<int>(r.left), col_x + S(kColPadLeft));
+        const int cell_r = std::min(static_cast<int>(r.right), col_x + col_w - pad_r);
+        if (cell_r <= cell_l)
+            continue;
+        const RECT cell{ cell_l, r.top, cell_r, r.bottom };
         c.text(fonts_.sub, value, cell, (col.right_align ? DT_RIGHT : DT_LEFT) | DT_END_ELLIPSIS, theme_.item_sub);
     }
     (void)t;
@@ -897,34 +948,77 @@ void ExplorerApp::paint_details_header(Canvas& c)
     const RECT hdr = layout_.details_header;
     c.fill_rect(hdr.left, hdr.top, hdr.right, hdr.bottom, theme_.content);
     c.fill_rect(hdr.left, hdr.bottom - std::max(1, S(1)), hdr.right, hdr.bottom, theme_.separator);
+    const int sep_w = std::max(1, S(1));
     for (size_t i = 0; i < layout_.detail_cols.size(); ++i) {
         const DetailCol& col = layout_.detail_cols[i];
-        if (hover_.kind == Hit::Kind::DetailHeader && hover_.index == static_cast<int>(i))
-            c.round_fill(col.rect.left + S(2), col.rect.top + S(4), col.rect.right - S(2), col.rect.bottom - S(5),
-                         S(4), theme_.hover_strong);
+        if (col.rect.left >= hdr.right)
+            break;
+        if (col.rect.right <= hdr.left)
+            continue;
+        const int cell_l = std::max(static_cast<int>(col.rect.left), static_cast<int>(hdr.left));
+        const int cell_r = std::min(static_cast<int>(col.rect.right), static_cast<int>(hdr.right));
+        const bool dragging = header_press_active_ && header_drag_active_ && col.id == header_drag_id_;
+        const bool hovered = (hover_.kind == Hit::Kind::DetailHeader && hover_.index == static_cast<int>(i)) ||
+                             (header_press_active_ && !header_drag_active_ && col.id == header_drag_id_);
+        if (dragging) {
+            c.boxed(cell_l + S(2), col.rect.top + S(4), cell_r - S(2), col.rect.bottom - S(5), S(4),
+                    theme_.column_drag_fill, theme_.column_drag_border);
+        } else if (hovered && !column_resize_active_) {
+            c.round_fill(cell_l + S(2), col.rect.top + S(4), cell_r - S(2), col.rect.bottom - S(5), S(4),
+                         theme_.hover_strong);
+        }
         const int tw = static_cast<int>(text_measure(fonts_.sub, col.label).cx);
-        const int pad_l = S(8);
-        const int pad_r = col.right_align ? S(10) : S(6);
+        const int pad_l = S(kColPadLeft);
+        const int pad_r = col.right_align ? S(kColPadRightAlign) : S(kColPadRight);
+        const COLORREF text_color = (dragging || hovered) ? theme_.text : theme_.text_secondary;
+        const bool sorted = col.sortable && t.sort == col.field;
         if (col.right_align) {
             c.text(fonts_.sub, col.label,
-                   RECT{ col.rect.left + pad_l, col.rect.top, col.rect.right - pad_r, col.rect.bottom },
-                   DT_RIGHT | DT_END_ELLIPSIS, theme_.text_secondary);
-            if (t.sort == col.field) {
-                const int cx = col.rect.right - pad_r - tw - S(18);
-                draw_glyph(c, fonts_.glyph_small,
-                           t.dir == core::SortDirection::Ascending ? glyph::ChevronUp : glyph::ChevronDown,
-                           RECT{ cx, col.rect.top, cx + S(14), col.rect.bottom }, theme_.text_secondary);
+                   RECT{ cell_l + pad_l, col.rect.top, cell_r - pad_r, col.rect.bottom },
+                   DT_RIGHT | DT_END_ELLIPSIS, text_color);
+            if (sorted) {
+                const int cx = cell_r - pad_r - tw - S(kColSortIndicator);
+                if (cx > cell_l + S(2))
+                    draw_glyph(c, fonts_.glyph_small,
+                               t.dir == core::SortDirection::Ascending ? glyph::ChevronUp : glyph::ChevronDown,
+                               RECT{ cx, col.rect.top, cx + S(14), col.rect.bottom }, text_color);
             }
         } else {
             c.text(fonts_.sub, col.label,
-                   RECT{ col.rect.left + pad_l, col.rect.top, col.rect.right - pad_r, col.rect.bottom },
-                   DT_LEFT | DT_END_ELLIPSIS, theme_.text_secondary);
-            if (t.sort == col.field) {
-                const int cx = col.rect.left + pad_l + tw + S(4);
-                draw_glyph(c, fonts_.glyph_small,
-                           t.dir == core::SortDirection::Ascending ? glyph::ChevronUp : glyph::ChevronDown,
-                           RECT{ cx, col.rect.top, cx + S(14), col.rect.bottom }, theme_.text_secondary);
+                   RECT{ cell_l + pad_l, col.rect.top, cell_r - pad_r, col.rect.bottom },
+                   DT_LEFT | DT_END_ELLIPSIS, text_color);
+            if (sorted) {
+                const int cx = cell_l + pad_l + tw + S(4);
+                if (cx + S(14) <= cell_r - pad_r)
+                    draw_glyph(c, fonts_.glyph_small,
+                               t.dir == core::SortDirection::Ascending ? glyph::ChevronUp : glyph::ChevronDown,
+                               RECT{ cx, col.rect.top, cx + S(14), col.rect.bottom }, text_color);
             }
+        }
+        if (i + 1 < layout_.detail_cols.size() && col.rect.right < hdr.right && col.rect.right > hdr.left) {
+            const bool hot = (hover_.kind == Hit::Kind::DetailDivider && hover_.index == static_cast<int>(i)) ||
+                             (column_resize_active_ && column_resize_id_ == col.id);
+            const int edge = col.rect.right;
+            c.fill_rect(edge - sep_w, col.rect.top + S(6), edge, col.rect.bottom - S(6),
+                        hot ? theme_.column_separator_hot : theme_.column_separator);
+        }
+    }
+    if (header_press_active_ && header_drag_active_ && header_drop_index_ >= 0) {
+        std::vector<const DetailCol*> remaining;
+        for (size_t i = 0; i < layout_.detail_cols.size(); ++i)
+            if (layout_.detail_cols[i].id != header_drag_id_)
+                remaining.push_back(&layout_.detail_cols[i]);
+        int bx = static_cast<int>(hdr.left);
+        if (remaining.empty()) {
+            bx = hdr.right;
+        } else if (header_drop_index_ < static_cast<int>(remaining.size())) {
+            bx = remaining[static_cast<size_t>(header_drop_index_)]->rect.left;
+        } else {
+            bx = std::min(static_cast<int>(hdr.right), static_cast<int>(remaining.back()->rect.right));
+        }
+        if (bx >= hdr.left && bx <= hdr.right) {
+            const int th = std::max(1, S(2));
+            c.fill_rect(bx - th / 2, hdr.top + S(3), bx - th / 2 + th, hdr.bottom - S(3), theme_.column_insert);
         }
     }
 }
@@ -1017,6 +1111,15 @@ void ExplorerApp::paint_content(Canvas& c)
         const bool hot = pt_in(layout_.scrollbar_track, mouse_.x, mouse_.y);
         c.round_fill(layout_.scrollbar_thumb.left, layout_.scrollbar_thumb.top, layout_.scrollbar_thumb.right,
                      layout_.scrollbar_thumb.bottom, S(3), hot ? theme_.scrollbar_hover : theme_.scrollbar);
+    }
+    if (!rect_empty(layout_.detail_hscroll_track)) {
+        const RECT tr = layout_.detail_hscroll_track;
+        c.fill_rect(tr.left, tr.top, tr.right, tr.bottom, theme_.content);
+        c.fill_rect(tr.left, tr.top, tr.right, tr.top + std::max(1, S(1)), theme_.separator);
+        const bool hot = hscroll_drag_active_ || hover_.kind == Hit::Kind::DetailHScroll;
+        c.round_fill(layout_.detail_hscroll_thumb.left, layout_.detail_hscroll_thumb.top,
+                     layout_.detail_hscroll_thumb.right, layout_.detail_hscroll_thumb.bottom, S(3),
+                     hot ? theme_.scrollbar_hover : theme_.scrollbar);
     }
 
     if (preview_pane_ || details_pane_)
@@ -1442,7 +1545,11 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, bool submenu)
                           it.enabled ? theme_.menu_check : theme_.menu_disabled, accent_col, &fonts_);
             }
         }
-        if (st.icons && it.icon != IconId::None) {
+        if (it.shell_icon_w > 0 && it.shell_icon_h > 0 && !it.shell_icon_bgra.empty()) {
+            const int isz = S(st.icon_size);
+            const int ix = it.rect.left + S(st.icon_x) - isz / 2;
+            draw_bgra_scaled(c, it.shell_icon_bgra, it.shell_icon_w, it.shell_icon_h, ix, cy - isz / 2, isz);
+        } else if (st.icons && it.icon != IconId::None) {
             const int isz = S(st.icon_size);
             const int ix = it.rect.left + S(st.icon_x) - isz / 2;
             draw_icon(c, it.icon, ix, cy - isz / 2, isz, text_col, accent_col, &fonts_);
@@ -1489,96 +1596,57 @@ void ExplorerApp::paint_menus(Canvas& c)
     }
 }
 
-void ExplorerApp::paint_dialog(Canvas& c)
+void ExplorerApp::paint_columns_dialog(Canvas& c)
 {
-    if (!confirm_active_)
+    if (!columns_dialog_active_)
         return;
-    const RECT r = layout_.dialog_rect;
+    const RECT r = layout_.col_dialog_rect;
     if (rect_empty(r))
         return;
-    const int radius = S(kDialogRadius);
-    // Soft Win11 task-dialog elevation + rounded surface with hairline border.
-    c.round_fill(r.left - S(4), r.top + S(1), r.right + S(4), r.bottom + S(8), S(radius + 4), theme_.menu_shadow_outer);
-    c.round_fill(r.left - S(2), r.top + S(1), r.right + S(2), r.bottom + S(4), S(radius + 2), theme_.menu_shadow_inner);
-    c.boxed(r.left, r.top, r.right, r.bottom, radius, theme_.dialog_bg, theme_.dialog_border);
-
-    // Title row: "Delete File" / "Delete Folder" / "Delete Multiple Items" + close X.
-    const RECT title_r{ r.left + S(20), r.top + S(10), layout_.dialog_close.left - S(8), r.top + S(40) };
-    c.text(fonts_.body_strong, confirm_title_, title_r, DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
-    if (!rect_empty(layout_.dialog_close)) {
-        if (hover_.kind == Hit::Kind::DialogClose)
-            c.round_fill(layout_.dialog_close.left, layout_.dialog_close.top, layout_.dialog_close.right,
-                         layout_.dialog_close.bottom, S(4), theme_.cmd_hover);
-        draw_glyph(c, fonts_.glyph_small, glyph::Cancel, layout_.dialog_close, theme_.menu_text);
+    c.round_fill(r.left - S(4), r.top, r.right + S(4), r.bottom + S(8), S(11), theme_.menu_shadow_outer);
+    c.round_fill(r.left - S(2), r.top + S(1), r.right + S(2), r.bottom + S(5), S(9), theme_.menu_shadow_inner);
+    c.boxed(r.left, r.top, r.right, r.bottom, S(8), theme_.dialog_bg, theme_.dialog_border);
+    c.text(fonts_.display, L"More columns",
+           RECT{ r.left + S(24), r.top + S(14), r.right - S(24), r.top + S(44) },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
+    const int extra_first = static_cast<int>(core::ColumnId::FolderPath);
+    const int count = static_cast<int>(core::ColumnId::Count);
+    for (size_t i = 0; i < layout_.col_dialog_rows.size(); ++i) {
+        const int raw = extra_first + static_cast<int>(i);
+        if (raw >= count)
+            break;
+        const RECT row = layout_.col_dialog_rows[i];
+        const bool hovered = hover_.kind == Hit::Kind::ColumnDialogRow && hover_.index == static_cast<int>(i);
+        if (hovered)
+            c.round_fill(row.left, row.top + S(2), row.right, row.bottom - S(2), S(4), theme_.cmd_hover);
+        const int box_s = S(16);
+        const RECT box{ row.left + S(10), row.top + (rect_h(row) - box_s) / 2, row.left + S(10) + box_s,
+                        row.top + (rect_h(row) - box_s) / 2 + box_s };
+        const bool checked = static_cast<size_t>(raw) < columns_pending_.size() &&
+                             columns_pending_[static_cast<size_t>(raw)] != 0;
+        draw_checkbox(c, theme_, fonts_, box, checked);
+        c.text(fonts_.item, core::column_label(static_cast<core::ColumnId>(raw)),
+               RECT{ box.right + S(10), row.top, row.right - S(8), row.bottom },
+               DT_LEFT | DT_END_ELLIPSIS, theme_.menu_text);
     }
-
-    // Question row: 32 px Recycle Bin (or warning) icon + are-you-sure message.
-    const int pad = S(kDialogPad);
-    const int top_icon = S(32);
-    const int icon_x = r.left + pad;
-    const int icon_y = r.top + S(50);
-    draw_icon(c, confirm_permanent_ ? IconId::DialogWarning : IconId::DialogRecycle, icon_x, icon_y, top_icon,
-              theme_.menu_text, theme_.accent, &fonts_);
-    const int msg_x = icon_x + top_icon + S(14);
-    const int msg_w = std::max(S(120), static_cast<int>(r.right - S(pad) - msg_x));
-    const auto msg_lines = wrap_text(c, fonts_.item, confirm_message_, msg_w, 3);
-    const int msg_line_h = S(20);
-    int msg_y = r.top + S(52);
-    for (const auto& line : msg_lines) {
-        c.text(fonts_.item, line, RECT{ msg_x, msg_y, r.right - pad, msg_y + msg_line_h },
-               DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
-        msg_y += msg_line_h;
-    }
-    const int top_bottom = std::max(icon_y + top_icon, msg_y);
-
-    // Item body: 48 px icon + name (up to two ellipsized lines) + type/size metadata lines.
-    const int body_top = top_bottom + S(14);
-    const int body_icon = S(48);
-    const int body_icon_x = r.left + pad + S(2);
-    if (confirm_has_entry_)
-        draw_item_icon(c, confirm_icon_entry_, body_icon_x, body_top, body_icon);
-    const int name_x = body_icon_x + body_icon + S(14);
-    const int name_w = std::max(S(100), static_cast<int>(r.right - S(pad) - name_x));
-    const auto name_lines = wrap_text(c, fonts_.body_strong, confirm_name_, name_w, 2);
-    const int name_line_h = S(18);
-    int name_y = body_top - S(2);
-    for (const auto& line : name_lines) {
-        c.text(fonts_.body_strong, line, RECT{ name_x, name_y, r.right - pad, name_y + name_line_h },
-               DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
-        name_y += name_line_h;
-    }
-    int detail_y = std::max(name_y, body_top + S(20));
-    const int detail_line_h = S(18);
-    if (!confirm_type_line_.empty()) {
-        c.text(fonts_.sub, confirm_type_line_, RECT{ name_x, detail_y, r.right - pad, detail_y + detail_line_h },
-               DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
-        detail_y += detail_line_h;
-    }
-    if (!confirm_size_line_.empty()) {
-        c.text(fonts_.sub, confirm_size_line_, RECT{ name_x, detail_y, r.right - pad, detail_y + detail_line_h },
-               DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
-    }
-
-    // Win11 bottom-right buttons: Yes (default, accent outline, left) and No (right).
-    auto draw_button = [&](const RECT& b, const wchar_t* label, bool focused, bool default_btn, bool hovered) {
+    auto draw_button = [&](const RECT& b, const wchar_t* label, bool primary, Hit::Kind kind) {
         if (rect_empty(b))
             return;
-        COLORREF fill = theme_.dialog_bg;
-        if (default_btn)
-            fill = blend_color(theme_.accent, theme_.dialog_bg, focused ? 0.86 : 0.93);
-        if (hovered)
-            fill = default_btn ? blend_color(theme_.accent, theme_.dialog_bg, 0.80) : theme_.cmd_hover;
-        const COLORREF edge = default_btn ? theme_.accent : theme_.dialog_border;
-        c.boxed(b.left, b.top, b.right, b.bottom, S(6), fill, edge);
-        if (focused) {
-            const int th = std::max(1, S(2));
-            c.ring(b.left, b.top, b.right, b.bottom, S(6), th, theme_.accent, fill);
+        const bool hovered = hover_.kind == kind;
+        if (primary) {
+            const COLORREF fill = hovered ? theme_.accent_pressed : theme_.accent;
+            c.boxed(b.left, b.top, b.right, b.bottom, S(4), fill, fill);
+            c.text(fonts_.body_strong, label, b,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.on_accent);
+        } else {
+            const COLORREF fill = hovered ? theme_.cmd_hover : theme_.dialog_bg;
+            c.boxed(b.left, b.top, b.right, b.bottom, S(4), fill, theme_.dialog_border);
+            c.text(fonts_.body_strong, label, b,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
         }
-        c.text(fonts_.body_strong, label, b, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-               theme_.menu_text);
     };
-    draw_button(layout_.dialog_delete, L"Yes", dialog_focus_ == 0, true, hover_.kind == Hit::Kind::DialogDelete);
-    draw_button(layout_.dialog_cancel, L"No", dialog_focus_ == 1, false, hover_.kind == Hit::Kind::DialogCancel);
+    draw_button(layout_.col_dialog_ok, L"OK", true, Hit::Kind::ColumnDialogOk);
+    draw_button(layout_.col_dialog_cancel, L"Cancel", false, Hit::Kind::ColumnDialogCancel);
 }
 
 void ExplorerApp::paint_settings(Canvas& c)

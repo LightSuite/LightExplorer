@@ -258,9 +258,9 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
             t.title_right = blend_color(title_dark_left, wallpaper_tint.right, 0.20);
             t.title_edge = blend_color(t.title_edge, wallpaper_tint.left, 0.08);
         }
-        t.chrome = blend_color(RGB(40, 42, 45), system_accent, 0.10);
-        t.nav_row_divider = blend_color(RGB(62, 65, 68), system_accent, 0.08);
-        t.command_bar = blend_color(RGB(36, 37, 39), system_accent, 0.05);
+        t.chrome = blend_color(RGB(40, 40, 40), system_accent, 0.015);
+        t.nav_row_divider = blend_color(RGB(58, 58, 58), system_accent, 0.015);
+        t.command_bar = blend_color(RGB(44, 44, 44), system_accent, 0.012);
         t.status_bg = t.command_bar;
         t.card_hover = blend_color(RGB(48, 50, 53), system_accent, 0.08);
         t.card_border = blend_color(RGB(58, 60, 63), system_accent, 0.08);
@@ -269,8 +269,9 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
         t.control_border = blend_color(RGB(60, 62, 65), system_accent, 0.08);
         t.control_border_bottom = blend_color(RGB(66, 68, 71), system_accent, 0.08);
         t.control_focus_border = accent;
-        t.field_fill = blend_color(RGB(46, 48, 51), system_accent, 0.07);
-        t.field_focus_fill = blend_color(RGB(38, 39, 41), system_accent, 0.05);
+        t.field_fill = blend_color(RGB(48, 48, 48), system_accent, 0.015);
+        t.field_border = blend_color(RGB(72, 72, 72), system_accent, 0.02);
+        t.field_focus_fill = blend_color(RGB(36, 36, 36), system_accent, 0.01);
         t.field_underline = accent;
         t.edit_selection = blend_color(system_accent, RGB(20, 20, 20), 0.35);
         t.edit_selection_text = white;
@@ -341,6 +342,11 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
         t.dialog_border = blend_color(RGB(70, 72, 75), system_accent, 0.08);
 
         t.separator = blend_color(RGB(56, 58, 60), system_accent, 0.06);
+        t.column_separator = blend_color(t.content, t.text, 0.16);
+        t.column_separator_hot = blend_color(t.content, accent, 0.65);
+        t.column_drag_fill = blend_color(t.content, accent, 0.35);
+        t.column_drag_border = blend_color(t.content, accent, 0.55);
+        t.column_insert = accent;
         t.pane_divider = t.separator;
         t.nav_divider = t.separator;
         t.nav_section_sep = blend_color(RGB(68, 70, 73), system_accent, 0.08);
@@ -392,9 +398,9 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
         t.title_right = blend_color(title_light_left, wallpaper_tint.right, 0.26);
         t.title_edge = blend_color(t.title_edge, wallpaper_tint.left, 0.10);
     }
-    t.chrome = blend_color(RGB(246, 247, 248), system_accent, 0.05);
-    t.nav_row_divider = blend_color(RGB(224, 228, 232), system_accent, 0.08);
-    t.command_bar = blend_color(RGB(244, 245, 246), system_accent, 0.04);
+    t.chrome = blend_color(RGB(244, 244, 244), system_accent, 0.012);
+    t.nav_row_divider = blend_color(RGB(226, 226, 226), system_accent, 0.01);
+    t.command_bar = blend_color(RGB(250, 250, 250), system_accent, 0.004);
     t.status_bg = t.command_bar;
     t.card_hover = blend_color(RGB(245, 245, 246), system_accent, tint - 0.01);
     t.card_border = blend_color(RGB(229, 230, 232), system_accent, 0.06);
@@ -403,8 +409,9 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
     t.control_border = blend_color(RGB(222, 224, 227), system_accent, 0.08);
     t.control_border_bottom = t.control_border;
     t.control_focus_border = darken(accent, 0.18);
-    t.field_fill = blend_color(RGB(236, 238, 241), system_accent, 0.06);
-    t.field_focus_fill = blend_color(white, system_accent, 0.04);
+    t.field_fill = white;
+    t.field_border = blend_color(RGB(220, 220, 220), system_accent, 0.02);
+    t.field_focus_fill = white;
     t.field_underline = darken(accent, 0.12);
     t.edit_selection = blend_color(accent, white, 0.15);
     t.edit_selection_text = white;
@@ -477,6 +484,11 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
     t.dialog_border = blend_color(RGB(222, 224, 227), system_accent, 0.08);
 
     t.separator = blend_color(RGB(229, 230, 232), system_accent, 0.05);
+    t.column_separator = blend_color(t.content, t.text_secondary, 0.22);
+    t.column_separator_hot = blend_color(t.content, accent, 0.55);
+    t.column_drag_fill = blend_color(t.content, accent, 0.20);
+    t.column_drag_border = blend_color(t.content, accent, 0.45);
+    t.column_insert = accent;
     t.pane_divider = t.separator;
     t.nav_divider = t.separator;
     t.nav_section_sep = blend_color(RGB(229, 230, 232), system_accent, 0.08);

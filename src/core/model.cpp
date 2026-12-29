@@ -360,6 +360,14 @@ std::wstring thumb_cache_key(const std::wstring& path, uint64_t mtime, int px)
            std::to_wstring(px);
 }
 
+bool is_archive_file(const std::wstring& name)
+{
+    static const std::unordered_set<std::wstring> kExt = {
+        L".zip", L".7z", L".rar", L".tar", L".tgz", L".gz", L".bz2", L".xz"
+    };
+    return kExt.count(extension_lower(name)) != 0;
+}
+
 bool is_audio_file(const std::wstring& name)
 {
     static const std::unordered_set<std::wstring> kExt = {
@@ -929,6 +937,80 @@ const wchar_t* group_field_label(GroupField field)
     }
 }
 
+const wchar_t* column_label(ColumnId id)
+{
+    switch (id) {
+    case ColumnId::Name: return L"Name";
+    case ColumnId::DateModified: return L"Date modified";
+    case ColumnId::Type: return L"Type";
+    case ColumnId::Size: return L"Size";
+    case ColumnId::DateCreated: return L"Date created";
+    case ColumnId::Authors: return L"Authors";
+    case ColumnId::Categories: return L"Categories";
+    case ColumnId::Tags: return L"Tags";
+    case ColumnId::Title: return L"Title";
+    case ColumnId::FolderPath: return L"Folder path";
+    case ColumnId::FileExtension: return L"File extension";
+    case ColumnId::Attributes: return L"Attributes";
+    default: return L"";
+    }
+}
+
+int column_default_width(ColumnId id)
+{
+    switch (id) {
+    case ColumnId::Name: return 280;
+    case ColumnId::DateModified: return 160;
+    case ColumnId::Type: return 160;
+    case ColumnId::Size: return 90;
+    case ColumnId::DateCreated: return 150;
+    case ColumnId::Authors: return 150;
+    case ColumnId::Categories: return 120;
+    case ColumnId::Tags: return 110;
+    case ColumnId::Title: return 150;
+    case ColumnId::FolderPath: return 200;
+    case ColumnId::FileExtension: return 110;
+    case ColumnId::Attributes: return 140;
+    default: return 120;
+    }
+}
+
+int column_min_width(ColumnId id)
+{
+    return id == ColumnId::Name ? 80 : 40;
+}
+
+std::vector<ColumnPref> default_column_prefs()
+{
+    std::vector<ColumnPref> out;
+    const int count = static_cast<int>(ColumnId::Count);
+    for (int i = 0; i < count; ++i) {
+        ColumnPref p;
+        p.id = i;
+        p.width = column_default_width(static_cast<ColumnId>(i));
+        p.visible = i <= static_cast<int>(ColumnId::Size);
+        out.push_back(p);
+    }
+    return out;
+}
+
+bool column_is_sortable(ColumnId id)
+{
+    return id == ColumnId::Name || id == ColumnId::DateModified || id == ColumnId::Type ||
+           id == ColumnId::Size || id == ColumnId::DateCreated;
+}
+
+SortField column_sort_field(ColumnId id)
+{
+    switch (id) {
+    case ColumnId::DateModified: return SortField::DateModified;
+    case ColumnId::Type: return SortField::Type;
+    case ColumnId::Size: return SortField::Size;
+    case ColumnId::DateCreated: return SortField::DateCreated;
+    default: return SortField::Name;
+    }
+}
+
 std::wstring tab_title_for(const std::wstring& path, const std::vector<DriveInfo>& drives)
 {
     if (is_this_pc(path))
@@ -970,6 +1052,35 @@ void settings_clamp(Settings& s)
         s.active_tab = static_cast<int>(s.tabs.size()) - 1;
     if (s.tabs.empty())
         s.active_tab = 0;
+    const int col_count = static_cast<int>(ColumnId::Count);
+    auto valid_col = [&](int v) { return v >= 0 && v < col_count; };
+    const std::vector<ColumnPref> defaults = default_column_prefs();
+    std::vector<ColumnPref> columns;
+    for (const ColumnPref& in : s.columns) {
+        if (!valid_col(in.id))
+            continue;
+        if (std::find_if(columns.begin(), columns.end(),
+                         [&](const ColumnPref& c) { return c.id == in.id; }) != columns.end())
+            continue;
+        ColumnPref p = in;
+        const ColumnId cid = static_cast<ColumnId>(p.id);
+        if (p.width <= 0)
+            p.width = column_default_width(cid);
+        p.width = std::clamp(p.width, column_min_width(cid), 1200);
+        if (p.id == static_cast<int>(ColumnId::Name))
+            p.visible = true;
+        columns.push_back(p);
+    }
+    for (const ColumnPref& def : defaults) {
+        if (std::find_if(columns.begin(), columns.end(),
+                         [&](const ColumnPref& c) { return c.id == def.id; }) == columns.end())
+            columns.push_back(def);
+    }
+    for (ColumnPref& p : columns) {
+        if (p.id == static_cast<int>(ColumnId::Name))
+            p.visible = true;
+    }
+    s.columns = std::move(columns);
 }
 
 std::wstring settings_serialize(const Settings& input)
@@ -1001,6 +1112,11 @@ std::wstring settings_serialize(const Settings& input)
     line(L"pane_width", std::to_wstring(s.pane_width));
     line(L"theme_mode", std::to_wstring(s.theme_mode));
     line(L"active_tab", std::to_wstring(s.active_tab));
+    for (size_t i = 0; i < s.columns.size(); ++i) {
+        const ColumnPref& c = s.columns[i];
+        line(L"column" + std::to_wstring(i), std::to_wstring(c.id) + L"," + std::to_wstring(c.width) +
+                                                   L"," + (c.visible ? L"1" : L"0"));
+    }
     for (size_t i = 0; i < s.tabs.size(); ++i)
         line(L"tab" + std::to_wstring(i), s.tabs[i]);
     for (size_t i = 0; i < s.pinned.size(); ++i)
@@ -1013,6 +1129,26 @@ Settings settings_parse(const std::wstring& text)
     Settings s;
     std::vector<std::pair<int, std::wstring>> tabs;
     std::vector<std::pair<int, std::wstring>> pins;
+    std::vector<std::pair<int, std::wstring>> column_lines;
+    auto parse_int_csv = [](const std::wstring& v) {
+        std::vector<int> out;
+        size_t p = 0;
+        while (p <= v.size()) {
+            const size_t comma = v.find(L',', p);
+            const size_t end = comma == std::wstring::npos ? v.size() : comma;
+            const std::wstring part = trim(v.substr(p, end - p));
+            if (!part.empty()) {
+                wchar_t* tail = nullptr;
+                const long parsed = wcstol(part.c_str(), &tail, 10);
+                if (tail != part.c_str() && *tail == 0)
+                    out.push_back(static_cast<int>(parsed));
+            }
+            if (comma == std::wstring::npos)
+                break;
+            p = comma + 1;
+        }
+        return out;
+    };
     size_t pos = 0;
     while (pos < text.size()) {
         size_t eol = text.find(L'\n', pos);
@@ -1050,6 +1186,12 @@ Settings settings_parse(const std::wstring& text)
                 pins.emplace_back(idx, value);
             continue;
         }
+        if (key.compare(0, 6, L"column") == 0 && key.size() > 6) {
+            const int idx = to_int(key.substr(6), -1);
+            if (idx >= 0 && !value.empty())
+                column_lines.emplace_back(idx, value);
+            continue;
+        }
         if (key == L"window_x") s.window_x = to_int(value, s.window_x);
         else if (key == L"window_y") s.window_y = to_int(value, s.window_y);
         else if (key == L"window_w") s.window_w = to_int(value, s.window_w);
@@ -1071,6 +1213,21 @@ Settings settings_parse(const std::wstring& text)
         else if (key == L"pane_width") s.pane_width = to_int(value, s.pane_width);
         else if (key == L"theme_mode") s.theme_mode = to_int(value, s.theme_mode);
         else if (key == L"active_tab") s.active_tab = to_int(value, s.active_tab);
+    }
+    std::sort(column_lines.begin(), column_lines.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    if (!column_lines.empty()) {
+        s.columns.clear();
+        for (const auto& item : column_lines) {
+            const std::vector<int> parts = parse_int_csv(item.second);
+            if (parts.size() < 3)
+                continue;
+            ColumnPref p;
+            p.id = parts[0];
+            p.width = parts[1];
+            p.visible = parts[2] != 0;
+            s.columns.push_back(p);
+        }
     }
     std::sort(tabs.begin(), tabs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     for (const auto& item : tabs)

@@ -97,6 +97,10 @@ void test_paths_and_types()
     check(core::is_image_file(L"Beach.JPG") && core::is_image_file(L"a.png"), "type.image_ext");
     check(core::is_audio_file(L"Track.MP3") && core::is_audio_file(L"a.flac") && !core::is_audio_file(L"a.txt"),
           "type.audio_ext");
+    check(core::is_archive_file(L"Archive.zip") && core::is_archive_file(L"a.7z") &&
+              core::is_archive_file(L"b.TAR.GZ") && !core::is_archive_file(L"note.txt") &&
+              !core::is_archive_file(L"folder"),
+          "type.archive_ext");
     check(!core::is_image_file(L"a.txt") && core::is_text_file(L"a.md"), "type.text_ext");
     check(core::format_drive_name(L"Windows", L"Local Disk", L'C') == L"Windows (C:)", "type.drive_name");
     check(core::format_drive_name(L"", L"USB Drive", L'E') == L"USB Drive (E:)", "type.drive_fallback");
@@ -343,6 +347,48 @@ void test_names_selection_settings()
     check(core::settings_parse(L"nav_pane_width=10\n").nav_pane_width == 160, "settings.clamp_nav_min");
     check(bad.tabs.size() == 2 && bad.active_tab == 1, "settings.clamp_tabs");
     check(bad.sort_dir == 0, "settings.clamp_sort_dir");
+    {
+        core::Settings cols;
+        cols.columns = { { 2, 2000, false }, { 2, 100, true }, { 99, 100, true }, { -1, 100, true },
+                         { 0, 5, false }, { 1, -3, true } };
+        core::settings_clamp(cols);
+        const int n = static_cast<int>(core::ColumnId::Count);
+        bool perm = static_cast<int>(cols.columns.size()) == n && cols.columns[0].id == 2 &&
+                    cols.columns[1].id == 0 && cols.columns[2].id == 1;
+        std::vector<int> seen;
+        for (const auto& c : cols.columns) {
+            if (c.id < 0 || c.id >= n || std::find(seen.begin(), seen.end(), c.id) != seen.end())
+                perm = false;
+            seen.push_back(c.id);
+        }
+        check(perm, "settings.columns_permutation");
+        const auto find_col = [&](int id) -> const core::ColumnPref* {
+            for (const auto& c : cols.columns)
+                if (c.id == id)
+                    return &c;
+            return nullptr;
+        };
+        const core::ColumnPref* cname = find_col(static_cast<int>(core::ColumnId::Name));
+        const core::ColumnPref* ctype = find_col(2);
+        const core::ColumnPref* cmod = find_col(1);
+        check(cname && cname->visible && cname->width == 80, "settings.columns_name_always_visible");
+        check(ctype && ctype->width == 1200 && !ctype->visible && cmod &&
+                  cmod->width == core::column_default_width(core::ColumnId::DateModified),
+              "settings.columns_widths_clamped");
+        cols.columns = core::default_column_prefs();
+        cols.columns[1].width = 222;
+        std::swap(cols.columns[1], cols.columns[2]);
+        cols.columns[4].visible = true;
+        cols.columns[9].visible = true;
+        const core::Settings rt = core::settings_parse(core::settings_serialize(cols));
+        bool rt_ok = rt.columns.size() == cols.columns.size();
+        for (size_t i = 0; rt_ok && i < rt.columns.size(); ++i) {
+            rt_ok = rt.columns[i].id == cols.columns[i].id &&
+                    rt.columns[i].width == cols.columns[i].width &&
+                    rt.columns[i].visible == cols.columns[i].visible;
+        }
+        check(rt_ok, "settings.columns_roundtrip");
+    }
 }
 
 void test_fake_platform()
@@ -429,10 +475,10 @@ void test_fake_platform()
     auto delp = fake.delete_items({ L"C:\\Users\\Alex\\Documents\\Readme.docx" }, true);
     check(delp.ok && has_op(fake, L"delete_permanent:"), "fake.delete_permanent");
 
-    check(!fake.platform_handles_delete_confirmation(), "fake.delete_native_off");
-    fake.native_delete_confirmation = true;
-    check(fake.platform_handles_delete_confirmation(), "fake.delete_native_on");
-    fake.native_delete_confirmation = false;
+    check(fake.delete_calls == 2, "fake.delete_calls");
+    fake.cancel_next_delete = true;
+    auto delc = fake.delete_items({ L"C:\\Users\\Alex\\Documents\\Notes.txt" }, false);
+    check(delc.cancelled && !delc.ok && has_op(fake, L"delete_recycle_cancel:"), "fake.delete_cancel_seam");
     fake.show_error_dialog(L"Paste failed", L"Access is denied");
     check(has_op(fake, L"error_dialog:Paste failed|Access is denied"), "fake.error_dialog");
     check(fake.set_clipboard_files({ L"C:\\Users\\Alex\\Documents\\Welcome.txt" }, true), "fake.clipboard_set");
