@@ -1140,7 +1140,7 @@ void flow_menus(FlowReport& r)
         app.mouse_move(cx(sr), cy(sr));
     }
     r.check("show_submenu_hover_delay", app.menus().size() == 1 && app.menu_animating());
-    clock_ms += 501;
+    clock_ms += 95;
     app.animation_tick();
     r.check("show_submenu_hover", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::ShowSub);
     r.check("submenu_animates_from_parent", app.menus().size() == 2 && app.menus()[1].animating &&

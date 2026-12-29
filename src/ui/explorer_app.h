@@ -805,7 +805,7 @@ private:
     int pending_submenu_row_ = -1;
     int pending_submenu_level_ = -1;
     uint64_t pending_submenu_since_ = 0;
-    uint64_t pending_submenu_delay_ms_ = 400;
+    uint64_t pending_submenu_delay_ms_ = 90;
 
     void apply_search_change();
     void cancel_tab_search(TabState& t);

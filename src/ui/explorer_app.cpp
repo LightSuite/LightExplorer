@@ -161,11 +161,10 @@ uint64_t ExplorerApp::menu_clock_now() const
 
 uint64_t ExplorerApp::menu_hover_delay_ms() const
 {
-    // Windows standard submenu dwell: SPI_GETMENUSHOWDELAY (MenuShowDelay, default 400 ms).
-    UINT ms = 400;
-    if (!SystemParametersInfoW(SPI_GETMENUSHOWDELAY, 0, &ms, 0) || ms < 100 || ms > 2000)
-        ms = 400;
-    return ms;
+    // Classic Win11 waits SPI_GETMENUSHOWDELAY (~400 ms, and the API fallback was also 400 ms).
+    // Our own-drawn popup skips that turtle: a short 90 ms dwell avoids accidental fly-outs
+    // while opening submenus almost instantly.
+    return 90;
 }
 
 double ExplorerApp::menu_open_progress(const Menu& menu) const
@@ -193,6 +192,7 @@ bool ExplorerApp::menu_animating() const
 
 void ExplorerApp::animation_tick()
 {
+    bool opened_pending = false;
     if (pending_submenu_kind_ != MenuKind::None) {
         const uint64_t now = menu_clock_now();
         if (now >= pending_submenu_since_ &&
@@ -201,11 +201,20 @@ void ExplorerApp::animation_tick()
             const int row = pending_submenu_row_;
             const int level = pending_submenu_level_;
             pending_submenu_kind_ = MenuKind::None;
-            if (level >= 0 && static_cast<size_t>(level) < menus_.size())
+            if (level >= 0 && static_cast<size_t>(level) < menus_.size()) {
                 open_submenu(kind, false, row, level);
+                opened_pending = true;
+            }
         }
     }
-    invalidate();
+    // While only waiting for the hover dwell no visual frame changes: skip the full-window
+    // repaint on every 15 ms tick; repaint only during actual open animations / after opening.
+    bool animating_visual = false;
+    for (const auto& m : menus_)
+        if (menu_open_progress(m) < 1.0)
+            animating_visual = true;
+    if (opened_pending || animating_visual)
+        invalidate();
 }
 
 void ExplorerApp::finish_menu_animations()
@@ -2484,7 +2493,7 @@ void ExplorerApp::open_submenu(MenuKind kind, bool focus_first, int parent_row, 
         sub.items = build_menu_items(kind);
     sub.animating = true;
     sub.anim_start_ms = menu_clock_now();
-    sub.anim_duration_ms = kMenuOpenMs;
+    sub.anim_duration_ms = std::min(kMenuOpenMs, 90);  // snappy cascaded submenu
     sub.anim_dx = -2;
     sub.anim_dy = 0;
     sub.anim_scale = false;
