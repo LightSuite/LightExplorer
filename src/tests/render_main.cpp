@@ -1114,7 +1114,7 @@ void flow_menus(FlowReport& r)
                     vm.items[12].rect.bottom == vm.rect.bottom - 2);
     }
     r.check("flyout_text_role",
-            make_fonts(96).menu_flyout.pixel_size == 14.0f && make_fonts(96).menu.pixel_size == 12.0f &&
+            make_fonts(96).menu_flyout.pixel_size == 14.0f && make_fonts(96).menu.pixel_size == 13.0f &&
                 app.fonts().menu_flyout.pixel_size == 14.0f);
     app.key_down(VK_ESCAPE, false, false, false);
     r.check("view_menu_escape", app.menus().empty() && !app.menu_animating());
@@ -1656,6 +1656,16 @@ void flow_marquee(FlowReport& r)
     app.mouse_up(rx, ry, true);
     r.check("right_item_stays_item_menu", app.menus().size() == 1 &&
                                               menu_item_by_label(app.menus()[0], L"Open") != nullptr);
+    {
+        int qx = 0, qy = 0;
+        const bool center_ok = item_center(app, 0, qx, qy);
+        app.mouse_down(qx, qy, true, false, false, false);
+        app.mouse_up(qx, qy, true);
+        r.check("right_click_reopens_item_menu",
+                center_ok && app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context &&
+                    menu_item_by_label(app.menus()[0], L"Open") != nullptr &&
+                    t.selected[0] != 0 && t.selected[2] == 0);
+    }
     app.key_down(VK_ESCAPE, false, false, false);
 
     // Dragging from an item must never start a marquee.

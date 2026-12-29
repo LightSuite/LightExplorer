@@ -327,7 +327,7 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
         t.menu_bg = blend_color(RGB(44, 44, 44), system_accent, 0.015);
         t.menu_bg_top = t.menu_bg;
         t.menu_bg_bottom = t.menu_bg;
-        t.menu_border = blend_color(blend_color(t.menu_bg, t.menu_text, 0.07), system_accent, 0.01);
+        t.menu_border = blend_color(blend_color(t.menu_bg, t.menu_text, 0.05), system_accent, 0.01);
         t.menu_border_bottom = t.menu_border;
         t.menu_hover = blend_color(RGB(62, 64, 67), system_accent, 0.12);
         t.menu_hover_classic = RGB(60, 60, 60);
@@ -337,9 +337,9 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
         t.menu_chevron = blend_color(t.menu_text, t.menu_bg, 0.36);
         t.menu_disabled = RGB(124, 124, 124);
         t.menu_shortcut = RGB(160, 160, 160);
-        t.menu_shadow_far = RGB(14, 14, 16);
-        t.menu_shadow_outer = RGB(18, 18, 20);
-        t.menu_shadow_inner = RGB(26, 27, 29);
+        t.menu_shadow_far = RGB(20, 20, 22);
+        t.menu_shadow_outer = RGB(24, 24, 26);
+        t.menu_shadow_inner = RGB(32, 33, 35);
         t.dialog_bg = blend_color(RGB(44, 45, 47), system_accent, 0.04);
         t.dialog_border = blend_color(RGB(70, 72, 75), system_accent, 0.08);
 
@@ -471,7 +471,7 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
     t.menu_bg = blend_color(RGB(250, 250, 250), system_accent, 0.01);
     t.menu_bg_top = t.menu_bg;
     t.menu_bg_bottom = t.menu_bg;
-    t.menu_border = blend_color(blend_color(t.menu_bg, t.menu_text, 0.085), system_accent, 0.01);
+    t.menu_border = blend_color(blend_color(t.menu_bg, t.menu_text, 0.06), system_accent, 0.01);
     t.menu_border_bottom = t.menu_border;
     t.menu_hover = blend_color(RGB(240, 240, 240), system_accent, 0.10);
     t.menu_hover_classic = RGB(240, 240, 240);
@@ -481,9 +481,9 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
     t.menu_chevron = blend_color(t.menu_text, t.menu_bg, 0.30);
     t.menu_disabled = RGB(160, 160, 160);
     t.menu_shortcut = RGB(96, 96, 96);
-    t.menu_shadow_far = blend_color(blend_color(white, t.menu_text, 0.05), system_accent, 0.03);
-    t.menu_shadow_outer = blend_color(blend_color(white, t.menu_text, 0.10), system_accent, 0.03);
-    t.menu_shadow_inner = blend_color(blend_color(white, t.menu_text, 0.16), system_accent, 0.03);
+    t.menu_shadow_far = blend_color(blend_color(white, t.menu_text, 0.035), system_accent, 0.03);
+    t.menu_shadow_outer = blend_color(blend_color(white, t.menu_text, 0.07), system_accent, 0.03);
+    t.menu_shadow_inner = blend_color(blend_color(white, t.menu_text, 0.115), system_accent, 0.03);
     t.dialog_bg = blend_color(RGB(249, 250, 251), system_accent, 0.03);
     t.dialog_border = blend_color(RGB(222, 224, 227), system_accent, 0.08);
 

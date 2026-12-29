@@ -610,33 +610,44 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
     }
     if (!menus_.empty()) {
         if (right) {
+            bool inside_menu = false;
+            for (const auto& m : menus_) {
+                if (pt_in(m.rect, x, y)) {
+                    inside_menu = true;
+                    break;
+                }
+            }
+            close_menus();
+            if (inside_menu)
+                return;
+            // Right-click outside an open popup closes it and opens the context menu for the
+            // item under the cursor; the click must never be swallowed.
+        } else {
+            const Hit h = hit_test(x, y);
+            if ((h.kind == Hit::Kind::MenuItem || h.kind == Hit::Kind::SubMenuItem) && h.index >= 0) {
+                const int level = h.kind == Hit::Kind::MenuItem ? 0 : h.level;
+                if (level >= 0 && static_cast<size_t>(level) < menus_.size() &&
+                    static_cast<size_t>(h.index) < menus_[static_cast<size_t>(level)].items.size()) {
+                    const MenuItem item = menus_[static_cast<size_t>(level)].items[static_cast<size_t>(h.index)];
+                    if (!item.enabled)
+                        return;
+                    if (item.submenu != MenuKind::None) {
+                        const bool already = menus_.size() > static_cast<size_t>(level + 1) &&
+                                             menus_[static_cast<size_t>(level + 1)].kind == item.submenu &&
+                                             menus_[static_cast<size_t>(level + 1)].parent_row == h.index;
+                        if (!already)
+                            open_submenu(item.submenu, false, h.index, level);
+                        pending_submenu_kind_ = MenuKind::None;
+                        return;
+                    }
+                    close_menus();
+                    execute_command(item.command, item.data);
+                    return;
+                }
+            }
             close_menus();
             return;
         }
-        const Hit h = hit_test(x, y);
-        if ((h.kind == Hit::Kind::MenuItem || h.kind == Hit::Kind::SubMenuItem) && h.index >= 0) {
-            const int level = h.kind == Hit::Kind::MenuItem ? 0 : h.level;
-            if (level >= 0 && static_cast<size_t>(level) < menus_.size() &&
-                static_cast<size_t>(h.index) < menus_[static_cast<size_t>(level)].items.size()) {
-                const MenuItem item = menus_[static_cast<size_t>(level)].items[static_cast<size_t>(h.index)];
-                if (!item.enabled)
-                    return;
-                if (item.submenu != MenuKind::None) {
-                    const bool already = menus_.size() > static_cast<size_t>(level + 1) &&
-                                         menus_[static_cast<size_t>(level + 1)].kind == item.submenu &&
-                                         menus_[static_cast<size_t>(level + 1)].parent_row == h.index;
-                    if (!already)
-                        open_submenu(item.submenu, false, h.index, level);
-                    pending_submenu_kind_ = MenuKind::None;
-                    return;
-                }
-                close_menus();
-                execute_command(item.command, item.data);
-                return;
-            }
-        }
-        close_menus();
-        return;
     }
 
     if (picker_mode_ != 0) {

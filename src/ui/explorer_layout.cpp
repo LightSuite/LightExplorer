@@ -70,7 +70,7 @@ MenuStyle ExplorerApp::menu_style(MenuKind kind)
     case MenuKind::SendToSub:
     case MenuKind::ShellSub:
         // Real classic Win11 context menu measurements: 239 px minimum width, 24 px rows,
-        // 1 px separators inset 4 px, 4 px top/bottom padding, 12 px text at 37 px, 16 px
+        // 1 px separators inset 4 px, 4 px top/bottom padding, 13 px text at 37 px, 16 px
         // icon slot centered at 19 px, thin neutral 4x7 chevron centered 18 px from the right.
         // Applies to every context submenu (shell submenus included).
         s.flyout = false;
