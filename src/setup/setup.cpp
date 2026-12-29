@@ -704,6 +704,17 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     if (shortcuts_changed)
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, nullptr, nullptr);
 
+    // Refresh an existing pinned taskbar shortcut in place (no unpin/re-pin): older pins lack
+    // the AppUserModelID, so the shell treated the pinned icon as a separate launcher and the
+    // second click opened a window instead of minimizing the running one.
+    if (!o.no_shortcuts) {
+        const std::wstring pinned =
+            join(env_path(L"APPDATA"),
+                 L"Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\\LightExplorer.lnk");
+        if (file_exists(pinned))
+            create_shortcut(pinned, exe, L"", L"LightExplorer");
+    }
+
     bool taskbar_done = false;
     if (c.taskbar) {
         std::wstring shortcut_hint;
