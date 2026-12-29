@@ -163,7 +163,7 @@ Hit ExplorerApp::hit_test(int x, int y) const
         return Hit{ Hit::Kind::NavDivider, -1 };
     for (size_t i = 0; i < layout_.nav_rows.size(); ++i) {
         const NavRow& row = layout_.nav_rows[i];
-        if (row.has_chevron && pt_in(row.chevron, x, y))
+        if (nav_hover_ && row.has_chevron && pt_in(row.chevron, x, y))
             return Hit{ Hit::Kind::NavChevron, static_cast<int>(i) };
         if (pt_in(row.rect, x, y))
             return Hit{ Hit::Kind::NavRow, static_cast<int>(i) };
@@ -324,6 +324,16 @@ void ExplorerApp::update_marquee_selection()
 void ExplorerApp::mouse_move(int x, int y)
 {
     mouse_ = { x, y };
+    {
+        // Disclosure chevrons in the nav pane show only while the pointer is over the pane.
+        const bool nav_hot = !tabs_.empty() && show_nav_pane_ && menus_.empty() &&
+                             !settings_active_ && !columns_dialog_active_ &&
+                             pt_in(layout_.nav_pane, x, y);
+        if (nav_hot != nav_hover_) {
+            nav_hover_ = nav_hot;
+            invalidate();
+        }
+    }
     if (settings_active_ || columns_dialog_active_) {
         const Hit h = hit_test(x, y);
         if (h.kind != hover_.kind || h.index != hover_.index) {
@@ -462,6 +472,10 @@ void ExplorerApp::mouse_leave()
     Hit empty;
     bool changed = hover_.kind != empty.kind || hover_.index != empty.index;
     hover_ = empty;
+    if (nav_hover_) {
+        nav_hover_ = false;
+        changed = true;
+    }
     if (!tabs_.empty() && tab().hover_item != -1) {
         tab().hover_item = -1;
         changed = true;

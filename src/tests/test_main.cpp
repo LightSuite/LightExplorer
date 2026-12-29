@@ -339,7 +339,7 @@ void test_names_selection_settings()
         L"tab0=C:\\A\ntab1=C:\\B\nactive_tab=5\npinned=zzz\nsort_dir=42\n");
     check(bad.view_mode == static_cast<int>(core::ViewMode::Tiles), "settings.clamp_view_default_tiles");
     const core::Settings defaults;
-    check(defaults.view_mode == static_cast<int>(core::ViewMode::Tiles) && defaults.nav_pane_width == 222 &&
+    check(defaults.view_mode == static_cast<int>(core::ViewMode::Tiles) && defaults.nav_pane_width == 197 &&
               defaults.pane_width == 275 && defaults.show_nav_pane && !defaults.compact_view &&
               !defaults.item_check_boxes, "settings.reference_defaults");
     check(bad.window_w == 640 && bad.nav_pane_width == 420 && bad.pane_width == 220 && bad.theme_mode == 0,

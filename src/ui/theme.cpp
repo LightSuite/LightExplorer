@@ -330,6 +330,7 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
         t.menu_border = blend_color(blend_color(t.menu_bg, t.menu_text, 0.07), system_accent, 0.01);
         t.menu_border_bottom = t.menu_border;
         t.menu_hover = blend_color(RGB(62, 64, 67), system_accent, 0.12);
+        t.menu_hover_classic = RGB(60, 60, 60);
         t.menu_sep = blend_color(t.menu_bg, t.menu_text, 0.085);
         t.menu_bullet = RGB(214, 214, 214);
         t.menu_check = RGB(214, 214, 214);
@@ -473,6 +474,7 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
     t.menu_border = blend_color(blend_color(t.menu_bg, t.menu_text, 0.085), system_accent, 0.01);
     t.menu_border_bottom = t.menu_border;
     t.menu_hover = blend_color(RGB(240, 240, 240), system_accent, 0.10);
+    t.menu_hover_classic = RGB(240, 240, 240);
     t.menu_sep = blend_color(t.menu_bg, t.menu_text, 0.085);
     t.menu_bullet = RGB(58, 58, 58);
     t.menu_check = RGB(58, 58, 58);

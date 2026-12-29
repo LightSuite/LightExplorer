@@ -125,6 +125,9 @@ private:
     bool last_delete_undoable_ = false;
     void* owner_ = nullptr;
     void* shell_menu_ = nullptr;  // live IContextMenu* enumerated for the open context menu
+    void* shell_menu2_ = nullptr; // live IContextMenu2* (HandleMenuMsg) for the open context menu
+    void* shell_menu3_ = nullptr; // live IContextMenu3* (HandleMenuMsg2, preferred) when available
+    void release_shell_menu();
     std::shared_ptr<UpdateDownloadInfo> update_info_;
     std::shared_ptr<std::wstring> downloaded_update_;
     std::shared_ptr<std::atomic<bool>> download_cancel_;

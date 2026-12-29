@@ -60,15 +60,15 @@ MenuStyle ExplorerApp::menu_style(MenuKind kind)
     case MenuKind::OpenWithSub:
     case MenuKind::SendToSub:
     case MenuKind::ShellSub:
-        // Real classic Win11 context menu measurements: 238 px wide, 24 px rows, 8 px separator
-        // blocks with 4 px horizontal margin, 4 px top/bottom padding, text at 36 px leaving a
-        // 16 px icon slot at 10 px for shell/third-party items (standard rows stay text-only),
-        // thin neutral chevrons (not accent blue).
+        // Real classic Win11 context menu measurements: 239 px minimum width, 24 px rows,
+        // 1 px separators inset 4 px, 4 px top/bottom padding, 12 px text at 37 px, 16 px
+        // icon slot centered at 19 px, thin neutral 4x7 chevron centered 18 px from the right.
+        // Applies to every context submenu (shell submenus included).
         s.flyout = false;
-        s.width = 238; s.row_h = 24; s.sep_h = 8; s.pad_y = 4;
+        s.width = 239; s.row_h = 24; s.sep_h = 8; s.pad_y = 4;
         s.pad_top = 4; s.pad_bottom = 4;
-        s.icon_x = 18; s.icon_size = 16;
-        s.text_x = 36; s.chevron_right = 16; s.sep_inset = 4;
+        s.icon_x = 19; s.icon_size = 16;
+        s.text_x = 37; s.chevron_right = 18; s.sep_inset = 4;
         s.full_sep = false; s.icons = true; s.accent_chevron = false;
         break;
     default:
@@ -160,11 +160,11 @@ void ExplorerApp::relayout_nav_row()
     const int right = client_w_ - S(kSearchRightMargin);
     int search_w = S(kSearchMaxW);
     const int min_addr = S(180);
-    const int room = right - S(kAddrLeft) - S(8) - min_addr;
+    const int room = right - S(kAddrLeft) - S(kAddrSearchGap) - min_addr;
     if (search_w > room)
         search_w = std::max(S(100), room);
     layout_.search = { right - search_w, top, right, bottom };
-    layout_.address = { addr_left, top, layout_.search.left - S(8), bottom };
+    layout_.address = { addr_left, top, layout_.search.left - S(kAddrSearchGap), bottom };
     layout_.search_clear = { layout_.search.right - S(30), layout_.search.top + S(2),
                              layout_.search.right - S(2), layout_.search.bottom - S(2) };
     layout_.address_icon = { layout_.address.left + S(12), layout_.address.top + S(8),
@@ -333,7 +333,8 @@ void ExplorerApp::relayout_command_bar()
     }
 
     const int chev = S(kCmdChevronGap) + S(kCmdChevronSize);
-    const int new_w = pad + S(16) + S(5) + tw(L"New") + chev + pad;
+    // New: 16 px glyph + 4 px gap + label + 2 px + 12 px chevron, 6 px right pad.
+    const int new_w = pad + S(16) + S(4) + tw(L"New") + S(2) + S(kCmdChevronSize) + S(6);
     const int btn_w = S(kCmdIconBtnW);
     const int bg_w = S(8) + S(16) + S(5) + tw(L"Set as background") + S(8);
     const int rotl_w = S(8) + S(16) + S(5) + tw(L"Rotate left") + S(8);
@@ -348,15 +349,18 @@ void ExplorerApp::relayout_command_bar()
         int x = S(12);
         if (store)
             layout_.btn_new = { x, top, x + new_w, bottom };
-        x += new_w + S(8) + S(6);  // separator gap + inset
+        // Measured 100% geometry: first icon at x=103, 40 px buttons (centers
+        // 123/172/220/268/316/364); never overlap the New button if its label is wider.
+        x = std::max(S(12) + new_w + S(10), S(kCmdCutLeft));
         RECT* icons[6] = { &layout_.btn_cut, &layout_.btn_copy, &layout_.btn_paste,
                            &layout_.btn_rename, &layout_.btn_share, &layout_.btn_delete };
-        for (RECT* r : icons) {
+        for (int i = 0; i < 6; ++i) {
             if (store)
-                *r = { x, top, x + btn_w, bottom };
-            x += btn_w + gap;
+                *icons[i] = { x, top, x + btn_w, bottom };
+            x += btn_w + (i == 0 ? gap + S(1) : gap);
         }
-        x += S(8) - gap + S(6);  // separator after Delete
+        // x is delete.right + gap; place Sort so its icon center lands at 415 (gap 15 total).
+        x = (x - gap) + S(kCmdSortGap);
         if (store) {
             layout_.btn_set_bg = {};
             layout_.btn_rotate_left = {};
@@ -368,7 +372,7 @@ void ExplorerApp::relayout_command_bar()
         const int vw = compact_pills ? icon_pill_w : view_w;
         RECT s{ x, top, x + sw, bottom };
         if (store) layout_.btn_sort = s;
-        x += sw + S(2);
+        x += sw + S(kCmdSortViewGap);
         RECT v{ x, top, x + vw, bottom };
         if (store) layout_.btn_view = v;
         x += vw;
@@ -382,15 +386,14 @@ void ExplorerApp::relayout_command_bar()
             x += rotl_w + S(2);
             RECT c{ x, top, x + rotr_w, bottom };
             if (store) layout_.btn_rotate_right = c;
-            x += rotr_w + S(8) + S(6);
+            x += rotr_w + S(8);
         } else if (zip_mode) {
             x += S(4);
             RECT e{ x, top, x + extract_w, bottom };
             if (store) layout_.btn_extract_all = e;
-            x += extract_w + S(8) + S(6);
-        } else {
-            x += S(8) + S(6);
+            x += extract_w + S(8);
         }
+        x += S(kCmdViewMoreGap);
         RECT m{ x, top, x + more_w, bottom };
         if (store) layout_.btn_more = m;
         x += more_w;
@@ -530,10 +533,10 @@ void ExplorerApp::relayout_nav_pane()
         return;
     const TabState& t = tab();
     const bool compact = compact_view_;
-    const int row_h = S(compact ? 24 : kNavRowItemH);
+    const int row_h = S(compact ? kNavRowItemHCompact : kNavRowItemH);
     const int x0 = S(2);
     const int x1 = std::max(x0 + S(60), static_cast<int>(layout_.nav_pane.right) - S(2));
-    int y = layout_.content_top + S(kNavTop);
+    int y = layout_.content_top + S(compact ? kNavTopCompact : kNavTop);
     auto add_row = [&](NavRow::Kind kind, const std::wstring& label, const std::wstring& path,
                        bool show_chevron, bool interactive_chevron, int folder_kind) {
         NavRow row;
@@ -550,8 +553,8 @@ void ExplorerApp::relayout_nav_pane()
         }
         row.rect = { x0, y, x1, y + row_h };
         row.selected = (!path.empty() && core::iequals(t.path, path));
-        row.show_chevron = show_chevron && !compact;
-        row.has_chevron = interactive_chevron && !compact;
+        row.show_chevron = show_chevron;
+        row.has_chevron = interactive_chevron;
         row.chevron = row.has_chevron ? RECT{ S(4), y + S(4), S(28), y + S(28) } : RECT{};
         row.folder_kind = folder_kind;
         layout_.nav_rows.push_back(row);
@@ -637,7 +640,7 @@ void ExplorerApp::layout_visuals()
     const int tile_gap = S(kTileGap);
     const int tile_cols = std::max(1, (vp_w + tile_gap) / (S(kTileCellW) + tile_gap));
     const int tile_w = (tile_cols == 1) ? std::min(vp_w, S(kTileCellW)) : S(kTileCellW);
-    const int tile_h = S(kTileH);
+    const int tile_h = S(compact ? kTileHCompact : kTileH);
 
     const int tcols = vp_w >= S(620) ? 2 : 1;
     const int tgap = S(12);
@@ -870,7 +873,7 @@ void ExplorerApp::position_menus()
         int w = S(st.width);
         if (m.kind == MenuKind::Context || m.kind == MenuKind::OpenWithSub ||
             m.kind == MenuKind::SendToSub || m.kind == MenuKind::ShellSub) {
-            // Fit text + shortcut/chevron with the context insets; keep the 238 logical floor.
+            // Fit text + shortcut/chevron with the context insets; keep the 239 logical floor.
             for (const auto& it : m.items) {
                 if (it.kind != MenuItem::Kind::Item)
                     continue;

@@ -857,6 +857,46 @@ void flow_nav(FlowReport& r)
     }
     r.check("nav_thispc", clicked_thispc && core::is_this_pc(app.tab().path) && app.tab().entries.size() == 4);
 
+    // Measured 100% chrome geometry at window width 958: nav pane 197, address 202..730,
+    // search 210 (736..946), nav button centers 28/76/124/172, command icon centers
+    // 123/172/220/268/316/364, Sort 415, View 502, More 599.
+    {
+        app.set_size(958, 680);
+        const Layout& L = app.layout();
+        auto cx_of = [](const RECT& r) { return static_cast<int>((r.left + r.right) / 2); };
+        const bool geom = L.nav_pane.right == 197 && L.content.left == 198 &&
+                          L.address.left == 202 && L.address.right == 730 &&
+                          L.search.left == 736 && (L.search.right - L.search.left) == 210 &&
+                          cx_of(L.back) == 28 && cx_of(L.forward) == 76 && cx_of(L.up) == 124 &&
+                          cx_of(L.refresh) == 172 &&
+                          cx_of(L.btn_cut) == 123 && cx_of(L.btn_copy) == 172 &&
+                          cx_of(L.btn_paste) == 220 && cx_of(L.btn_rename) == 268 &&
+                          cx_of(L.btn_share) == 316 && cx_of(L.btn_delete) == 364 &&
+                          (L.btn_sort.left + 16) == 415 && (L.btn_view.left + 16) == 502 &&
+                          cx_of(L.btn_more) == 599;
+        r.check("measured_chrome_geometry_958", geom);
+        app.set_size(1200, 760);
+        // UseCompactMode measured geometry: nav rows 24 with first center y=151; Tiles cells
+        // 56 high with the 48 px icon at viewport x+6 (center y = top+24) and text at x+56.
+        app.navigate(home + L"\\Documents");
+        menu_choose(app, app.layout().btn_view, { L"Tiles" });
+        menu_choose(app, app.layout().btn_view, { L"Show", L"Compact view" });
+        bool compact_geom = false;
+        if (app.compact_view() && !app.layout().nav_rows.empty() && !app.visuals().empty()) {
+            const RECT nr = app.layout().nav_rows[0].rect;
+            const RECT vr = app.visuals()[0].rect;
+            const RECT vp = app.layout().content_viewport;
+            compact_geom = (nr.bottom - nr.top) == 24 && ((nr.top + nr.bottom) / 2) == 151 &&
+                           (vr.bottom - vr.top) == 56 && (vp.left + 6) == 219 &&
+                           (vp.top + 24) == 166 && (vp.left + 56) == 269;
+        }
+        r.check("compact_measured_geometry", compact_geom);
+        menu_choose(app, app.layout().btn_view, { L"Show", L"Compact view" });
+        app.navigate(home);
+        app.navigate(core::kThisPcPath);
+        app.set_size(1200, 760);
+    }
+
     // Search filter + clear button + Escape.
     app.navigate(home + L"\\Pictures");
     app.key_down('F', true, false, false);
@@ -925,21 +965,21 @@ void flow_nav(FlowReport& r)
         const std::wstring before_path = app.tab().path;
         r.check("nav_divider_hit", app.hit_test(dx, dy).kind == Hit::Kind::NavDivider &&
                                         app.hit_test(dx - 4, dy).kind == Hit::Kind::NavDivider &&
-                                        app.nav_width() == 222 && div.left < dx && div.right > dx &&
-                                        app.layout().nav_pane.right == 222 && app.layout().content.left == 223);
+                                        app.nav_width() == 197 && div.left < dx && div.right > dx &&
+                                        app.layout().nav_pane.right == 197 && app.layout().content.left == 198);
         app.mouse_down(dx, dy, false, false, false, false);
         r.check("nav_divider_capture", app.nav_resizing() && app.mouse_captured() &&
                                            app.tab().path == before_path &&
                                            app.layout().nav_rows.size() == before_rows);
         app.mouse_move(dx + 80, dy);
-        r.check("nav_divider_drag_live", app.nav_width() == 302 && app.layout().nav_w == 302 &&
-                                             app.layout().nav_pane.right == 302 &&
-                                             app.layout().content.left == 303 &&
-                                             app.layout().nav_divider.left == 298 &&
-                                             app.layout().nav_divider.right == 306);
+        r.check("nav_divider_drag_live", app.nav_width() == 277 && app.layout().nav_w == 277 &&
+                                             app.layout().nav_pane.right == 277 &&
+                                             app.layout().content.left == 278 &&
+                                             app.layout().nav_divider.left == 273 &&
+                                             app.layout().nav_divider.right == 281);
         app.mouse_up(dx + 80, dy);
         r.check("nav_divider_drag_end", !app.nav_resizing() && !app.mouse_captured() &&
-                                            app.nav_width() == 302 && app.tab().path == before_path);
+                                            app.nav_width() == 277 && app.tab().path == before_path);
         app.mouse_down(dx + 80, dy, false, false, false, false);
         app.mouse_move(dx + 80 - 500, dy);
         const bool clamped_low = app.nav_width() == 160 && app.layout().nav_pane.right == 160;
@@ -949,13 +989,13 @@ void flow_nav(FlowReport& r)
         app.mouse_up(dx + 80 + 1000, dy);
         r.check("nav_divider_clamps", clamped_low && clamped_high && app.nav_width() == 420);
         app.mouse_down(420, dy, false, false, false, true);
-        r.check("nav_divider_double_click_reset", app.nav_width() == 222 && app.layout().nav_pane.right == 222 &&
+        r.check("nav_divider_double_click_reset", app.nav_width() == 197 && app.layout().nav_pane.right == 197 &&
                                                      !app.nav_resizing() && !app.mouse_captured());
-        app.mouse_down(222, dy, false, false, false, false);
-        app.mouse_move(222 + 58, dy);
-        app.mouse_up(222 + 58, dy);
+        app.mouse_down(197, dy, false, false, false, false);
+        app.mouse_move(197 + 58, dy);
+        app.mouse_up(197 + 58, dy);
         app.shutdown();
-        r.check("nav_divider_persists", f.fake.have_settings && f.fake.settings.nav_pane_width == 280);
+        r.check("nav_divider_persists", f.fake.have_settings && f.fake.settings.nav_pane_width == 255);
     }
 }
 
@@ -1004,7 +1044,7 @@ void flow_menus(FlowReport& r)
                     vm.items[12].rect.bottom == vm.rect.bottom - 2);
     }
     r.check("flyout_text_role",
-            make_fonts(96).menu_flyout.pixel_size == 14.0f && make_fonts(96).menu.pixel_size == 13.0f &&
+            make_fonts(96).menu_flyout.pixel_size == 14.0f && make_fonts(96).menu.pixel_size == 12.0f &&
                 app.fonts().menu_flyout.pixel_size == 14.0f);
     app.key_down(VK_ESCAPE, false, false, false);
     r.check("view_menu_escape", app.menus().empty() && !app.menu_animating());
@@ -2209,8 +2249,9 @@ void flow_context(FlowReport& r)
     ExplorerApp& app = *f.app;
     const std::wstring pictures = L"C:\\Users\\Alex\\Pictures";
     app.navigate(pictures);
-    // Empty-background folder context menu: Win11 text-only layout, icon-less rows, disabled
-    // gray Paste when empty, separators only around the reference groups.
+    // Empty-background folder context menu (built-in fallback when the shell menu is
+    // unavailable): View/Sort by/Group by/Refresh | Paste | New | Properties, no
+    // "Add a network location" outside This PC and no Undo row while nothing is undoable.
     {
         const RECT vp = app.layout().content_viewport;
         click(app, vp.left + 40, vp.bottom - 30, false, false, true);
@@ -2220,8 +2261,7 @@ void flow_context(FlowReport& r)
         if (bg_open) {
             const Menu& m = app.menus()[0];
             const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr, L"Paste",
-                                          L"Undo Delete", nullptr, L"Add a network location", nullptr,
-                                          L"Properties" };
+                                          nullptr, L"New", nullptr, L"Properties" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             bg_ok = m.items.size() == count;
             for (size_t i = 0; bg_ok && i < count; ++i) {
@@ -2233,14 +2273,14 @@ void flow_context(FlowReport& r)
                 }
             }
             bg_ok = bg_ok && m.items[5].command == Command::CtxPaste && !m.items[5].enabled &&
-                    m.items[6].command == Command::CtxUndoDelete && !m.items[6].enabled &&
-                    m.items[6].shortcut == L"Ctrl+Z" &&
-                    m.items[8].command == Command::CtxAddNetworkLocation && m.items[8].enabled &&
-                    m.items[10].command == Command::CtxProperties && m.items[10].enabled &&
+                    m.items[7].submenu == MenuKind::New && m.items[9].command == Command::CtxProperties &&
+                    m.items[9].enabled &&
                     menu_item_by_label(m, L"Show more options") == nullptr &&
+                    menu_item_by_label(m, L"Add a network location") == nullptr &&
+                    menu_item_by_label(m, L"Undo Delete") == nullptr &&
                     m.items[0].submenu == MenuKind::View && m.items[1].submenu == MenuKind::Sort &&
                     m.items[2].submenu == MenuKind::GroupSub &&
-                    (m.rect.right - m.rect.left) == 238 && (m.rect.bottom - m.rect.top) == 224 &&
+                    (m.rect.right - m.rect.left) == 239 && (m.rect.bottom - m.rect.top) == 200 &&
                     (m.items[0].rect.bottom - m.items[0].rect.top) == 24 &&
                     !m.anim_scale && m.anim_dy > 0 && app.menu_animating();
         }
@@ -2263,16 +2303,109 @@ void flow_context(FlowReport& r)
         app.key_down(VK_ESCAPE, false, false, false);
     }
 
-    // Add a network location (best-effort shell wizard through the platform seam).
+    // Real folder-background shell menu: our View/Sort/Group/Refresh prefix then shell items
+    // ordered Customize this folder... | Paste, Undo, extensions | Give access to | New |
+    // Properties, with separators between those groups; shell submenus (Give access to / New)
+    // carry their enumerated children; "Add a network location" is dropped outside This PC.
     {
+        core::ShellMenuEntry customize;
+        customize.label = L"Customize this folder...";
+        customize.command_id = 40;
+        core::ShellMenuEntry paste;
+        paste.label = L"Paste";
+        paste.command_id = 41;
+        paste.enabled = false;
+        core::ShellMenuEntry ext;
+        ext.label = L"Third-party verb";
+        ext.command_id = 42;
+        core::ShellMenuEntry net;
+        net.label = L"Add a network location";
+        net.command_id = 46;
+        core::ShellMenuEntry give;
+        give.label = L"Give access to";
+        core::ShellMenuEntry g_child;
+        g_child.label = L"Specific people...";
+        g_child.command_id = 43;
+        give.submenu = { g_child };
+        core::ShellMenuEntry nw;
+        nw.label = L"New";
+        core::ShellMenuEntry n_child;
+        n_child.label = L"Folder";
+        n_child.command_id = 44;
+        nw.submenu = { n_child };
+        core::ShellMenuEntry props;
+        props.label = L"Properties";
+        props.command_id = 45;
+        core::ShellMenuEntry sep;
+        sep.separator = true;
+        fake.shell_context_menu_entries = { props, nw, net, ext, sep, give, paste, customize };
+        fake.shell_context_menu_enabled = true;
         const RECT vp = app.layout().content_viewport;
         click(app, vp.left + 40, vp.bottom - 30, false, false, true);
+        bool shell_bg_ok = false;
+        if (app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context) {
+            const Menu& m = app.menus()[0];
+            const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr,
+                                          L"Customize this folder...", nullptr, L"Paste",
+                                          L"Third-party verb", nullptr, L"Give access to", nullptr,
+                                          L"New", nullptr, L"Properties" };
+            const size_t count = sizeof(expected) / sizeof(expected[0]);
+            shell_bg_ok = m.items.size() == count;
+            for (size_t i = 0; shell_bg_ok && i < count; ++i) {
+                if (expected[i] == nullptr) {
+                    shell_bg_ok = m.items[i].kind == MenuItem::Kind::Separator;
+                } else {
+                    shell_bg_ok = m.items[i].kind == MenuItem::Kind::Item && m.items[i].label == expected[i];
+                }
+            }
+            if (shell_bg_ok) {
+                const MenuItem* give_item = menu_item_by_label(m, L"Give access to");
+                const MenuItem* new_item = menu_item_by_label(m, L"New");
+                shell_bg_ok = m.items[7].data == 41 && !m.items[7].enabled && m.items[8].data == 42 &&
+                              give_item && give_item->submenu == MenuKind::ShellSub &&
+                              give_item->children.size() == 1 &&
+                              give_item->children[0].label == L"Specific people..." &&
+                              new_item && new_item->submenu == MenuKind::ShellSub &&
+                              new_item->children.size() == 1 && new_item->children[0].label == L"Folder" &&
+                              m.items[14].data == 45 &&
+                              menu_item_by_label(m, L"Add a network location") == nullptr &&
+                              (m.rect.right - m.rect.left) == 239 &&
+                              (m.rect.bottom - m.rect.top) == 288 &&
+                              (m.items[0].rect.bottom - m.items[0].rect.top) == 24;
+            }
+        }
+        r.check("background_shell_order_and_geometry", shell_bg_ok);
+        bool bg_sub = false;
+        if (app.menus().size() == 1) {
+            click_menu_label(app, L"New");
+            if (app.menus().size() == 2 && app.menus()[1].kind == MenuKind::ShellSub) {
+                const RECT sr = app.menus()[1].rect;
+                bg_sub = (sr.right - sr.left) == 239 && click_menu_label(app, L"Folder") &&
+                         fake.shell_context_menu_invoked.size() == 1 &&
+                         fake.shell_context_menu_invoked[0] == 44 && app.menus().empty();
+            }
+        }
+        r.check("background_shell_submenu_invoke", bg_sub);
+        fake.shell_context_menu_enabled = false;
+        fake.shell_context_menu_entries.clear();
+        fake.shell_context_menu_invoked.clear();
+        app.key_down(VK_ESCAPE, false, false, false);
+    }
+
+    // "Add a network location" is offered on This PC only (best-effort shell wizard seam).
+    {
+        app.navigate(core::kThisPcPath);
+        const RECT vp = app.layout().content_viewport;
+        click(app, vp.left + 40, vp.bottom - 30, false, false, true);
+        const bool has_net = app.menus().size() == 1 &&
+                             menu_item_by_label(app.menus()[0], L"Add a network location") != nullptr;
         click_menu_label(app, L"Add a network location");
         bool network = false;
         for (const auto& op : fake.ops_log)
             if (op == L"add_network_location")
                 network = true;
-        r.check("background_add_network_location", network && app.menus().empty());
+        r.check("background_add_network_location", has_net && network && app.menus().empty());
+        app.navigate(pictures);
     }
 
     // ---- File context menu: Win11 modern structure, ordering, states and submenus ----
@@ -2305,7 +2438,7 @@ void flow_context(FlowReport& r)
                  m.items[2].submenu == MenuKind::OpenWithSub &&
                  m.items[7].submenu == MenuKind::SendToSub &&
                  menu_item_by_label(m, L"Show more options") == nullptr &&
-                 (m.rect.right - m.rect.left) == 238 && !m.anim_scale && m.anim_dy > 0;
+                 (m.rect.right - m.rect.left) == 239 && !m.anim_scale && m.anim_dy > 0;
         }
         r.check("file_context_win11_structure", ok);
         bool ow_ok = false, st_ok = false;
@@ -2424,7 +2557,7 @@ void flow_context(FlowReport& r)
                        it[2].children[1].label == L"Broken handler" && !it[2].children[1].enabled &&
                        it[3].label == L"Third-party Tool" && it[3].checked && it[3].data == 21 &&
                        menu_item_by_label(m, L"Show more options") == nullptr &&
-                       (m.rect.right - m.rect.left) >= 238 && (it[0].rect.bottom - it[0].rect.top) == 24;
+                       (m.rect.right - m.rect.left) >= 239 && (it[0].rect.bottom - it[0].rect.top) == 24;
         }
         r.check("shell_menu_items_icons_submenu", shell_ok);
         bool sub_open = false;
@@ -2542,7 +2675,8 @@ void flow_context(FlowReport& r)
         bool undo_ready = false;
         if (app.menus().size() == 1) {
             const MenuItem* undo = menu_item_by_label(app.menus()[0], L"Undo Delete");
-            undo_ready = undo && undo->enabled && undo->shortcut == L"Ctrl+Z";
+            undo_ready = undo && undo->enabled && undo->shortcut == L"Ctrl+Z" &&
+                         menu_item_by_label(app.menus()[0], L"Paste") != nullptr;
         }
         r.check("background_undo_delete_enabled", deleted && undo_ready);
         click_menu_label(app, L"Undo Delete");
@@ -2556,7 +2690,9 @@ void flow_context(FlowReport& r)
         click(app, vp.left + 40, vp.bottom - 30, false, false, true);
         const MenuItem* undo_again =
             app.menus().size() == 1 ? menu_item_by_label(app.menus()[0], L"Undo Delete") : nullptr;
-        r.check("background_undo_delete_disabled_after", undo_again && !undo_again->enabled);
+        r.check("background_undo_delete_gone_after",
+                app.menus().size() == 1 && undo_again == nullptr &&
+                    menu_item_by_label(app.menus()[0], L"Properties") != nullptr);
         app.key_down(VK_ESCAPE, false, false, false);
         app.navigate(pictures);
     }
@@ -2685,7 +2821,7 @@ void flow_context(FlowReport& r)
             const RECT r = app.menus()[0].rect;
             edge_ok = r.left >= 8 && r.top >= 8 && r.right <= 1200 - 8 && r.bottom <= 760 - 8 &&
                       r.right <= ex && r.bottom <= ey && r.left < ex && r.top < ey &&
-                      (r.right - r.left) == 238 && (r.bottom - r.top) == 224;
+                      (r.right - r.left) == 239 && (r.bottom - r.top) == 200;
         }
         r.check("context_flip_bottom_right", edge_ok);
 

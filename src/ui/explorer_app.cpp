@@ -2129,88 +2129,176 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
     case MenuKind::Context: {
         // Real shell IContextMenu entries (enumerated by the platform) render in our classic
         // metrics popup; fall back to built-in items when enumeration fails / DEV / harness.
-        if (shell_menu_active_ && !shell_entries_.empty()) {
-            std::function<void(std::vector<MenuItem>&, const std::vector<core::ShellMenuEntry>&, int)> convert;
-            convert = [&](std::vector<MenuItem>& dst, const std::vector<core::ShellMenuEntry>& list, int depth) {
-                int count = 0;
-                for (const auto& e : list) {
-                    if (++count > 200 || dst.size() >= 200)
-                        break;
-                    if (e.separator) {
-                        MenuItem it;
-                        it.kind = MenuItem::Kind::Separator;
-                        dst.push_back(std::move(it));
-                        continue;
-                    }
-                    if (!e.submenu.empty() && depth >= 1) {
-                        convert(dst, e.submenu, depth + 1);  // flatten deeper nesting safely
-                        continue;
-                    }
+        std::function<void(std::vector<MenuItem>&, const std::vector<core::ShellMenuEntry>&, int)> convert;
+        convert = [&](std::vector<MenuItem>& dst, const std::vector<core::ShellMenuEntry>& list, int depth) {
+            int count = 0;
+            for (const auto& e : list) {
+                if (++count > 200 || dst.size() >= 200)
+                    break;
+                if (e.separator) {
                     MenuItem it;
-                    it.kind = MenuItem::Kind::Item;
-                    for (size_t c = 0; c < e.label.size(); ++c) {
-                        if (e.label[c] == L'&') {
-                            if (c + 1 < e.label.size() && e.label[c + 1] == L'&') {
-                                it.label.push_back(L'&');
-                                ++c;
-                            }
-                            continue;
-                        }
-                        it.label.push_back(e.label[c]);
-                    }
-                    it.shortcut = e.shortcut;
-                    it.enabled = e.enabled;
-                    it.checked = e.checked;
-                    it.radio = e.radio;
-                    it.shell_icon_w = e.icon_w;
-                    it.shell_icon_h = e.icon_h;
-                    it.shell_icon_bgra = e.icon_bgra;
-                    if (!e.submenu.empty()) {
-                        it.submenu = MenuKind::ShellSub;
-                        convert(it.children, e.submenu, depth + 1);
-                    } else {
-                        it.command = Command::CtxShellCommand;
-                        it.data = static_cast<int>(e.command_id);
-                    }
+                    it.kind = MenuItem::Kind::Separator;
                     dst.push_back(std::move(it));
+                    continue;
                 }
-            };
-            convert(items, shell_entries_, 0);
-            while (!items.empty() && items.front().kind == MenuItem::Kind::Separator)
-                items.erase(items.begin());
-            while (!items.empty() && items.back().kind == MenuItem::Kind::Separator)
-                items.pop_back();
-            if (!items.empty())
-                break;
-            items.clear();
-        }
+                if (!e.submenu.empty() && depth >= 1) {
+                    convert(dst, e.submenu, depth + 1);  // flatten deeper nesting safely
+                    continue;
+                }
+                MenuItem it;
+                it.kind = MenuItem::Kind::Item;
+                for (size_t c = 0; c < e.label.size(); ++c) {
+                    if (e.label[c] == L'&') {
+                        if (c + 1 < e.label.size() && e.label[c + 1] == L'&') {
+                            it.label.push_back(L'&');
+                            ++c;
+                        }
+                        continue;
+                    }
+                    it.label.push_back(e.label[c]);
+                }
+                it.shortcut = e.shortcut;
+                it.enabled = e.enabled;
+                it.checked = e.checked;
+                it.radio = e.radio;
+                it.shell_icon_w = e.icon_w;
+                it.shell_icon_h = e.icon_h;
+                it.shell_icon_bgra = e.icon_bgra;
+                if (!e.submenu.empty()) {
+                    it.submenu = MenuKind::ShellSub;
+                    convert(it.children, e.submenu, depth + 1);
+                } else {
+                    it.command = Command::CtxShellCommand;
+                    it.data = static_cast<int>(e.command_id);
+                }
+                dst.push_back(std::move(it));
+            }
+        };
+        auto trim_separators = [](std::vector<MenuItem>& list) {
+            while (!list.empty() && list.front().kind == MenuItem::Kind::Separator)
+                list.erase(list.begin());
+            while (!list.empty() && list.back().kind == MenuItem::Kind::Separator)
+                list.pop_back();
+        };
         const auto entries = selected_entries();
         if (entries.empty()) {
-            // Win11 modern background context menu: text-only rows with accent submenu
-            // chevrons (no leading icons), muted disabled Paste when the clipboard is empty,
-            // Undo Delete with Ctrl+Z (enabled only while the last delete can be restored),
-            // Add a network location, Properties.
+            // Folder background menu. Ours: View, Sort by, Group by, Refresh. Then the real
+            // folder IContextMenu entries ordered like Explorer: Customize this folder... |
+            // Paste, Undo (only when undoable), shell extensions | Add a network location
+            // (This PC only) | Give access to | New | Properties. DEV/harness/empty shell
+            // fall back to built-in items with the same ordering.
+            const bool this_pc = core::is_this_pc(t.path);
             add_sub(L"View", MenuKind::View);
             add_sub(L"Sort by", MenuKind::Sort);
             add_sub(L"Group by", MenuKind::GroupSub);
             add(L"Refresh", Command::MoreRefresh);
-            add_sep();
-            add(L"Paste", Command::CtxPaste, IconId::None, false, false,
-                !this_pc && has_clipboard_);
-            {
-                MenuItem undo;
-                undo.kind = MenuItem::Kind::Item;
-                undo.label = L"Undo Delete";
-                undo.command = Command::CtxUndoDelete;
-                undo.shortcut = L"Ctrl+Z";
-                undo.enabled = platform_.can_undo_delete();
-                items.push_back(std::move(undo));
+
+            std::vector<MenuItem> shell_items;
+            if (shell_menu_active_ && !shell_entries_.empty()) {
+                convert(shell_items, shell_entries_, 0);
+                trim_separators(shell_items);
             }
-            add_sep();
-            add(L"Add a network location", Command::CtxAddNetworkLocation);
-            add_sep();
-            add(L"Properties", Command::CtxProperties, IconId::None, false, false, !this_pc);
+            auto label_eq = [](const std::wstring& a, const wchar_t* b) {
+                return core::iequals(a, std::wstring(b));
+            };
+            auto label_starts = [](const std::wstring& a, const wchar_t* b) {
+                const std::wstring prefix(b);
+                return a.size() >= prefix.size() &&
+                       core::iequals(a.substr(0, prefix.size()), prefix);
+            };
+            std::vector<MenuItem> customize_items, paste_items, undo_items, extension_items,
+                network_items, give_items, new_items, prop_items;
+            bool has_paste = false, has_undo = false, has_network = false, has_new = false,
+                 has_props = false;
+            for (auto& si : shell_items) {
+                if (si.kind == MenuItem::Kind::Separator)
+                    continue;
+                if (label_starts(si.label, L"Customize this folder")) {
+                    customize_items.push_back(std::move(si));
+                } else if (label_starts(si.label, L"Paste")) {
+                    paste_items.push_back(std::move(si));
+                    has_paste = true;
+                } else if (label_starts(si.label, L"Undo")) {
+                    undo_items.push_back(std::move(si));
+                    has_undo = true;
+                } else if (label_eq(si.label, L"Give access to")) {
+                    give_items.push_back(std::move(si));
+                } else if (label_eq(si.label, L"New")) {
+                    new_items.push_back(std::move(si));
+                    has_new = true;
+                } else if (label_eq(si.label, L"Properties")) {
+                    prop_items.push_back(std::move(si));
+                    has_props = true;
+                } else if (label_eq(si.label, L"Add a network location")) {
+                    if (this_pc) {
+                        network_items.push_back(std::move(si));
+                        has_network = true;
+                    }
+                } else if (label_eq(si.label, L"View") || label_eq(si.label, L"Sort by") ||
+                           label_eq(si.label, L"Group by") || label_eq(si.label, L"Refresh")) {
+                    // Already provided by our top section.
+                } else {
+                    extension_items.push_back(std::move(si));
+                }
+            }
+            auto make_item = [](const wchar_t* label, Command cmd, bool enabled) {
+                MenuItem it;
+                it.kind = MenuItem::Kind::Item;
+                it.label = label;
+                it.command = cmd;
+                it.enabled = enabled;
+                return it;
+            };
+            if (!has_paste && !this_pc)
+                paste_items.push_back(make_item(L"Paste", Command::CtxPaste, has_clipboard_));
+            if (!has_undo && platform_.can_undo_delete()) {
+                MenuItem undo = make_item(L"Undo Delete", Command::CtxUndoDelete, true);
+                undo.shortcut = L"Ctrl+Z";
+                undo_items.push_back(std::move(undo));
+            }
+            if (this_pc && !has_network) {
+                MenuItem net;
+                net.kind = MenuItem::Kind::Item;
+                net.label = L"Add a network location";
+                net.command = Command::CtxAddNetworkLocation;
+                network_items.push_back(std::move(net));
+            }
+            if (!this_pc && !has_new) {
+                MenuItem it;
+                it.kind = MenuItem::Kind::Item;
+                it.label = L"New";
+                it.submenu = MenuKind::New;
+                new_items.push_back(std::move(it));
+            }
+            if (!has_props)
+                prop_items.push_back(make_item(L"Properties", Command::CtxProperties, !this_pc));
+
+            auto append_group = [&](std::vector<MenuItem>& group) {
+                if (group.empty())
+                    return;
+                if (!items.empty())
+                    add_sep();
+                for (auto& it : group)
+                    items.push_back(std::move(it));
+            };
+            append_group(customize_items);
+            std::vector<MenuItem> shell_group;
+            for (auto& it : paste_items) shell_group.push_back(std::move(it));
+            for (auto& it : undo_items) shell_group.push_back(std::move(it));
+            for (auto& it : extension_items) shell_group.push_back(std::move(it));
+            append_group(shell_group);
+            append_group(network_items);
+            append_group(give_items);
+            append_group(new_items);
+            append_group(prop_items);
             break;
+        }
+        if (shell_menu_active_ && !shell_entries_.empty()) {
+            convert(items, shell_entries_, 0);
+            trim_separators(items);
+            if (!items.empty())
+                break;
+            items.clear();
         }
         // Built-in fallback file/folder context menu (used only when real shell IContextMenu
         // enumeration is unavailable / DEV / harness): bold Open first, contextual type-specific

@@ -314,6 +314,70 @@ int do_install(Options& o)
     return 0;
 }
 
+bool run_installed_explorer_off(const std::wstring& exe)
+{
+    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return false;
+    std::wstring cmd = L"\"" + exe + L"\" --explorer-off --silent";
+    std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
+    mutable_cmd.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return false;
+    const DWORD waited = WaitForSingleObject(pi.hProcess, 15000);
+    DWORD code = 1;
+    if (waited == WAIT_OBJECT_0)
+        GetExitCodeProcess(pi.hProcess, &code);
+    else
+        TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return waited == WAIT_OBJECT_0 && code == 0;
+}
+
+void clean_stale_integration_keys()
+{
+    // Fallback if the uninstaller cannot run LightExplorer.exe --explorer-off (missing/locked):
+    // remove only our own overrides so no folder verb is left pointing at a deleted exe.
+    static const wchar_t* const kVerbs[] = {
+        L"Software\\Classes\\Directory\\shell\\open",
+        L"Software\\Classes\\Directory\\shell\\explore",
+        L"Software\\Classes\\Directory\\shell\\opennewwindow",
+        L"Software\\Classes\\Drive\\shell\\open",
+        L"Software\\Classes\\Drive\\shell\\explore",
+        L"Software\\Classes\\Drive\\shell\\opennewwindow",
+        L"Software\\Classes\\Folder\\shell\\open",
+        L"Software\\Classes\\Folder\\shell\\explore",
+        L"Software\\Classes\\Folder\\shell\\opennewwindow",
+        L"Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\\shell\\opennewwindow",
+        L"Software\\Classes\\CLSID\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\shell\\open",
+        L"Software\\Classes\\CLSID\\{59031a47-3f72-44a7-89c5-5595fe6b30ee}\\shell\\open",
+    };
+    for (const wchar_t* verb : kVerbs) {
+        const std::wstring cmd = reg_get_sz(HKEY_CURRENT_USER, (std::wstring(verb) + L"\\command").c_str(), nullptr);
+        if (!cmd.empty() && cmd.find(L"LightExplorer") != std::wstring::npos)
+            RegDeleteTreeW(HKEY_CURRENT_USER, verb);
+    }
+    const std::wstring app_paths = reg_get_sz(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\explorer.exe", nullptr);
+    if (!app_paths.empty() && app_paths.find(L"LightExplorer") != std::wstring::npos)
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\explorer.exe");
+    const wchar_t* const ours[] = {
+        L"Software\\Classes\\Directory\\shell\\OpenInExplorer",
+        L"Software\\Classes\\Drive\\shell\\OpenInExplorer",
+        L"Software\\Classes\\Folder\\shell\\OpenInExplorer",
+        L"Software\\Classes\\Directory\\shell\\LightExplorer.Open",
+        L"Software\\Classes\\Drive\\shell\\LightExplorer.Open",
+        L"Software\\Classes\\LightExplorer.Open",
+        L"Software\\LightExplorer\\IntegrationBackup",
+    };
+    for (const wchar_t* key : ours)
+        RegDeleteTreeW(HKEY_CURRENT_USER, key);
+}
+
 int do_uninstall(Options& o)
 {
     std::wstring dir = o.dir;
@@ -338,6 +402,12 @@ int do_uninstall(Options& o)
     }
     if (!profile.empty())
         DeleteFileW(join(profile, L"Desktop\\" + std::wstring(core::explorer_desktop_shortcut_name())).c_str());
+
+    // Restore the default-file-manager integration before the exe is removed (and clean any
+    // stale override if the exe is already missing/locked).
+    const std::wstring installed_exe = join(dir, L"LightExplorer.exe");
+    run_installed_explorer_off(installed_exe);
+    clean_stale_integration_keys();
 
     // Remove our verb keys; restore Explorer's default if LightExplorer was set as default.
     RegDeleteTreeW(HKEY_CURRENT_USER, kVerbDir);

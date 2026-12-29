@@ -92,6 +92,7 @@ struct Theme {
     COLORREF menu_border = 0;
     COLORREF menu_border_bottom = 0;
     COLORREF menu_hover = 0;
+    COLORREF menu_hover_classic = 0;  // neutral gray hover for classic shell menus (no accent tint)
     COLORREF menu_sep = 0;
     COLORREF menu_text = 0;
     COLORREF menu_bullet = 0;

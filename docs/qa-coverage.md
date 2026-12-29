@@ -82,11 +82,14 @@ error task dialog, Fluent toolbar glyphs).
   view switch, narrow-window horizontal overflow (reserved vertical scrollbar + bottom
   hscroll track) where Shift+wheel shifts header and body rects together and back, shutdown +
   fresh app reload preserves order/visibility/widths and alignment.
-- 0.1.13 real shell context menu seam (`context`): `shell_menu_items_icons_submenu` (fake
-  IContextMenu entries rendered with classic metrics 24 px rows/238+ width, stripped & labels,
+- 2026-12-29 real shell context menu seam (`context`): `shell_menu_items_icons_submenu` (fake
+  IContextMenu entries rendered with classic metrics 24 px rows/239+ width, stripped & labels,
   separator, icon BGRA, nested ShellSub with enabled/disabled children, checked state, no
-  "Show more options" wrapper), `shell_menu_submenu_disabled_invoke` (hover opens submenu,
-  disabled click ignored, enabled leaf invokes shell id 11 once), `shell_menu_leaf_invoke`
+  "Show more options" wrapper), `background_shell_order_and_geometry` /
+  `background_shell_submenu_invoke` (folder background shell entries ordered Customize this
+  folder... | Paste, extensions | Give access to | New | Properties after our View/Sort/Group/
+  Refresh prefix, 239 width, submenu invoke), `shell_menu_submenu_disabled_invoke` (hover opens
+  submenu, disabled click ignored, enabled leaf invokes shell id 11 once), `shell_menu_leaf_invoke`
   (root leaf invokes id 7), `dev_shell_fallback_builtin` (DEV/failed enumeration uses built-in
   items with no shell verb and no invoke).
 - 0.1.13 delete flow rewrite (`delete` 7 checks; `fileops` delete checks):
@@ -147,11 +150,15 @@ error task dialog, Fluent toolbar glyphs).
   content); caption hit rects 46x32 logical, close rightmost, centered in 40 px strip,
   `hit_test` returns CaptionClose/CaptionMax/CaptionMin on centers.
 - `context`: built-in fallback background menu exact sequence (View / Sort by / Group by /
-  Refresh / sep / disabled Paste / sep / Undo Delete Ctrl+Z / sep / Add a network location /
-  sep / Properties), icon-less rows, 238x224 logical panel, scale+slide animation; fallback
-  file context exact ordering for a text file (bold Open / Edit in Notepad / Open with > / sep
-  / Compress to ZIP file / Copy as path / Share / Send to > / sep / Cut / Copy / sep / Create
-  shortcut / sep / Delete / Rename / sep / Properties) with icon-less rows and 238 width;
+  Refresh / sep / disabled Paste / sep / New / sep / Properties; Undo Delete Ctrl+Z only while
+  undoable; Add a network location only on This PC), icon-less rows, 239x200 logical panel,
+  slide animation; measured chrome geometry at 958 width (nav 197, address 202..730, search
+  210, nav centers 28/76/124/172, command icon centers 123/172/220/268/316/364, Sort 415,
+  View 502, More 599); UseCompactMode measured geometry (nav row 24 first center y=151, Tiles
+  row 56, icon x=+6/center y=+24, text x=+56); fallback file context exact ordering for a text
+  file (bold Open / Edit in Notepad / Open with > / sep / Compress to ZIP file / Copy as path
+  / Share / Send to > / sep / Cut / Copy / sep / Create shortcut / sep / Delete / Rename / sep
+  / Properties) with icon-less rows and 239 width;
   Open with > (Choose another app / Notepad) and Send to > (Desktop / Documents / Compressed
   (zipped) folder) submenus; Send to Desktop/Documents copy via platform seam; multi-select
   states (Open/Cut/Copy/Create shortcut/Delete/Copy as path/Share/Send to enabled,

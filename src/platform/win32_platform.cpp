@@ -647,6 +647,22 @@ bool reg_value_exists(HKEY root, const wchar_t* subkey, const wchar_t* name)
     return r == ERROR_SUCCESS;
 }
 
+bool reg_get_dword(HKEY root, const wchar_t* subkey, const wchar_t* name, DWORD& out)
+{
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &key) != ERROR_SUCCESS)
+        return false;
+    DWORD type = 0;
+    DWORD bytes = sizeof(DWORD);
+    DWORD value = 0;
+    const LONG r = RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(&value), &bytes);
+    RegCloseKey(key);
+    if (r != ERROR_SUCCESS || type != REG_DWORD || bytes != sizeof(DWORD))
+        return false;
+    out = value;
+    return true;
+}
+
 bool reg_delete_default(HKEY root, const wchar_t* subkey)
 {
     HKEY key = nullptr;
@@ -734,6 +750,9 @@ const wchar_t* kClassesDriveShellKey = L"Software\\Classes\\Drive\\shell";
 const wchar_t* kClassesFolderShellKey = L"Software\\Classes\\Folder\\shell";
 const wchar_t* kThisPcClsidKey =
     L"Software\\Classes\\CLSID\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+const wchar_t* kUserFilesClsidKey =
+    L"Software\\Classes\\CLSID\\{59031a47-3f72-44a7-89c5-5595fe6b30ee}";
+const wchar_t* kIntegrationBackupKey = L"Software\\LightExplorer\\IntegrationBackup";
 const wchar_t* kAppPathsExplorerKey =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\explorer.exe";
 const wchar_t* kWinEHomeClsidKey =
@@ -1593,12 +1612,25 @@ void Win32Platform::open_in_notepad(const std::wstring& path)
     }
 }
 
-Win32Platform::~Win32Platform()
+void Win32Platform::release_shell_menu()
 {
+    if (shell_menu3_) {
+        static_cast<IContextMenu3*>(shell_menu3_)->Release();
+        shell_menu3_ = nullptr;
+    }
+    if (shell_menu2_) {
+        static_cast<IContextMenu2*>(shell_menu2_)->Release();
+        shell_menu2_ = nullptr;
+    }
     if (shell_menu_) {
         static_cast<IContextMenu*>(shell_menu_)->Release();
         shell_menu_ = nullptr;
     }
+}
+
+Win32Platform::~Win32Platform()
+{
+    release_shell_menu();
 }
 
 bool Win32Platform::enumerate_shell_context_menu(const std::vector<std::wstring>& paths,
@@ -1606,10 +1638,7 @@ bool Win32Platform::enumerate_shell_context_menu(const std::vector<std::wstring>
                                                   std::vector<core::ShellMenuEntry>& out)
 {
     out.clear();
-    if (shell_menu_) {
-        static_cast<IContextMenu*>(shell_menu_)->Release();
-        shell_menu_ = nullptr;
-    }
+    release_shell_menu();
     // DEV never loads third-party shell extensions; the harness uses FakePlatform instead.
     if (dev_ || !owner_)
         return false;
@@ -1640,16 +1669,26 @@ bool Win32Platform::enumerate_shell_context_menu(const std::vector<std::wstring>
     if (paths.empty()) {
         if (folder_path.empty())
             return false;
+        // The folder background menu is the folder view's IContextMenu: GetUIObjectOf with zero
+        // items fails for filesystem folders, CreateViewObject is the documented shell path.
+        // This PC is a virtual namespace root ("::thispc" in the app) parsed via its CLSID.
+        std::wstring parse_path = folder_path;
+        if (core::is_this_pc(parse_path))
+            parse_path = L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
         Pidl folder;
-        if (!parse(folder_path, &folder.p))
+        if (!parse(parse_path, &folder.p))
             return false;
         IShellFolder* sf = nullptr;
         if (FAILED(SHBindToObject(nullptr, folder.p, nullptr, IID_IShellFolder,
                                   reinterpret_cast<void**>(&sf))) ||
             !sf)
             return false;
-        const HRESULT hr = sf->GetUIObjectOf(hwnd, 0, nullptr, IID_IContextMenu, nullptr,
-                                             reinterpret_cast<void**>(&menu));
+        HRESULT hr = sf->CreateViewObject(hwnd, IID_IContextMenu, reinterpret_cast<void**>(&menu));
+        if (FAILED(hr) || !menu) {
+            menu = nullptr;
+            hr = sf->GetUIObjectOf(hwnd, 0, nullptr, IID_IContextMenu, nullptr,
+                                   reinterpret_cast<void**>(&menu));
+        }
         sf->Release();
         if (FAILED(hr) || !menu)
             return false;
@@ -1701,12 +1740,27 @@ bool Win32Platform::enumerate_shell_context_menu(const std::vector<std::wstring>
     const UINT id_first = 1;
     const UINT id_last = 0x7FFF;
     bool ok = false;
+    IContextMenu2* menu2 = nullptr;
+    IContextMenu3* menu3 = nullptr;
+    if (SUCCEEDED(menu->QueryInterface(IID_IContextMenu3, reinterpret_cast<void**>(&menu3))) && menu3) {
+        menu2 = nullptr;
+    } else {
+        menu3 = nullptr;
+        if (SUCCEEDED(menu->QueryInterface(IID_IContextMenu2, reinterpret_cast<void**>(&menu2))) && menu2)
+            menu3 = nullptr;
+    }
+    // Shell extensions (notably the "New" and "Give access to" submenus) populate their items
+    // and owner-drawn entries in response to IContextMenu2/3 HandleMenuMsg(WM_INITMENUPOPUP).
+    auto init_popup = [&](HMENU hm, int pos) {
+        const WPARAM wp = reinterpret_cast<WPARAM>(hm);
+        const LPARAM lp = MAKELPARAM(pos, FALSE);
+        if (menu3)
+            menu3->HandleMenuMsg2(WM_INITMENUPOPUP, wp, lp, nullptr);
+        else if (menu2)
+            menu2->HandleMenuMsg(WM_INITMENUPOPUP, wp, lp);
+    };
     if (SUCCEEDED(menu->QueryContextMenu(popup, 0, id_first, id_last, CMF_NORMAL | CMF_EXPLORE))) {
-        IContextMenu2* menu2 = nullptr;
-        if (SUCCEEDED(menu->QueryInterface(IID_IContextMenu2, reinterpret_cast<void**>(&menu2))) && menu2) {
-            menu2->HandleMenuMsg(WM_INITMENUPOPUP, reinterpret_cast<WPARAM>(popup), 0);
-            menu2->Release();
-        }
+        init_popup(popup, 0);
         auto convert_icon = [](HBITMAP hbmp, core::ShellMenuEntry& entry) {
             if (!hbmp || reinterpret_cast<ULONG_PTR>(hbmp) <= 0xFFFF)
                 return;
@@ -1809,8 +1863,12 @@ bool Win32Platform::enumerate_shell_context_menu(const std::vector<std::wstring>
                 if (mii.wID >= id_first && mii.wID <= id_last)
                     entry.command_id = static_cast<uint32_t>(mii.wID - id_first);
                 convert_icon(mii.hbmpItem, entry);
-                if (mii.hSubMenu && depth < 2)
-                    self(self, mii.hSubMenu, depth + 1, entry.submenu);
+                if (mii.hSubMenu) {
+                    // Let shell extensions populate the submenu before reading its children.
+                    init_popup(mii.hSubMenu, i);
+                    if (depth < 2)
+                        self(self, mii.hSubMenu, depth + 1, entry.submenu);
+                }
                 dst.push_back(std::move(entry));
                 --budget;
             }
@@ -1828,9 +1886,15 @@ bool Win32Platform::enumerate_shell_context_menu(const std::vector<std::wstring>
     DestroyMenu(popup);
     if (ok) {
         shell_menu_ = menu;
+        shell_menu2_ = menu2;
+        shell_menu3_ = menu3;
     } else {
         out.clear();
         menu->Release();
+        if (menu2)
+            menu2->Release();
+        if (menu3)
+            menu3->Release();
     }
     return ok;
 }
@@ -1839,6 +1903,14 @@ bool Win32Platform::invoke_shell_context_menu_command(uint32_t command_id)
 {
     if (dev_ || !shell_menu_)
         return false;
+    if (shell_menu2_) {
+        static_cast<IContextMenu2*>(shell_menu2_)->Release();
+        shell_menu2_ = nullptr;
+    }
+    if (shell_menu3_) {
+        static_cast<IContextMenu3*>(shell_menu3_)->Release();
+        shell_menu3_ = nullptr;
+    }
     auto* menu = static_cast<IContextMenu*>(shell_menu_);
     shell_menu_ = nullptr;
     CMINVOKECOMMANDINFOEX info{};
@@ -1974,29 +2046,31 @@ bool Win32Platform::shell_default_manager() const
     const std::wstring exe = exe_path();
     const std::wstring quoted = L"\"" + exe + L"\"";
     const std::wstring open_cmd = quoted + L" \"%1\"";
-    const std::wstring thispc_cmd = quoted + L" \"::thispc\"";
-    const std::wstring dir_open = std::wstring(kClassesDirShellKey) + L"\\open\\command";
-    const std::wstring drive_open = std::wstring(kClassesDriveShellKey) + L"\\open\\command";
-    const std::wstring folder_open = std::wstring(kClassesFolderShellKey) + L"\\open\\command";
-    const std::wstring thispc_open = std::wstring(kThisPcClsidKey) + L"\\shell\\open\\command";
-    const std::wstring home_new = std::wstring(kWinEHomeClsidKey) + L"\\shell\\opennewwindow\\command";
-    auto has_empty_delegate = [](const std::wstring& key) {
-        return reg_value_exists(HKEY_CURRENT_USER, key.c_str(), L"DelegateExecute") &&
-               reg_get_string(HKEY_CURRENT_USER, key.c_str(), L"DelegateExecute").empty();
+    const std::wstring thispc_cmd = quoted + L" \"shell:MyComputerFolder\"";
+    const std::wstring user_cmd = quoted + L" \"shell:UsersFilesFolder\"";
+    auto verb_ok = [](const std::wstring& verb_key, const std::wstring& expect) {
+        const std::wstring cmd = verb_key + L"\\command";
+        return reg_get_string(HKEY_CURRENT_USER, cmd.c_str(), nullptr) == expect &&
+               reg_value_exists(HKEY_CURRENT_USER, cmd.c_str(), L"DelegateExecute") &&
+               reg_get_string(HKEY_CURRENT_USER, cmd.c_str(), L"DelegateExecute").empty();
     };
+    const std::wstring dir_open = std::wstring(kClassesDirShellKey) + L"\\open";
+    const std::wstring drive_open = std::wstring(kClassesDriveShellKey) + L"\\open";
+    const std::wstring wine_open =
+        std::wstring(kWinEHomeClsidKey) + L"\\shell\\opennewwindow";
+    const std::wstring thispc = kThisPcClsidKey;
+    const std::wstring user = kUserFilesClsidKey;
+    const std::wstring thispc_open = thispc + L"\\shell\\open";
+    const std::wstring user_open = user + L"\\shell\\open";
     return reg_get_string(HKEY_CURRENT_USER, kClassesDirShellKey, nullptr) == L"open" &&
+           verb_ok(dir_open, open_cmd) &&
            reg_get_string(HKEY_CURRENT_USER, kClassesDriveShellKey, nullptr) == L"open" &&
-           reg_get_string(HKEY_CURRENT_USER, kClassesFolderShellKey, nullptr) == L"open" &&
-           reg_get_string(HKEY_CURRENT_USER, dir_open.c_str(), nullptr) == open_cmd &&
-           has_empty_delegate(dir_open) &&
-           reg_get_string(HKEY_CURRENT_USER, drive_open.c_str(), nullptr) == open_cmd &&
-           has_empty_delegate(drive_open) &&
-           reg_get_string(HKEY_CURRENT_USER, folder_open.c_str(), nullptr) == open_cmd &&
-           has_empty_delegate(folder_open) &&
-           reg_get_string(HKEY_CURRENT_USER, thispc_open.c_str(), nullptr) == thispc_cmd &&
-           has_empty_delegate(thispc_open) &&
-           reg_get_string(HKEY_CURRENT_USER, home_new.c_str(), nullptr) == quoted &&
-           has_empty_delegate(home_new) &&
+           verb_ok(drive_open, open_cmd) &&
+           verb_ok(wine_open, quoted) &&
+           reg_get_string(HKEY_CURRENT_USER, (thispc + L"\\shell").c_str(), nullptr) == L"open" &&
+           verb_ok(thispc_open, thispc_cmd) &&
+           reg_get_string(HKEY_CURRENT_USER, (user + L"\\shell").c_str(), nullptr) == L"open" &&
+           verb_ok(user_open, user_cmd) &&
            reg_get_string(HKEY_CURRENT_USER, kAppPathsExplorerKey, nullptr) == quoted;
 }
 
@@ -2009,9 +2083,149 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
     }
     const std::wstring exe = exe_path();
     const std::wstring quoted = L"\"" + exe + L"\"";
-    const std::wstring default_cmd = quoted + L" \"%1\"";
-    const std::wstring thispc_cmd = quoted + L" \"::thispc\"";
+    const std::wstring open_cmd = quoted + L" \"%1\"";
+    const std::wstring thispc_cmd = quoted + L" \"shell:MyComputerFolder\"";
+    const std::wstring user_cmd = quoted + L" \"shell:UsersFilesFolder\"";
+    const size_t slash = exe.find_last_of(L"\\/");
+    const std::wstring exe_dir = slash == std::wstring::npos ? std::wstring() : exe.substr(0, slash);
+
+    const std::wstring dir_open = std::wstring(kClassesDirShellKey) + L"\\open";
+    const std::wstring dir_cmd = dir_open + L"\\command";
+    const std::wstring drive_open = std::wstring(kClassesDriveShellKey) + L"\\open";
+    const std::wstring drive_cmd = drive_open + L"\\command";
+    const std::wstring wine_open =
+        std::wstring(kWinEHomeClsidKey) + L"\\shell\\opennewwindow";
+    const std::wstring wine_cmd = wine_open + L"\\command";
+    const std::wstring thispc = kThisPcClsidKey;
+    const std::wstring user = kUserFilesClsidKey;
+    const std::wstring thispc_shell = thispc + L"\\shell";
+    const std::wstring thispc_open = thispc_shell + L"\\open";
+    const std::wstring thispc_cmd_key = thispc_open + L"\\command";
+    const std::wstring user_shell = user + L"\\shell";
+    const std::wstring user_open = user_shell + L"\\open";
+    const std::wstring user_cmd_key = user_open + L"\\command";
+
+    struct BackupValue {
+        const wchar_t* name;
+        std::wstring key;
+        const wchar_t* value;
+    };
+    const std::vector<BackupValue> targets = {
+        { L"dir_shell", kClassesDirShellKey, nullptr },
+        { L"dir_open_cmd", dir_cmd, nullptr },
+        { L"dir_open_de", dir_cmd, L"DelegateExecute" },
+        { L"drive_shell", kClassesDriveShellKey, nullptr },
+        { L"drive_open_cmd", drive_cmd, nullptr },
+        { L"drive_open_de", drive_cmd, L"DelegateExecute" },
+        { L"wine_cmd", wine_cmd, nullptr },
+        { L"wine_de", wine_cmd, L"DelegateExecute" },
+        { L"thispc_shell", thispc_shell, nullptr },
+        { L"thispc_open_cmd", thispc_cmd_key, nullptr },
+        { L"thispc_open_de", thispc_cmd_key, L"DelegateExecute" },
+        { L"user_shell", user_shell, nullptr },
+        { L"user_open_cmd", user_cmd_key, nullptr },
+        { L"user_open_de", user_cmd_key, L"DelegateExecute" },
+        { L"app_paths_exe", kAppPathsExplorerKey, nullptr },
+        { L"app_paths_dir", kAppPathsExplorerKey, L"Path" },
+    };
+
+    auto backup_save = [&]() {
+        if (reg_key_exists(HKEY_CURRENT_USER, kIntegrationBackupKey) &&
+            reg_get_string(HKEY_CURRENT_USER, kIntegrationBackupKey, L"__saved") == L"1")
+            return true;
+        bool good = true;
+        for (const auto& t : targets) {
+            std::wstring enc = L"A:";
+            if (reg_value_exists(HKEY_CURRENT_USER, t.key.c_str(), t.value))
+                enc = L"P:" + reg_get_string(HKEY_CURRENT_USER, t.key.c_str(), t.value);
+            good = good && reg_set_string(HKEY_CURRENT_USER, kIntegrationBackupKey, t.name, enc.c_str());
+        }
+        good = good && reg_set_string(HKEY_CURRENT_USER, kIntegrationBackupKey, L"__saved", L"1");
+        return good;
+    };
+    auto backup_absent = [&](const wchar_t* name) {
+        if (!reg_value_exists(HKEY_CURRENT_USER, kIntegrationBackupKey, name))
+            return false;
+        return reg_get_string(HKEY_CURRENT_USER, kIntegrationBackupKey, name).rfind(L"A:", 0) == 0;
+    };
+    auto delete_value = [](const std::wstring& key_name, const wchar_t* value_name) {
+        HKEY k = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, key_name.c_str(), 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS)
+            return true;
+        const LONG dr = RegDeleteValueW(k, value_name);
+        RegCloseKey(k);
+        return dr == ERROR_SUCCESS || dr == ERROR_FILE_NOT_FOUND;
+    };
+    auto backup_restore = [&]() {
+        if (!reg_key_exists(HKEY_CURRENT_USER, kIntegrationBackupKey))
+            return true;
+        bool good = true;
+        for (const auto& t : targets) {
+            if (!reg_value_exists(HKEY_CURRENT_USER, kIntegrationBackupKey, t.name))
+                continue;
+            const std::wstring enc = reg_get_string(HKEY_CURRENT_USER, kIntegrationBackupKey, t.name);
+            if (enc.rfind(L"P:", 0) == 0)
+                good = good && reg_set_string(HKEY_CURRENT_USER, t.key.c_str(), t.value, enc.substr(2).c_str());
+            else if (enc.rfind(L"A:", 0) == 0)
+                good = good && delete_value(t.key, t.value);
+        }
+        auto drop_verb_if_empty = [&](const std::wstring& verb_key, const wchar_t* cmd_name,
+                                      const wchar_t* de_name) {
+            if (backup_absent(cmd_name) && backup_absent(de_name) &&
+                reg_key_exists(HKEY_CURRENT_USER, verb_key.c_str()))
+                RegDeleteTreeW(HKEY_CURRENT_USER, verb_key.c_str());
+        };
+        drop_verb_if_empty(dir_open, L"dir_open_cmd", L"dir_open_de");
+        drop_verb_if_empty(drive_open, L"drive_open_cmd", L"drive_open_de");
+        drop_verb_if_empty(wine_open, L"wine_cmd", L"wine_de");
+        drop_verb_if_empty(thispc_open, L"thispc_open_cmd", L"thispc_open_de");
+        drop_verb_if_empty(user_open, L"user_open_cmd", L"user_open_de");
+        if (backup_absent(L"app_paths_exe") && backup_absent(L"app_paths_dir") &&
+            reg_key_exists(HKEY_CURRENT_USER, kAppPathsExplorerKey))
+            RegDeleteTreeW(HKEY_CURRENT_USER, kAppPathsExplorerKey);
+        RegDeleteTreeW(HKEY_CURRENT_USER, kIntegrationBackupKey);
+        return good;
+    };
+    auto remove_ours_verb = [&](const wchar_t* verb_key) {
+        const std::wstring path(verb_key);
+        const std::wstring cmd = path + L"\\command";
+        const std::wstring value = reg_get_string(HKEY_CURRENT_USER, cmd.c_str(), nullptr);
+        if (!value.empty() && value.find(L"LightExplorer") != std::wstring::npos &&
+            reg_key_exists(HKEY_CURRENT_USER, path.c_str()))
+            RegDeleteTreeW(HKEY_CURRENT_USER, path.c_str());
+    };
+    auto cleanup_old_layout = [&]() {
+        // Never keep Folder-class overrides from older builds (Claude/OneCommander: Folder is
+        // too broad); also drop old explore/opennewwindow, OpenInExplorer and legacy ProgID keys.
+        remove_ours_verb(L"Software\\Classes\\Folder\\shell\\open");
+        remove_ours_verb(L"Software\\Classes\\Folder\\shell\\explore");
+        remove_ours_verb(L"Software\\Classes\\Folder\\shell\\opennewwindow");
+        remove_ours_verb(L"Software\\Classes\\Directory\\shell\\explore");
+        remove_ours_verb(L"Software\\Classes\\Directory\\shell\\opennewwindow");
+        remove_ours_verb(L"Software\\Classes\\Drive\\shell\\explore");
+        remove_ours_verb(L"Software\\Classes\\Drive\\shell\\opennewwindow");
+        const wchar_t* const open_in[] = {
+            L"Software\\Classes\\Directory\\shell\\OpenInExplorer",
+            L"Software\\Classes\\Drive\\shell\\OpenInExplorer",
+            L"Software\\Classes\\Folder\\shell\\OpenInExplorer",
+        };
+        for (const wchar_t* key : open_in)
+            if (reg_key_exists(HKEY_CURRENT_USER, key))
+                RegDeleteTreeW(HKEY_CURRENT_USER, key);
+        const wchar_t* const legacy[] = {
+            L"Software\\Classes\\Directory\\shell\\LightExplorer.Open",
+            L"Software\\Classes\\Drive\\shell\\LightExplorer.Open",
+            L"Software\\Classes\\LightExplorer.Open",
+        };
+        for (const wchar_t* key : legacy)
+            if (reg_key_exists(HKEY_CURRENT_USER, key))
+                RegDeleteTreeW(HKEY_CURRENT_USER, key);
+    };
+
     bool ok = true;
+    if (default_manager)
+        ok = ok && backup_save();
+
     const wchar_t* const verb_keys[] = { kFolderVerbKey, kFolderVerbBgKey, kDriveVerbKey };
     if (folder_verb) {
         for (int i = 0; i < 3; ++i) {
@@ -2024,166 +2238,37 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         }
     } else {
         for (int i = 0; i < 3; ++i) {
-            if (RegDeleteTreeW(HKEY_CURRENT_USER, verb_keys[i]) != ERROR_SUCCESS && reg_key_exists(HKEY_CURRENT_USER, verb_keys[i]))
+            if (RegDeleteTreeW(HKEY_CURRENT_USER, verb_keys[i]) != ERROR_SUCCESS &&
+                reg_key_exists(HKEY_CURRENT_USER, verb_keys[i]))
                 ok = false;
         }
     }
 
-    auto is_ours = [](const std::wstring& cmd) {
-        return !cmd.empty() && cmd.find(L"LightExplorer") != std::wstring::npos;
-    };
-    auto install_shell = [&](const wchar_t* shell_key, const std::wstring& cmd) {
-        bool good = reg_set_string(HKEY_CURRENT_USER, shell_key, nullptr, L"open");
-        const std::wstring open = std::wstring(shell_key) + L"\\open";
-        const std::wstring open_cmd = open + L"\\command";
-        good = good && reg_set_string(HKEY_CURRENT_USER, open.c_str(), L"DelegateExecute", L"");
-        good = good && reg_set_string(HKEY_CURRENT_USER, open_cmd.c_str(), nullptr, cmd.c_str());
-        good = good && reg_set_string(HKEY_CURRENT_USER, open_cmd.c_str(), L"DelegateExecute", L"");
-        const std::wstring nw = std::wstring(shell_key) + L"\\opennewwindow";
-        const std::wstring nw_cmd = nw + L"\\command";
-        good = good && reg_set_string(HKEY_CURRENT_USER, nw.c_str(), L"DelegateExecute", L"");
-        good = good && reg_set_string(HKEY_CURRENT_USER, nw_cmd.c_str(), nullptr, cmd.c_str());
-        good = good && reg_set_string(HKEY_CURRENT_USER, nw_cmd.c_str(), L"DelegateExecute", L"");
-        const std::wstring explore = std::wstring(shell_key) + L"\\explore";
-        const std::wstring explore_cmd = explore + L"\\command";
-        good = good && reg_set_string(HKEY_CURRENT_USER, explore.c_str(), L"DelegateExecute", L"");
-        good = good && reg_set_string(HKEY_CURRENT_USER, explore_cmd.c_str(), nullptr, cmd.c_str());
-        good = good && reg_set_string(HKEY_CURRENT_USER, explore_cmd.c_str(), L"DelegateExecute", L"");
-        return good;
-    };
-    auto remove_shell = [&](const wchar_t* shell_key) {
-        bool good = true;
-        const std::wstring open = std::wstring(shell_key) + L"\\open";
-        const std::wstring open_cmd = open + L"\\command";
-        const std::wstring cur = reg_get_string(HKEY_CURRENT_USER, open_cmd.c_str(), nullptr);
-        if (cur.empty() || is_ours(cur)) {
-            if (reg_key_exists(HKEY_CURRENT_USER, open.c_str()) &&
-                RegDeleteTreeW(HKEY_CURRENT_USER, open.c_str()) != ERROR_SUCCESS)
-                good = false;
-            const std::wstring nw = std::wstring(shell_key) + L"\\opennewwindow";
-            if (reg_key_exists(HKEY_CURRENT_USER, nw.c_str()) &&
-                RegDeleteTreeW(HKEY_CURRENT_USER, nw.c_str()) != ERROR_SUCCESS)
-                good = false;
-            const std::wstring explore = std::wstring(shell_key) + L"\\explore";
-            if (reg_key_exists(HKEY_CURRENT_USER, explore.c_str()) &&
-                RegDeleteTreeW(HKEY_CURRENT_USER, explore.c_str()) != ERROR_SUCCESS)
-                good = false;
-            if (reg_get_string(HKEY_CURRENT_USER, shell_key, nullptr) == L"open")
-                good = good && reg_delete_default(HKEY_CURRENT_USER, shell_key);
-        }
-        const std::wstring open_in = std::wstring(shell_key) + L"\\OpenInExplorer";
-        if (reg_key_exists(HKEY_CURRENT_USER, open_in.c_str()) &&
-            RegDeleteTreeW(HKEY_CURRENT_USER, open_in.c_str()) != ERROR_SUCCESS)
-            good = false;
-        return good;
-    };
-
     if (default_manager) {
-        const std::wstring dir_cur =
-            reg_get_string(HKEY_CURRENT_USER, (std::wstring(kClassesDirShellKey) + L"\\open\\command").c_str(), nullptr);
-        const std::wstring drive_cur =
-            reg_get_string(HKEY_CURRENT_USER, (std::wstring(kClassesDriveShellKey) + L"\\open\\command").c_str(), nullptr);
-        const std::wstring folder_cur =
-            reg_get_string(HKEY_CURRENT_USER, (std::wstring(kClassesFolderShellKey) + L"\\open\\command").c_str(), nullptr);
-        const std::wstring thispc_cur =
-            reg_get_string(HKEY_CURRENT_USER, (std::wstring(kThisPcClsidKey) + L"\\shell\\open\\command").c_str(), nullptr);
-        const std::wstring home_open_cur =
-            reg_get_string(HKEY_CURRENT_USER, (std::wstring(kWinEHomeClsidKey) + L"\\shell\\open\\command").c_str(), nullptr);
-        const std::wstring home_new_cur =
-            reg_get_string(HKEY_CURRENT_USER, (std::wstring(kWinEHomeClsidKey) + L"\\shell\\opennewwindow\\command").c_str(), nullptr);
-        const std::wstring app_paths_cur = reg_get_string(HKEY_CURRENT_USER, kAppPathsExplorerKey, nullptr);
-        if ((!dir_cur.empty() && !is_ours(dir_cur)) || (!drive_cur.empty() && !is_ours(drive_cur)) ||
-            (!folder_cur.empty() && !is_ours(folder_cur)) || (!thispc_cur.empty() && !is_ours(thispc_cur)) ||
-            (!home_open_cur.empty() && !is_ours(home_open_cur)) ||
-            (!home_new_cur.empty() && !is_ours(home_new_cur)) ||
-            (!app_paths_cur.empty() && !is_ours(app_paths_cur))) {
-            r.error = L"Another default file manager is already configured for this user.";
-            return r;
-        }
-        ok = ok && install_shell(kClassesDirShellKey, default_cmd);
-        ok = ok && install_shell(kClassesDriveShellKey, default_cmd);
-        ok = ok && install_shell(kClassesFolderShellKey, default_cmd);
-        // This PC (CLSID) opens LightExplorer's This PC view.
-        const std::wstring thispc = kThisPcClsidKey;
-        const std::wstring thispc_open_v = thispc + L"\\shell\\open";
-        const std::wstring thispc_open_c = thispc_open_v + L"\\command";
-        const std::wstring thispc_new_v = thispc + L"\\shell\\opennewwindow";
-        const std::wstring thispc_new_c = thispc_new_v + L"\\command";
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, (thispc + L"\\shell").c_str(), nullptr, L"open");
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, thispc_open_v.c_str(), L"DelegateExecute", L"");
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, thispc_open_c.c_str(), nullptr, thispc_cmd.c_str());
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, thispc_open_c.c_str(), L"DelegateExecute", L"");
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, thispc_new_v.c_str(), L"DelegateExecute", L"");
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, thispc_new_c.c_str(), nullptr, thispc_cmd.c_str());
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, thispc_new_c.c_str(), L"DelegateExecute", L"");
-        // explorer.exe calls made through ShellExecute (open folder, /select, etc.).
-        const size_t slash = exe.find_last_of(L"\\/");
-        const std::wstring exe_dir = slash == std::wstring::npos ? std::wstring() : exe.substr(0, slash);
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, kClassesDirShellKey, nullptr, L"open");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_cmd.c_str(), nullptr, open_cmd.c_str());
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_cmd.c_str(), L"DelegateExecute", L"");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, kClassesDriveShellKey, nullptr, L"open");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_cmd.c_str(), nullptr, open_cmd.c_str());
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_cmd.c_str(), L"DelegateExecute", L"");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, wine_cmd.c_str(), nullptr, quoted.c_str());
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, wine_cmd.c_str(), L"DelegateExecute", L"");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, thispc_shell.c_str(), nullptr, L"open");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, thispc_cmd_key.c_str(), nullptr, thispc_cmd.c_str());
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, thispc_cmd_key.c_str(), L"DelegateExecute", L"");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, user_shell.c_str(), nullptr, L"open");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, user_cmd_key.c_str(), nullptr, user_cmd.c_str());
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, user_cmd_key.c_str(), L"DelegateExecute", L"");
         ok = ok && reg_set_string(HKEY_CURRENT_USER, kAppPathsExplorerKey, nullptr, quoted.c_str());
         if (!exe_dir.empty())
             ok = ok && reg_set_string(HKEY_CURRENT_USER, kAppPathsExplorerKey, L"Path", exe_dir.c_str());
-        const std::wstring home = kWinEHomeClsidKey;
-        const std::wstring home_open = home + L"\\shell\\open";
-        const std::wstring home_open_cmd = home_open + L"\\command";
-        const std::wstring home_new = home + L"\\shell\\opennewwindow";
-        const std::wstring home_new_cmd = home_new + L"\\command";
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, home_open.c_str(), L"DelegateExecute", L"");
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, home_open_cmd.c_str(), nullptr, default_cmd.c_str());
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, home_open_cmd.c_str(), L"DelegateExecute", L"");
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, home_new.c_str(), L"DelegateExecute", L"");
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, home_new_cmd.c_str(), nullptr, quoted.c_str());
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, home_new_cmd.c_str(), L"DelegateExecute", L"");
-        const wchar_t* const shells[] = { kClassesDirShellKey, kClassesDriveShellKey,
-                                          kClassesFolderShellKey };
-        for (const wchar_t* shell_key : shells) {
-            const std::wstring verb = std::wstring(shell_key) + L"\\OpenInExplorer";
-            const std::wstring cmd = verb + L"\\command";
-            ok = ok && reg_set_string(HKEY_CURRENT_USER, verb.c_str(), nullptr, L"Open in File Explorer");
-            ok = ok && reg_set_string(HKEY_CURRENT_USER, verb.c_str(), L"Icon", L"%SystemRoot%\\explorer.exe");
-            ok = ok && reg_set_string(HKEY_CURRENT_USER, cmd.c_str(), nullptr, L"%SystemRoot%\\explorer.exe \"%1\"");
-            ok = ok && reg_set_string(HKEY_CURRENT_USER, cmd.c_str(), L"DelegateExecute", kExplorerOpenDelegate);
-        }
     } else {
-        ok = ok && remove_shell(kClassesDirShellKey);
-        ok = ok && remove_shell(kClassesDriveShellKey);
-        ok = ok && remove_shell(kClassesFolderShellKey);
-        const std::wstring thispc = kThisPcClsidKey;
-        const std::wstring thispc_open_cmd = thispc + L"\\shell\\open\\command";
-        const std::wstring cur_thispc = reg_get_string(HKEY_CURRENT_USER, thispc_open_cmd.c_str(), nullptr);
-        if (cur_thispc.empty() || is_ours(cur_thispc)) {
-            if (reg_key_exists(HKEY_CURRENT_USER, thispc.c_str()) &&
-                RegDeleteTreeW(HKEY_CURRENT_USER, thispc.c_str()) != ERROR_SUCCESS)
-                ok = false;
-        }
-        const std::wstring cur_app_paths = reg_get_string(HKEY_CURRENT_USER, kAppPathsExplorerKey, nullptr);
-        if (cur_app_paths.empty() || is_ours(cur_app_paths)) {
-            if (reg_key_exists(HKEY_CURRENT_USER, kAppPathsExplorerKey) &&
-                RegDeleteTreeW(HKEY_CURRENT_USER, kAppPathsExplorerKey) != ERROR_SUCCESS)
-                ok = false;
-        }
-        const std::wstring home = kWinEHomeClsidKey;
-        const std::wstring home_open_cmd = home + L"\\shell\\open\\command";
-        const std::wstring home_new_cmd = home + L"\\shell\\opennewwindow\\command";
-        const std::wstring cur_open = reg_get_string(HKEY_CURRENT_USER, home_open_cmd.c_str(), nullptr);
-        const std::wstring cur_new = reg_get_string(HKEY_CURRENT_USER, home_new_cmd.c_str(), nullptr);
-        if ((cur_open.empty() || is_ours(cur_open)) && (cur_new.empty() || is_ours(cur_new))) {
-            if (reg_key_exists(HKEY_CURRENT_USER, home.c_str()) &&
-                RegDeleteTreeW(HKEY_CURRENT_USER, home.c_str()) != ERROR_SUCCESS)
-                ok = false;
-        }
+        ok = ok && backup_restore();
     }
-    // Remove the legacy v0.1.x default-manager verb layout.
-    const wchar_t* const legacy[] = {
-        L"Software\\Classes\\Directory\\shell\\LightExplorer.Open",
-        L"Software\\Classes\\Drive\\shell\\LightExplorer.Open",
-        L"Software\\Classes\\LightExplorer.Open",
-    };
-    for (const wchar_t* key : legacy) {
-        if (reg_key_exists(HKEY_CURRENT_USER, key) &&
-            RegDeleteTreeW(HKEY_CURRENT_USER, key) != ERROR_SUCCESS)
-            ok = false;
-    }
+    cleanup_old_layout();
     if (!ok) {
+        if (default_manager)
+            backup_restore();
         r.error = L"Could not update the Explorer integration.";
         return r;
     }
@@ -2211,10 +2296,22 @@ core::Settings Win32Platform::load_settings()
 {
     if (dev_ && !paths_valid_)
         return core::Settings{};
+    // Respect Explorer's HideFileExt: 0 shows known extensions ("files.zip"), 1 hides them.
+    DWORD hide_ext = 1;
+    if (!reg_get_dword(HKEY_CURRENT_USER,
+                       L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                       L"HideFileExt", hide_ext))
+        hide_ext = 1;
+    core::Settings s;
+    s.show_extensions = hide_ext == 0;
     const std::wstring text = read_utf8_file(settings_path(), 256 * 1024);
     if (text.empty())
-        return core::Settings{};
-    return core::settings_parse(text);
+        return s;
+    const bool has_ext_key = text.find(L"show_extensions=") != std::wstring::npos;
+    s = core::settings_parse(text);
+    if (!has_ext_key)
+        s.show_extensions = hide_ext == 0;
+    return s;
 }
 
 void Win32Platform::save_settings(const core::Settings& settings)

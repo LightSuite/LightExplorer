@@ -537,13 +537,13 @@ void ExplorerApp::paint_command_bar(Canvas& c)
     const int nix = nb.left + S(kCmdPadX);
     draw_glyph(c, fonts_.glyph, glyph::AddCircle, RECT{ nix, cy - isz / 2, nix + isz, cy + isz / 2 },
                new_enabled ? theme_.cmd_icon : theme_.cmd_disabled_icon);
-    const int nlx = nix + isz + S(5);
+    const int nlx = nix + isz + S(4);
     const int nlw = static_cast<int>(text_measure(fonts_.cmd, L"New").cx);
     c.text(fonts_.cmd, L"New", RECT{ nlx, nb.top, nlx + nlw + S(2), nb.bottom }, DT_LEFT | DT_END_ELLIPSIS,
            new_enabled ? theme_.cmd_text : theme_.text_disabled);
     {
         const int cs = S(kCmdChevronSize);
-        const int cl = nlx + nlw + S(kCmdChevronGap);
+        const int cl = nlx + nlw + S(2);
         draw_glyph(c, fonts_.glyph_small, glyph::ChevronDown,
                    RECT{ cl, cy - cs / 2, cl + cs, cy + cs / 2 },
                    new_enabled ? theme_.cmd_icon : theme_.cmd_disabled_icon);
@@ -637,8 +637,8 @@ void ExplorerApp::paint_nav_pane(Canvas& c)
             c.fill_rect(row.rect.left, row.rect.top, row.rect.right, row.rect.bottom,
                         blend_color(theme_.content, theme_.text, 0.05));
         }
-        // Disclosure chevron (8 px).
-        if (row.show_chevron) {
+        // Disclosure chevron (8 px) only while the pointer is over the nav pane.
+        if (nav_hover_ && row.show_chevron) {
             const int gs = S(12);
             const wchar_t code = (row.kind == NavRow::Kind::ThisPc && this_pc_expanded_) ? glyph::ChevronDown
                                                                                          : glyph::ChevronRight;
@@ -646,8 +646,8 @@ void ExplorerApp::paint_nav_pane(Canvas& c)
                        RECT{ S(10), cy - gs / 2, S(10) + gs, cy + gs / 2 }, theme_.nav_chevron);
         }
         const bool compact = compact_view_;
-        const int base_icon_x = S(compact ? 18 : 34);
-        const int base_text_x = S(compact ? 38 : 55);
+        const int base_icon_x = S(35);
+        const int base_text_x = S(55);
         int text_x = base_text_x;
         int text_r = pane_r - S(8);
         const int isz = S(16);
@@ -674,12 +674,12 @@ void ExplorerApp::paint_nav_pane(Canvas& c)
             break;
         case NavRow::Kind::Drive: {
             const bool is_c = !row.path.empty() && (row.path[0] == L'C' || row.path[0] == L'c');
-            const int drive_icon_x = S(compact ? 28 : 42);
+            const int drive_icon_x = S(42);
             if (!draw_shell_folder_icon(c, row.icon_path, row.label, drive_icon_x, iy, isz, true)) {
                 const int dw = S(15), dh = S(10);
                 draw_drive_icon(c, drive_icon_x, cy - dh / 2 + S(1), dw, dh, is_c, theme_.drive_led);
             }
-            text_x = S(compact ? 48 : 63);
+            text_x = S(63);
             break;
         }
         case NavRow::Kind::Network:
@@ -882,17 +882,35 @@ void ExplorerApp::paint_tile_item(Canvas& c, const TabState& t, const Visual& v,
     const bool focus_hidden = path_edit_active_ || search_focus_;
     const bool multi = core::selected_count(t.selected) > 1;
 
+    const bool compact = compact_view_;
     if (!content_mode) {
-        // Reference Tiles cell: 250x52, 48 px icon slot at cellL+4, text x=cellL+57.
+        // Reference Tiles cell: 250x52 normal / 250x56 compact (UseCompactMode), 48 px icon at
+        // cellL+4/top+2 normal or cellL+6/top+0 compact, text x=cellL+57 normal / +56 compact.
         const RECT sel{ r.left, r.top, r.right, r.bottom };
         draw_selection(c, theme_, sel, selected, hovered, multi, inactive, focus_hidden, S(2));
-        const RECT icon_box{ r.left + S(4), r.top + S(2), r.left + S(4) + S(48), r.top + S(2) + S(48) };
-        draw_thumb_or_icon(c, entry, icon_box, S(48), true);
-        const int tx = r.left + S(kTileTextX);
+        const int ix = r.left + S(compact ? kTileIconXCompact : 4);
+        const int iy = r.top + S(compact ? 0 : 2);
+        const RECT icon_box{ ix, iy, ix + S(kTileIcon), iy + S(kTileIcon) };
+        draw_thumb_or_icon(c, entry, icon_box, S(kTileIcon), true);
+        const int tx = r.left + S(compact ? kTileTextXCompact : kTileTextX);
         const int tr = r.right - S(4);
         const std::wstring name = core::display_name(entry.name, entry.is_dir, show_extensions_);
         if (entry.is_dir) {
-            c.text(fonts_.item, name, RECT{ tx, r.top, tr, r.bottom }, DT_LEFT | DT_END_ELLIPSIS, theme_.item_text);
+            if (compact) {
+                // Compact tiles allow the folder name to wrap up to two lines.
+                const auto lines = wrap_text(c, fonts_.item, name, std::max(S(20), tr - tx), 2);
+                const int line_h = S(16);
+                const int total = static_cast<int>(lines.size()) * line_h;
+                int ly = r.top + std::max(S(2), (rect_h(r) - total) / 2);
+                for (const auto& line : lines) {
+                    c.text(fonts_.item, line, RECT{ tx, ly, tr, ly + line_h },
+                           DT_LEFT | DT_END_ELLIPSIS, theme_.item_text);
+                    ly += line_h;
+                }
+            } else {
+                c.text(fonts_.item, name, RECT{ tx, r.top, tr, r.bottom }, DT_LEFT | DT_END_ELLIPSIS,
+                       theme_.item_text);
+            }
         } else {
             c.text(fonts_.item, name, RECT{ tx, r.top + S(5), tr, r.top + S(21) }, DT_LEFT | DT_END_ELLIPSIS,
                    theme_.item_text);
@@ -1553,7 +1571,7 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, int level)
         const int hy = S(st.row_h >= 30 ? 3 : 0);
         if (hovered)
             c.round_fill(it.rect.left + S(4), it.rect.top + hy, it.rect.right - S(4), it.rect.bottom - hy, S(4),
-                         theme_.menu_hover);
+                         st.flyout ? theme_.menu_hover : theme_.menu_hover_classic);
         const int cy = (it.rect.top + it.rect.bottom) / 2;
         const COLORREF text_col = it.enabled ? theme_.menu_text : theme_.menu_disabled;
         const COLORREF accent_col = it.enabled ? theme_.accent : theme_.menu_disabled;
@@ -1593,13 +1611,12 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, int level)
             f.weight = 600;
         c.text(f, it.label, RECT{ label_l, it.rect.top, label_r, it.rect.bottom }, DT_LEFT | DT_END_ELLIPSIS, text_col);
         if (it.submenu != MenuKind::None) {
-            // Command-bar flyouts use a thin neutral ~8 px chevron; classic menus keep the
-            // ~10 px neutral chevron from the shell capture.
+            // Command-bar flyouts: thin ~8 px neutral chevron; classic context menus/submenus:
+            // 4x7 thin gray chevron centered 18 px from the panel right edge.
             const int ccx = it.rect.right - S(st.chevron_right);
-            const int half_h = S(st.flyout ? 4 : 5);
+            const int half_h = S(st.flyout ? 4 : 3);
             const int half_w = S(2);
-            const int stroke = st.flyout ? std::max(1, S(1))
-                                         : std::max(1, static_cast<int>(std::lround(1.5 * dpi_ / 96.0)));
+            const int stroke = std::max(1, S(1));
             const COLORREF chev_col = !it.enabled ? theme_.menu_disabled
                                                   : (st.accent_chevron ? theme_.accent : theme_.menu_chevron);
             c.line(ccx - half_w, cy - half_h, ccx + half_w, cy, stroke, chev_col);

@@ -30,27 +30,32 @@ constexpr int kTopH = kCmdY + kCmdH;  // 136
 constexpr int kNavBtn = 36;
 constexpr int kNavBtnW = 36;
 constexpr int kNavBtnPitch = 48;
-constexpr int kNavBtnFirstCx = 26;  // back center x (client coords)
+constexpr int kNavBtnFirstCx = 28;  // back center x (client coords): 28, 76, 124, 172
 constexpr int kNavBtnY = 6;         // relative to tab strip bottom (40 + 6 = 46, centered in 48 row)
-constexpr int kAddrLeft = 201;
+constexpr int kAddrLeft = 202;
 constexpr int kAddrTop = 8;  // 40 + 8 = 48
 constexpr int kAddrH = 32;
-constexpr int kSearchMaxW = 334;
+constexpr int kSearchMaxW = 210;
 constexpr int kSearchMinW = 150;
 constexpr int kSearchRightMargin = 12;
+constexpr int kAddrSearchGap = 6;   // address bar right edge to search box left edge
 
 constexpr int kCmdBtnH = 36;
 constexpr int kCmdTop = 6;  // 89 + 6 = 95
-constexpr int kCmdIconBtnW = 42;
-constexpr int kCmdGap = 4;
+constexpr int kCmdIconBtnW = 40;
+constexpr int kCmdGap = 8;
 constexpr int kCmdPadX = 8;
+constexpr int kCmdCutLeft = 103;    // first icon button left (measured icon centers 123..364)
+constexpr int kCmdSortGap = 15;     // Delete right edge to Sort left edge (separator)
+constexpr int kCmdSortViewGap = 11; // Sort right edge to View left edge (View icon center 502)
+constexpr int kCmdViewMoreGap = 14; // View/contextual group right edge to More left edge (center 599)
 constexpr int kPillPad = 8;
 constexpr int kCmdChevronGap = 4;   // gap between a split label and its dropdown chevron
 constexpr int kCmdChevronSize = 12; // chevron glyph box (glyph_small)
 constexpr int kMenuOpenMs = 150;   // Win11-style popup fade/slide duration (120-180 ms)
 
 constexpr int kStatusH = 28;
-constexpr int kNavDefaultW = 222;
+constexpr int kNavDefaultW = 197;
 constexpr int kNavMinW = 160;
 constexpr int kNavMaxW = 420;
 constexpr int kNavDividerHot = 4;  // draggable half-zone around the nav/content divider (logical px)
@@ -76,7 +81,9 @@ constexpr int kGroupGridH = 34;
 constexpr int kGroupRowH = 32;
 
 constexpr int kNavRowItemH = 32;
+constexpr int kNavRowItemHCompact = 24;
 constexpr int kNavTop = 6;
+constexpr int kNavTopCompact = 3;  // compact first row center = 136 + 3 + 12 = 151
 constexpr int kNavQuickGapTop = 16;
 constexpr int kNavQuickGapBottom = 16;
 
@@ -107,9 +114,12 @@ constexpr int kSettingsCardRadius = 4;
 
 constexpr int kTileCellW = 250;
 constexpr int kTileH = 52;
+constexpr int kTileHCompact = 56;        // UseCompactMode cell height
 constexpr int kTileGap = 4;
 constexpr int kTileIcon = 48;
 constexpr int kTileTextX = 57;
+constexpr int kTileIconXCompact = 6;     // 198 + 15 + 6 = 219
+constexpr int kTileTextXCompact = 56;    // 198 + 15 + 56 = 269
 constexpr int kTileContentH = 64;
 constexpr int kThisPcHeaderH = 28;
 constexpr int kCardW = 250;

@@ -684,6 +684,7 @@ private:
     bool this_pc_expanded_ = true;
     bool show_hidden_ = false;
     bool show_extensions_ = false;
+    bool nav_hover_ = false;  // pointer over the nav pane: disclosure chevrons visible
     bool show_nav_pane_ = true;
     bool compact_view_ = false;
     bool item_check_boxes_ = false;
