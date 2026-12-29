@@ -206,6 +206,34 @@ bool hook_name_in_list(const std::wstring& name, const std::wstring& list)
     return false;
 }
 
+namespace {
+
+bool path_is_under_directory(const std::wstring& lower_path, const std::wstring& lower_dir)
+{
+    if (lower_dir.empty() || lower_path.size() <= lower_dir.size())
+        return false;
+    if (lower_path.compare(0, lower_dir.size(), lower_dir) != 0)
+        return false;
+    return lower_path[lower_dir.size()] == L'\\';
+}
+
+bool path_is_under_windows(const std::wstring& lower_path)
+{
+    wchar_t buf[MAX_PATH * 2]{};
+    const UINT n = GetWindowsDirectoryW(buf, static_cast<UINT>(std::size(buf)));
+    if (n > 0 && n < std::size(buf)) {
+        std::wstring dir = to_lower(trim(std::wstring(buf, n)));
+        while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/'))
+            dir.pop_back();
+        if (path_is_under_directory(lower_path, dir))
+            return true;
+    }
+    // Fallback for non-standard layouts: any \Windows\ component is the OS tree.
+    return lower_path.find(L"\\windows\\") != std::wstring::npos;
+}
+
+}  // namespace
+
 HookPolicyDecision hook_target_decision(const HookPolicyInput& in)
 {
     HookPolicyDecision d;
@@ -219,8 +247,11 @@ HookPolicyDecision hook_target_decision(const HookPolicyInput& in)
         d.reason = L"elevated";
         return d;
     }
-    // DEV host: a global hook is installed only for the explicit allowlist file targets, so no
-    // other running application on the machine is modified during development/testing.
+    if (in.app_container) {
+        d.reason = L"app_container";
+        return d;
+    }
+    // DEV host: controls are applied only to the explicit allowlist targets.
     if (in.dev_test_mode) {
         if (hook_name_in_list(name, in.dev_allow_list)) {
             d.inject = true;
@@ -230,55 +261,30 @@ HookPolicyDecision hook_target_decision(const HookPolicyInput& in)
         }
         return d;
     }
-    // Our own family and the Windows shell itself never get the hook.
-    static const wchar_t* const kDenyNames[] = {
+    // Never inject into our own app family.
+    static const wchar_t* const kOwnNames[] = {
         L"lightexplorer.exe", L"lightexplorer-dev.exe", L"lightexplorersetup.exe",
         L"lightexplorerhookhost.exe", L"lightexplorerhookhost-dev.exe",
         L"lightexplorerrender.exe", L"lightexplorer-tests.exe", L"lightexplorerbench.exe",
         L"lightexplorertesttarget.exe",
-        L"explorer.exe", L"csrss.exe", L"wininit.exe", L"winlogon.exe", L"services.exe",
-        L"lsass.exe", L"smss.exe", L"dwm.exe", L"fontdrvhost.exe", L"sihost.exe", L"ctfmon.exe",
-        L"searchhost.exe", L"startmenuexperiencehost.exe", L"shellexperiencehost.exe",
-        L"applicationframehost.exe", L"runtimebroker.exe", L"svchost.exe", L"consent.exe",
-        L"lockapp.exe", L"logonui.exe", L"securityhealthservice.exe", L"securityhealthsystray.exe",
-        L"msmpeng.exe", L"registry", L"taskhostw.exe", L"wmiprvse.exe", L"spoolsv.exe",
-        L"audiodg.exe", L"smartscreen.exe", L"backgroundtaskhost.exe", L"systemsettings.exe",
     };
-    for (const wchar_t* deny : kDenyNames) {
-        if (name == deny) {
-            d.reason = L"denylist";
+    for (const wchar_t* own : kOwnNames) {
+        if (name == own) {
+            d.reason = L"own_process";
             return d;
         }
     }
-    // System directories are excluded except the classic Notepad/Paint/Write peers so a
-    // Windows 11 Notepad launch (packaged WindowsApps or system32 stub) still gets the picker.
-    static const wchar_t* const kSystemAllow[] = {
-        L"notepad.exe", L"mspaint.exe", L"write.exe",
-    };
-    bool system_allowed = false;
-    for (const wchar_t* allow : kSystemAllow) {
-        if (name == allow) {
-            system_allowed = true;
-            break;
-        }
+    if (path.empty()) {
+        d.reason = L"no_image_path";
+        return d;
     }
-    if (!path.empty() && !system_allowed) {
-        static const wchar_t* const kDenyPathParts[] = {
-            L"\\windows\\system32\\", L"\\windows\\syswow64\\", L"\\windows\\winsxs\\",
-            L"\\windows\\servicing\\", L"\\windows\\systemapps\\",
-        };
-        for (const wchar_t* part : kDenyPathParts) {
-            if (path.find(part) != std::wstring::npos) {
-                d.reason = L"system_directory";
-                return d;
-            }
-        }
-    }
-    if (in.dev_test_mode) {
-        if (!hook_name_in_list(name, in.dev_allow_list)) {
-            d.reason = L"dev_allowlist";
-            return d;
-        }
+    // Generic Windows-tree exclusion: system binaries, shell components, Start/Search/input
+    // hosts, SystemApps packages, PickerHost and all OS services live under %SystemRoot% and
+    // are never touched. User apps (including full-trust packaged apps under WindowsApps) are
+    // covered generically; AppContainer/UWP processes were already excluded above.
+    if (path_is_under_windows(path)) {
+        d.reason = L"system_directory";
+        return d;
     }
     d.inject = true;
     d.reason = L"allowed";

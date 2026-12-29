@@ -531,6 +531,10 @@ void ExplorerApp::rebuild_items(int tab_index, bool keep_selection, bool partial
         }
         t.anchor = first;
     }
+    if (picker_single_select() && t.anchor >= 0) {
+        for (size_t i = 0; i < t.selected.size(); ++i)
+            t.selected[i] = (static_cast<int>(i) == t.anchor) ? 1 : 0;
+    }
     if (tab_index == active_ && !partial) {
         update_preview_text();
         relayout();
@@ -673,7 +677,7 @@ void ExplorerApp::select_arrangement_item(int index, bool ctrl, bool shift)
         return;
     TabState& t = tab();
     const int count = static_cast<int>(t.arrangement.items.size());
-    if (picker_mode_ != 0 && (!picker_request_.multi_select || picker_mode_ != 2)) {
+    if (picker_single_select()) {
         ctrl = false;
         shift = false;
     }
@@ -693,6 +697,8 @@ void ExplorerApp::move_selection(int dx, int dy, bool extend)
     const int count = static_cast<int>(t.arrangement.items.size());
     if (count <= 0)
         return;
+    if (picker_single_select())
+        extend = false;
     const bool this_pc = core::is_this_pc(t.path);
     const RECT vp = layout_.content_viewport;
     const int vp_w = std::max(1, static_cast<int>(vp.right - vp.left));
@@ -1785,6 +1791,7 @@ void ExplorerApp::cmd_invert_selection()
     for (char& c : t.selected)
         c = c ? 0 : 1;
     t.anchor = core::first_selected(t.selected);
+    enforce_picker_single_selection();
     update_preview_text();
     relayout();
     invalidate();
@@ -1806,6 +1813,7 @@ void ExplorerApp::cmd_toggle_select_all()
         core::select_all_items(t.selected, count);
         t.anchor = 0;
     }
+    enforce_picker_single_selection();
     update_preview_text();
     relayout();
     invalidate();
@@ -1988,6 +1996,26 @@ void ExplorerApp::set_picker_mode(int mode, const std::wstring& out_path)
     set_picker_request(req);
 }
 
+bool ExplorerApp::picker_single_select() const
+{
+    if (picker_mode_ == 0)
+        return false;
+    return picker_mode_ != static_cast<int>(core::PickerMode::OpenFiles) || !picker_request_.multi_select;
+}
+
+void ExplorerApp::enforce_picker_single_selection()
+{
+    if (!picker_single_select() || tabs_.empty())
+        return;
+    TabState& t = tab();
+    const int first = core::first_selected(t.selected);
+    std::fill(t.selected.begin(), t.selected.end(), 0);
+    if (first >= 0 && static_cast<size_t>(first) < t.selected.size())
+        t.selected[static_cast<size_t>(first)] = 1;
+    if (first >= 0)
+        t.anchor = first;
+}
+
 void ExplorerApp::set_picker_request(const core::PickerRequest& raw)
 {
     core::PickerRequest req = raw;
@@ -1995,6 +2023,8 @@ void ExplorerApp::set_picker_request(const core::PickerRequest& raw)
         req.mode != static_cast<int>(core::PickerMode::OpenFiles) &&
         req.mode != static_cast<int>(core::PickerMode::SaveFile))
         req.mode = static_cast<int>(core::PickerMode::OpenFiles);
+    if (req.mode != static_cast<int>(core::PickerMode::OpenFiles))
+        req.multi_select = false;
     if (req.filters.empty() && core::picker_mode_allows_filters(req.mode))
         req.filters.push_back(core::PickerFilter{ L"All files (*.*)", L"*.*" });
     if (req.title.empty())
@@ -2142,16 +2172,19 @@ void ExplorerApp::picker_finish_ok(const std::vector<std::wstring>& paths)
 {
     if (paths.empty())
         return;
+    std::vector<std::wstring> final_paths = paths;
+    if (picker_single_select() && final_paths.size() > 1)
+        final_paths.resize(1);
     picker_result_written_ = true;
-    picker_last_paths_ = paths;
+    picker_last_paths_ = final_paths;
     if (!picker_out_.empty()) {
         // Backward-compatible LightTaskMgr legacy output: BOM + paths separated by CRLF.
         std::wstring data;
         data.push_back(static_cast<wchar_t>(0xFEFF));
-        for (size_t i = 0; i < paths.size(); ++i) {
+        for (size_t i = 0; i < final_paths.size(); ++i) {
             if (i)
                 data += L"\r\n";
-            data += paths[i];
+            data += final_paths[i];
         }
         HANDLE file = CreateFileW(picker_out_.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -2164,7 +2197,7 @@ void ExplorerApp::picker_finish_ok(const std::vector<std::wstring>& paths)
     if (!picker_request_.result_path.empty()) {
         core::PickerResult result;
         result.status = core::PickerResult::Status::Ok;
-        result.paths = paths;
+        result.paths = final_paths;
         core::write_picker_text_file(picker_request_.result_path, core::picker_result_serialize(result));
     }
     if (on_close_)
@@ -2293,7 +2326,7 @@ bool ExplorerApp::picker_confirm()
         std::vector<std::wstring> paths = selected_paths();
         if (paths.empty())
             return false;
-        if (!picker_request_.multi_select)
+        if (picker_single_select())
             paths.resize(1);
         picker_finish_ok(paths);
         return true;
@@ -3167,13 +3200,8 @@ void ExplorerApp::execute_command(Command command, int data)
         if (!tabs_.empty()) {
             TabState& t = tab();
             core::select_all_items(t.selected, static_cast<int>(t.arrangement.items.size()));
-            if (picker_mode_ != 0 && (!picker_request_.multi_select || picker_mode_ != 2)) {
-                const int first = core::first_selected(t.selected);
-                std::fill(t.selected.begin(), t.selected.end(), 0);
-                if (first >= 0 && static_cast<size_t>(first) < t.selected.size())
-                    t.selected[static_cast<size_t>(first)] = 1;
-            }
             t.anchor = t.arrangement.items.empty() ? -1 : 0;
+            enforce_picker_single_selection();
             if (picker_mode_ != 0 && !picker_field_focus_)
                 picker_update_field_from_selection();
             update_preview_text();

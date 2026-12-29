@@ -345,8 +345,8 @@ IntegrationResult enable_integration(bool dev, const std::wstring& app_dir, bool
         }
     }
     r.exit_code = 0;
-    r.message = L"File-dialog hook enabled (VSCode/Notepad and other allowed apps use the "
-                L"LightExplorer picker; recovery fail-open is active).";
+    r.message = L"File-dialog hook enabled (allowed apps use the LightExplorer picker; "
+                L"recovery fail-open is active).";
     return r;
 }
 

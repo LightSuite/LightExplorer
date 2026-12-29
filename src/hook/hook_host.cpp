@@ -17,8 +17,11 @@
 #define NOMINMAX
 #endif
 #include <iterator>
+#include <unordered_map>
+#include <unordered_set>
 #include <windows.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 
 #include "core/hook_recovery.h"
 #include "core/model.h"
@@ -30,10 +33,25 @@ namespace {
 constexpr UINT_PTR kWatchdogTimerId = 1;
 constexpr UINT kWatchdogIntervalMs = 500;
 
+struct ThreadHook {
+    DWORD pid = 0;
+    DWORD tid = 0;
+    HHOOK hook = nullptr;
+};
+
+struct ProcessCacheEntry {
+    uint64_t created = 0;
+    bool allow = false;
+};
+
 struct HostState {
     bool dev = false;
     HMODULE dll = nullptr;
-    HHOOK hook = nullptr;
+    using HookProcFn = LRESULT(CALLBACK*)(int, WPARAM, LPARAM);
+    HookProcFn hook_proc = nullptr;
+    std::vector<ThreadHook> hooks;
+    std::unordered_set<DWORD> attempted_tids;
+    std::unordered_map<DWORD, ProcessCacheEntry> process_cache;
     HWND hwnd = nullptr;
     HANDLE stop_event = nullptr;
     HANDLE instance_mutex = nullptr;
@@ -41,12 +59,148 @@ struct HostState {
     core::HookHealth health;
     std::wstring exe_path;
     std::wstring dll_path;
+    std::wstring dev_allow;
     uint64_t events_offset = 0;
     bool healthy_install = true;
     bool exiting = false;
 };
 
 HostState g;
+
+void unhook_all()
+{
+    for (auto& entry : g.hooks) {
+        if (entry.hook)
+            UnhookWindowsHookEx(entry.hook);
+    }
+    g.hooks.clear();
+    g.attempted_tids.clear();
+    g.process_cache.clear();
+}
+
+bool query_process_policy_input(DWORD pid, uint64_t& created, core::HookPolicyInput& in)
+{
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc)
+        return false;
+    FILETIME creation{}, exit_time{}, kernel{}, user{};
+    if (GetProcessTimes(proc, &creation, &exit_time, &kernel, &user))
+        created = (static_cast<uint64_t>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime;
+    bool ok = true;
+    wchar_t buf[32768]{};
+    DWORD len = static_cast<DWORD>(std::size(buf));
+    if (QueryFullProcessImageNameW(proc, 0, buf, &len) && len > 0) {
+        in.image_path.assign(buf, len);
+        in.image_name = core::file_name(in.image_path);
+    } else {
+        ok = false;
+    }
+    BOOL wow64 = FALSE;
+    if (ok && IsWow64Process(proc, &wow64) && wow64) {
+        CloseHandle(proc);  // 32-bit process: this x64 host cannot inject it.
+        return false;
+    }
+    HANDLE token = nullptr;
+    if (ok && OpenProcessToken(proc, TOKEN_QUERY, &token)) {
+        TOKEN_ELEVATION elevation{};
+        DWORD size = 0;
+        if (GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size))
+            in.elevated = elevation.TokenIsElevated != 0;
+        DWORD app_container = 0;
+        if (GetTokenInformation(token, static_cast<TOKEN_INFORMATION_CLASS>(29), &app_container,
+                                sizeof(app_container), &size))
+            in.app_container = app_container != 0;
+        CloseHandle(token);
+    }
+    CloseHandle(proc);
+    return ok;
+}
+
+// Targeted injection: only threads of policy-allowed processes receive a thread-scoped
+// WH_GETMESSAGE hook, so shell/Start/Search/input hosts never load the hook DLL at all and
+// packaged full-trust apps (which ignore global hooks) are still covered.
+void scan_and_hook_threads()
+{
+    if (g.exiting || !g.hook_proc || !g.dll)
+        return;
+    HANDLE psnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (psnap == INVALID_HANDLE_VALUE)
+        return;
+    std::unordered_map<DWORD, ProcessCacheEntry> next_cache;
+    std::vector<DWORD> allowed;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(psnap, &pe)) {
+        do {
+            const DWORD pid = pe.th32ProcessID;
+            if (pid == 0 || pid == 4 || pid == GetCurrentProcessId())
+                continue;
+            uint64_t created = 0;
+            core::HookPolicyInput in;
+            if (!query_process_policy_input(pid, created, in))
+                continue;  // process exited or inaccessible; retried next scan
+            auto cached = g.process_cache.find(pid);
+            bool allow = false;
+            if (cached != g.process_cache.end() && cached->second.created == created) {
+                allow = cached->second.allow;
+            } else {
+                in.dev_test_mode = g.dev;
+                in.dev_allow_list = g.dev_allow;
+                allow = core::hook_target_decision(in).inject;
+            }
+            next_cache[pid] = ProcessCacheEntry{ created, allow };
+            if (allow)
+                allowed.push_back(pid);
+        } while (Process32NextW(psnap, &pe));
+    }
+    CloseHandle(psnap);
+
+    for (auto it = g.hooks.begin(); it != g.hooks.end();) {
+        if (next_cache.find(it->pid) == next_cache.end()) {
+            if (it->hook)
+                UnhookWindowsHookEx(it->hook);
+            it = g.hooks.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    g.process_cache.swap(next_cache);
+
+    if (allowed.empty()) {
+        g.attempted_tids.clear();
+        return;
+    }
+    std::unordered_set<DWORD> allowed_set(allowed.begin(), allowed.end());
+    HANDLE tsnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (tsnap == INVALID_HANDLE_VALUE)
+        return;
+    std::unordered_set<DWORD> live_tids;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(tsnap, &te)) {
+        do {
+            if (allowed_set.find(te.th32OwnerProcessID) == allowed_set.end())
+                continue;
+            const DWORD tid = te.th32ThreadID;
+            if (tid == 0 || tid == GetCurrentThreadId())
+                continue;
+            live_tids.insert(tid);
+            if (g.attempted_tids.find(tid) != g.attempted_tids.end())
+                continue;
+            HHOOK hook = SetWindowsHookExW(WH_GETMESSAGE, reinterpret_cast<HOOKPROC>(g.hook_proc), g.dll, tid);
+            g.attempted_tids.insert(tid);
+            if (hook)
+                g.hooks.push_back(ThreadHook{ te.th32OwnerProcessID, tid, hook });
+        } while (Thread32Next(tsnap, &te));
+    }
+    CloseHandle(tsnap);
+    for (auto it = g.attempted_tids.begin(); it != g.attempted_tids.end();) {
+        if (live_tids.find(*it) == live_tids.end())
+            it = g.attempted_tids.erase(it);
+        else
+            ++it;
+    }
+}
 
 void write_reg_string(const wchar_t* name, const std::wstring& value)
 {
@@ -69,10 +223,7 @@ void disable_and_exit(const std::wstring& reason)
     hook::remove_run_value(g.dev);
     hook::write_dword(g.dev, L"Enabled", 0);
     hook::write_dword(g.dev, L"HostPid", 0);
-    if (g.hook) {
-        UnhookWindowsHookEx(g.hook);
-        g.hook = nullptr;
-    }
+    unhook_all();
     if (g.hwnd)
         DestroyWindow(g.hwnd);
     PostQuitMessage(0);
@@ -85,10 +236,7 @@ void clean_exit()
     g.exiting = true;
     write_state_file();
     hook::write_dword(g.dev, L"HostPid", 0);
-    if (g.hook) {
-        UnhookWindowsHookEx(g.hook);
-        g.hook = nullptr;
-    }
+    unhook_all();
     if (g.hwnd)
         DestroyWindow(g.hwnd);
     PostQuitMessage(0);
@@ -132,7 +280,6 @@ bool consume_events(uint64_t now)
     for (size_t i = 0; i < chars; ++i) {
         if (buf[i] != L'\n')
             continue;
-        const size_t line_chars = i - start;
         std::wstring line(buf.begin() + static_cast<ptrdiff_t>(start),
                           buf.begin() + static_cast<ptrdiff_t>(i));
         if (!line.empty() && line.back() == L'\r')
@@ -174,6 +321,7 @@ void watchdog_tick()
         disable_and_exit(L"missing_install");
         return;
     }
+    scan_and_hook_threads();
     consume_events(now);
 }
 
@@ -276,6 +424,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         std::wstring allow = allow_override.empty() ? hook::read_string(dev, L"DevAllow") : allow_override;
         if (allow.empty())
             allow = L"LightExplorerTestTarget.exe";
+        g.dev_allow = allow;
         core::write_picker_text_file(g.paths.dev_allow_file, L"\uFEFF" + allow + L"\r\n");
         write_reg_string(L"DevAllow", allow);
     }
@@ -300,19 +449,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         disable_and_exit(L"dll_load_failed");
         return 3;
     }
-    using HookProcFn = LRESULT(CALLBACK*)(int, WPARAM, LPARAM);
-    auto proc = reinterpret_cast<HookProcFn>(reinterpret_cast<void*>(
+    g.hook_proc = reinterpret_cast<HostState::HookProcFn>(reinterpret_cast<void*>(
         GetProcAddress(g.dll, "LightExplorerHookGetMsgProc")));
-    if (!proc) {
+    if (!g.hook_proc) {
         disable_and_exit(L"hook_proc_missing");
         return 3;
     }
-    g.hook = SetWindowsHookExW(WH_GETMESSAGE, proc, g.dll, 0);
-    if (!g.hook) {
-        disable_and_exit(L"set_hook_failed");
-        return 3;
-    }
     set_host_pid(GetCurrentProcessId());
+    scan_and_hook_threads();
     SetTimer(g.hwnd, kWatchdogTimerId, kWatchdogIntervalMs, nullptr);
 
     MSG msg{};
@@ -320,10 +464,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    if (g.hook) {
-        UnhookWindowsHookEx(g.hook);
-        g.hook = nullptr;
-    }
+    unhook_all();
     hook::write_dword(g.dev, L"HostPid", 0);
     if (g.stop_event)
         CloseHandle(g.stop_event);

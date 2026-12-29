@@ -807,6 +807,8 @@ private:
     void clear_typeahead();
     void apply_typeahead(wchar_t ch);
     bool picker_confirm();
+    bool picker_single_select() const;
+    void enforce_picker_single_selection();
     void picker_apply_defaults();
     void picker_update_field_from_selection();
     void picker_navigate_field();

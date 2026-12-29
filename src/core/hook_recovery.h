@@ -59,6 +59,7 @@ struct HookPolicyInput {
     std::wstring image_name;   // exe file name, e.g. "Code.exe"
     std::wstring image_path;   // full path when known
     bool elevated = false;
+    bool app_container = false;      // packaged AppContainer/UWP process (never hooked)
     bool dev_test_mode = false;      // DEV host: only explicitly allowlisted targets
     std::wstring dev_allow_list;     // comma/semicolon separated exe names
 };

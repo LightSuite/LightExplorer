@@ -819,7 +819,8 @@ void test_picker_hook_recovery_caret()
     check(event_health.consecutive_successes == 1 && !core::hook_health_should_disable(event_health, 120),
           "hook.event_success_decays");
 
-    // Target policy: covers VSCode/Notepad, excludes shell/system/elevated/own family; DEV allowlist.
+    // Target policy: generic user-app allow, generic Windows-tree/shell/AppContainer/elevated/own
+    // exclusions (no per-app allowlist); DEV allowlist.
     core::HookPolicyInput p;
     p.image_name = L"Code.exe";
     p.image_path = L"C:\\Users\\Alex\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe";
@@ -829,10 +830,13 @@ void test_picker_hook_recovery_caret()
     check(core::hook_target_decision(p).inject, "hook.policy_notepad_packaged_allowed");
     p.image_name = L"notepad.exe";
     p.image_path = L"C:\\Windows\\System32\\notepad.exe";
-    check(core::hook_target_decision(p).inject, "hook.policy_notepad_stub_allowed");
+    check(!core::hook_target_decision(p).inject, "hook.policy_windows_tree_denied");
     p.image_name = L"explorer.exe";
     p.image_path = L"C:\\Windows\\explorer.exe";
     check(!core::hook_target_decision(p).inject, "hook.policy_explorer_denied");
+    p.image_name = L"SearchHost.exe";
+    p.image_path = L"C:\\Windows\\SystemApps\\MicrosoftWindows.Client.CBS_1\\SearchHost.exe";
+    check(!core::hook_target_decision(p).inject, "hook.policy_shell_search_denied");
     p.image_name = L"LightExplorer.exe";
     p.image_path = L"C:\\Apps\\LightExplorer.exe";
     check(!core::hook_target_decision(p).inject, "hook.policy_self_denied");
@@ -844,6 +848,9 @@ void test_picker_hook_recovery_caret()
     p.elevated = true;
     check(!core::hook_target_decision(p).inject, "hook.policy_elevated_denied");
     p.elevated = false;
+    p.app_container = true;
+    check(!core::hook_target_decision(p).inject, "hook.policy_appcontainer_denied");
+    p.app_container = false;
     p.dev_test_mode = true;
     p.dev_allow_list = L"LightExplorerTestTarget.exe";
     check(!core::hook_target_decision(p).inject, "hook.policy_dev_allowlist_blocks_others");

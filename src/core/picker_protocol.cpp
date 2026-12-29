@@ -154,7 +154,8 @@ std::wstring picker_request_serialize(const PickerRequest& r)
     lines.push_back(L"filename=" + r.filename);
     lines.push_back(L"default_extension=" + r.default_extension);
     lines.push_back(L"ok_label=" + r.ok_label);
-    lines.push_back(std::wstring(L"multi_select=") + (r.multi_select ? L"1" : L"0"));
+    const bool multi = r.multi_select && r.mode == static_cast<int>(PickerMode::OpenFiles);
+    lines.push_back(std::wstring(L"multi_select=") + (multi ? L"1" : L"0"));
     lines.push_back(std::wstring(L"overwrite_prompt=") + (r.overwrite_prompt ? L"1" : L"0"));
     lines.push_back(std::wstring(L"show_hidden=") + (r.show_hidden ? L"1" : L"0"));
     lines.push_back(L"owner=" + r.owner);
@@ -220,6 +221,8 @@ PickerRequest picker_request_parse(const std::wstring& text)
         r.mode != static_cast<int>(PickerMode::OpenFiles) &&
         r.mode != static_cast<int>(PickerMode::SaveFile))
         r.mode = static_cast<int>(PickerMode::OpenFiles);
+    if (picker_mode_is_folder(r.mode) || picker_mode_is_save(r.mode))
+        r.multi_select = false;
     if (r.filters.empty() && picker_mode_allows_filters(r.mode))
         r.filters.push_back(PickerFilter{ L"All files (*.*)", L"*.*" });
     if (r.title.empty())

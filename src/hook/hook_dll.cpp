@@ -661,7 +661,11 @@ HRESULT PickerCore::show(HWND owner)
     request.initial_dir = !folder_.empty() ? folder_ : default_folder_;
     request.filename = file_name_;
     request.default_extension = default_ext_;
-    request.multi_select = (options_ & FOS_ALLOWMULTISELECT) != 0;
+    // Only a multi-file Open dialog opts into multiple results; Save and folder pickers are
+    // always single-select and IFileDialog defaults to single selection.
+    const bool folder_mode = !save_ && (options_ & FOS_PICKFOLDERS) != 0;
+    const bool want_multi = !save_ && !folder_mode && (options_ & FOS_ALLOWMULTISELECT) != 0;
+    request.multi_select = want_multi;
     request.overwrite_prompt = (options_ & FOS_OVERWRITEPROMPT) != 0;
     for (size_t i = 0; i < names_.size(); ++i)
         request.filters.push_back(core::PickerFilter{ names_[i], patterns_[i] });
@@ -670,6 +674,8 @@ HRESULT PickerCore::show(HWND owner)
     std::wstring error;
     const BridgeOutcome outcome = run_bridge(hwnd_text(owner), std::move(request), paths, error);
     if (outcome == BridgeOutcome::Ok) {
+        if (!want_multi && paths.size() > 1)
+            paths.resize(1);
         last_result_ = std::move(paths);
         if (!last_result_.empty())
             file_name_ = core::file_name(last_result_[0]);
@@ -706,6 +712,56 @@ HRESULT PickerCore::show(HWND owner)
     HRESULT STDMETHODCALLTYPE ClearClientData() override { return S_OK; } \
     HRESULT STDMETHODCALLTYPE SetFilter(IShellItemFilter*) override { return E_NOTIMPL; }
 
+const GUID kIID_IFileDialog2 = { 0x61744fc7, 0x85b5, 0x4791,
+                                 { 0xa9, 0xb0, 0x27, 0x22, 0x76, 0x30, 0x9b, 0x13 } };
+
+bool iid_is_file_dialog2(REFIID riid)
+{
+    return IsEqualGUID(riid, kIID_IFileDialog2) != 0;
+}
+
+// Optional IFileDialog2 surface (cancel label / navigation root). Shares the owner's
+// PickerCore state so options set through either interface drive single/multi select.
+class PickerDialog2Tearoff final : public IFileDialog2 {
+public:
+    PickerDialog2Tearoff(PickerCore* core, IUnknown* owner) : core_(*core), owner_(owner)
+    {
+        if (owner_)
+            owner_->AddRef();
+    }
+    ~PickerDialog2Tearoff()
+    {
+        if (owner_)
+            owner_->Release();
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+    {
+        if (!ppv) return E_POINTER;
+        if (iid_is_file_dialog2(riid)) {
+            *ppv = static_cast<IFileDialog2*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return owner_ ? owner_->QueryInterface(riid, ppv) : E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG refs = InterlockedDecrement(&refs_);
+        if (refs == 0)
+            delete this;
+        return refs;
+    }
+    PICKER_COMMON_FORWARDS
+    HRESULT STDMETHODCALLTYPE SetCancelButtonLabel(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetNavigationRoot(IShellItem*) override { return S_OK; }
+
+private:
+    PickerCore& core_;
+    IUnknown* owner_ = nullptr;
+    LONG refs_ = 1;
+};
+
 class PickerOpenDialog final : public IFileOpenDialog {
 public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
@@ -715,7 +771,10 @@ public:
             *ppv = static_cast<IFileDialog*>(this);
         else if (riid == IID_IFileOpenDialog)
             *ppv = static_cast<IFileOpenDialog*>(this);
-        else {
+        else if (iid_is_file_dialog2(riid)) {
+            *ppv = new PickerDialog2Tearoff(&core_, static_cast<IUnknown*>(static_cast<IFileDialog*>(this)));
+            return *ppv ? S_OK : E_OUTOFMEMORY;
+        } else {
             *ppv = nullptr;
             return E_NOINTERFACE;
         }
@@ -747,7 +806,10 @@ public:
             *ppv = static_cast<IFileDialog*>(this);
         else if (riid == IID_IFileSaveDialog)
             *ppv = static_cast<IFileSaveDialog*>(this);
-        else {
+        else if (iid_is_file_dialog2(riid)) {
+            *ppv = new PickerDialog2Tearoff(&core_, static_cast<IUnknown*>(static_cast<IFileDialog*>(this)));
+            return *ppv ? S_OK : E_OUTOFMEMORY;
+        } else {
             *ppv = nullptr;
             return E_NOINTERFACE;
         }
@@ -781,11 +843,6 @@ private:
 };
 
 #undef PICKER_COMMON_FORWARDS
-
-bool chain_in_hook_guard()
-{
-    return g_in_hook != 0;
-}
 
 // ---------------------------------------------------------------------------
 // Legacy comdlg32 OPENFILENAME hooks.
@@ -826,7 +883,7 @@ bool legacy_request_from_ofn(const OPENFILENAMEW& ofn, bool save, core::PickerRe
     req.title = ofn.lpstrTitle ? ofn.lpstrTitle : L"";
     req.ok_label.clear();
     req.default_extension = ofn.lpstrDefExt ? ofn.lpstrDefExt : L"";
-    req.multi_select = (ofn.Flags & OFN_ALLOWMULTISELECT) != 0;
+    req.multi_select = !save && (ofn.Flags & OFN_ALLOWMULTISELECT) != 0;
     req.overwrite_prompt = (ofn.Flags & OFN_OVERWRITEPROMPT) != 0;
     req.owner = hwnd_text(ofn.hwndOwner);
     std::wstring file = ofn.lpstrFile ? ofn.lpstrFile : L"";
@@ -916,8 +973,11 @@ BOOL WINAPI handle_legacy_w(LPOPENFILENAMEW ofn, bool save)
     legacy_request_from_ofn(*ofn, save, req);
     std::vector<std::wstring> paths;
     std::wstring error;
+    const bool multi = req.multi_select;
     const BridgeOutcome outcome = run_bridge(req.owner, std::move(req), paths, error);
     if (outcome == BridgeOutcome::Ok) {
+        if (!multi && paths.size() > 1)
+            paths.resize(1);
         DWORD offset = 0, ext = 0;
         if (!write_legacy_file_buffer(paths, ofn->lpstrFile, ofn->nMaxFile, &offset, &ext))
             return FALSE;
@@ -1006,8 +1066,11 @@ BOOL WINAPI handle_legacy_a(LPOPENFILENAMEA ofn, bool save)
     legacy_request_from_ofn(w, save, req);
     std::vector<std::wstring> paths;
     std::wstring error;
+    const bool multi = req.multi_select;
     const BridgeOutcome outcome = run_bridge(req.owner, std::move(req), paths, error);
     if (outcome == BridgeOutcome::Ok) {
+        if (!multi && paths.size() > 1)
+            paths.resize(1);
         std::string data;
         if (paths.size() == 1) {
             data = wide_to_ansi(paths[0]);
@@ -1048,7 +1111,83 @@ BOOL WINAPI HookGetSaveFileNameW(LPOPENFILENAMEW ofn) { return handle_legacy_w(o
 BOOL WINAPI HookGetOpenFileNameA(LPOPENFILENAMEA ofn) { return handle_legacy_a(ofn, false); }
 BOOL WINAPI HookGetSaveFileNameA(LPOPENFILENAMEA ofn) { return handle_legacy_a(ofn, true); }
 
-// CoCreateInstance interception for Common Item Dialogs (VSCode/Chromium/Notepad/WinAppSDK).
+// COM interception for Common Item Dialogs. Every creation path fails open to the original.
+using CoCreateInstanceExFn = HRESULT(STDMETHODCALLTYPE*)(REFCLSID, LPUNKNOWN, DWORD, COSERVERINFO*, DWORD, MULTI_QI*);
+using CoCreateInstanceFromAppFn = HRESULT(STDMETHODCALLTYPE*)(REFCLSID, LPUNKNOWN, DWORD, PVOID, DWORD, MULTI_QI*);
+using CoGetClassObjectFn = HRESULT(STDMETHODCALLTYPE*)(REFCLSID, DWORD, LPVOID, REFIID, LPVOID*);
+CoCreateInstanceExFn g_orig_co_ex = nullptr;
+CoCreateInstanceFromAppFn g_orig_co_app = nullptr;
+CoGetClassObjectFn g_orig_cgco = nullptr;
+
+bool chain_in_hook_guard()
+{
+    return g_in_hook != 0;
+}
+
+bool is_picker_clsid(REFCLSID clsid, bool& save)
+{
+    if (IsEqualCLSID(clsid, CLSID_FileOpenDialog) != 0) {
+        save = false;
+        return true;
+    }
+    if (IsEqualCLSID(clsid, CLSID_FileSaveDialog) != 0) {
+        save = true;
+        return true;
+    }
+    return false;
+}
+
+IUnknown* create_picker_object(bool save)
+{
+    if (save)
+        return static_cast<IUnknown*>(static_cast<IFileDialog*>(new PickerSaveDialog()));
+    return static_cast<IUnknown*>(static_cast<IFileDialog*>(new PickerOpenDialog()));
+}
+
+// IClassFactory returned by CoGetClassObject for the file dialog CLSIDs.
+class PickerClassFactory final : public IClassFactory {
+public:
+    explicit PickerClassFactory(bool save) : save_(save) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+    {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IClassFactory)
+            *ppv = static_cast<IClassFactory*>(this);
+        else {
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG refs = InterlockedDecrement(&refs_);
+        if (refs == 0) delete this;
+        return refs;
+    }
+    HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown* outer, REFIID riid, void** ppv) override
+    {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (outer) return CLASS_E_NOAGGREGATION;
+        if (g_in_hook || hook_disabled())
+            return E_FAIL;
+        HookScope scope;
+        IUnknown* dialog = create_picker_object(save_);
+        if (!dialog) return E_OUTOFMEMORY;
+        const HRESULT hr = dialog->QueryInterface(riid, ppv);
+        dialog->Release();
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE LockServer(BOOL) override { return S_OK; }
+
+private:
+    bool save_ = false;
+    LONG refs_ = 1;
+};
+
 HRESULT STDMETHODCALLTYPE HookCoCreateInstance(REFCLSID rclsid, LPUNKNOWN outer, DWORD ctx, REFIID riid, LPVOID* ppv)
 {
     if (!g_orig_co)
@@ -1058,14 +1197,12 @@ HRESULT STDMETHODCALLTYPE HookCoCreateInstance(REFCLSID rclsid, LPUNKNOWN outer,
     *ppv = nullptr;
     if (g_in_hook || hook_disabled())
         return g_orig_co(rclsid, outer, ctx, riid, ppv);
-    const bool open_clsid = IsEqualCLSID(rclsid, CLSID_FileOpenDialog) != 0;
-    const bool save_clsid = IsEqualCLSID(rclsid, CLSID_FileSaveDialog) != 0;
-    if ((!open_clsid && !save_clsid) || outer || !(ctx & CLSCTX_INPROC_SERVER))
+    bool save = false;
+    if (!is_picker_clsid(rclsid, save) || outer || !(ctx & CLSCTX_INPROC_SERVER))
         return g_orig_co(rclsid, outer, ctx, riid, ppv);
 
     HookScope scope;
-    IUnknown* dialog = save_clsid ? static_cast<IUnknown*>(static_cast<IFileDialog*>(new PickerSaveDialog()))
-                                  : static_cast<IUnknown*>(static_cast<IFileDialog*>(new PickerOpenDialog()));
+    IUnknown* dialog = create_picker_object(save);
     if (!dialog)
         return g_orig_co(rclsid, outer, ctx, riid, ppv);
     void* out = nullptr;
@@ -1073,6 +1210,89 @@ HRESULT STDMETHODCALLTYPE HookCoCreateInstance(REFCLSID rclsid, LPUNKNOWN outer,
     dialog->Release();
     if (FAILED(hr) || !out)
         return g_orig_co(rclsid, outer, ctx, riid, ppv);
+    *ppv = out;
+    return S_OK;
+}
+
+bool fill_multi_qi(IUnknown* dialog, DWORD cmq, MULTI_QI* results)
+{
+    bool any_ok = false;
+    for (DWORD i = 0; i < cmq; ++i) {
+        results[i].pItf = nullptr;
+        results[i].hr = E_NOINTERFACE;
+        if (!dialog || !results[i].pIID)
+            continue;
+        void* out = nullptr;
+        const HRESULT hr = dialog->QueryInterface(*results[i].pIID, &out);
+        results[i].hr = hr;
+        if (SUCCEEDED(hr) && out) {
+            results[i].pItf = static_cast<IUnknown*>(out);
+            any_ok = true;
+        }
+    }
+    return any_ok;
+}
+
+HRESULT STDMETHODCALLTYPE HookCoCreateInstanceEx(REFCLSID rclsid, LPUNKNOWN outer, DWORD ctx,
+                                                 COSERVERINFO* server, DWORD cmq, MULTI_QI* results)
+{
+    if (!g_orig_co_ex)
+        return E_FAIL;
+    bool save = false;
+    if (!results || cmq == 0 || server || g_in_hook || hook_disabled() || !is_picker_clsid(rclsid, save) ||
+        outer || !(ctx & CLSCTX_INPROC_SERVER))
+        return g_orig_co_ex(rclsid, outer, ctx, server, cmq, results);
+    HookScope scope;
+    IUnknown* dialog = create_picker_object(save);
+    if (!dialog)
+        return g_orig_co_ex(rclsid, outer, ctx, server, cmq, results);
+    const bool any_ok = fill_multi_qi(dialog, cmq, results);
+    dialog->Release();
+    if (!any_ok)
+        return g_orig_co_ex(rclsid, outer, ctx, server, cmq, results);
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE HookCoCreateInstanceFromApp(REFCLSID rclsid, LPUNKNOWN outer, DWORD ctx, PVOID reserved,
+                                                      DWORD cmq, MULTI_QI* results)
+{
+    if (!g_orig_co_app)
+        return E_FAIL;
+    bool save = false;
+    if (!results || cmq == 0 || reserved || g_in_hook || hook_disabled() || !is_picker_clsid(rclsid, save) ||
+        outer || !(ctx & CLSCTX_INPROC_SERVER))
+        return g_orig_co_app(rclsid, outer, ctx, reserved, cmq, results);
+    HookScope scope;
+    IUnknown* dialog = create_picker_object(save);
+    if (!dialog)
+        return g_orig_co_app(rclsid, outer, ctx, reserved, cmq, results);
+    const bool any_ok = fill_multi_qi(dialog, cmq, results);
+    dialog->Release();
+    if (!any_ok)
+        return g_orig_co_app(rclsid, outer, ctx, reserved, cmq, results);
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE HookCoGetClassObject(REFCLSID rclsid, DWORD ctx, LPVOID reserved, REFIID riid, LPVOID* ppv)
+{
+    if (!g_orig_cgco)
+        return E_FAIL;
+    if (!ppv)
+        return g_orig_cgco(rclsid, ctx, reserved, riid, ppv);
+    *ppv = nullptr;
+    bool save = false;
+    if (g_in_hook || hook_disabled() || reserved || !is_picker_clsid(rclsid, save) ||
+        !(ctx & CLSCTX_INPROC_SERVER))
+        return g_orig_cgco(rclsid, ctx, reserved, riid, ppv);
+    HookScope scope;
+    auto* factory = new PickerClassFactory(save);
+    if (!factory)
+        return g_orig_cgco(rclsid, ctx, reserved, riid, ppv);
+    void* out = nullptr;
+    const HRESULT hr = factory->QueryInterface(riid, &out);
+    factory->Release();
+    if (FAILED(hr) || !out)
+        return g_orig_cgco(rclsid, ctx, reserved, riid, ppv);
     *ppv = out;
     return S_OK;
 }
@@ -1231,19 +1451,168 @@ bool install_detour(void* target, void* hook, void** orig_out)
     return true;
 }
 
-bool patch_export(HMODULE mod, const char* name, void* hook, void** orig_slot)
+// Resolve an export directly from the module PE image (safe under the loader lock; skips
+// forwarder strings, which are resolved by their target module instead).
+void* find_export_in_module(HMODULE mod, const char* name)
+{
+    if (!mod || !name)
+        return nullptr;
+    auto* base = reinterpret_cast<const unsigned char*>(mod);
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return nullptr;
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        return nullptr;
+    const IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (dir.VirtualAddress == 0 || dir.Size == 0)
+        return nullptr;
+    auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
+    if (exp->NumberOfNames == 0 || exp->AddressOfNames == 0 || exp->AddressOfNameOrdinals == 0 ||
+        exp->AddressOfFunctions == 0)
+        return nullptr;
+    auto* names = reinterpret_cast<const DWORD*>(base + exp->AddressOfNames);
+    auto* ords = reinterpret_cast<const WORD*>(base + exp->AddressOfNameOrdinals);
+    auto* funcs = reinterpret_cast<const DWORD*>(base + exp->AddressOfFunctions);
+    for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
+        const char* candidate = reinterpret_cast<const char*>(base + names[i]);
+        if (strcmp(candidate, name) != 0)
+            continue;
+        const WORD ordinal = ords[i];
+        if (ordinal >= exp->NumberOfFunctions)
+            return nullptr;
+        const DWORD rva = funcs[ordinal];
+        if (rva == 0)
+            return nullptr;
+        if (rva >= dir.VirtualAddress && rva < dir.VirtualAddress + dir.Size)
+            return nullptr;
+        return const_cast<unsigned char*>(base + rva);
+    }
+    return nullptr;
+}
+
+bool patch_export(HMODULE mod, const char* name, void* hook, void** orig_slot, bool allow_getproc)
 {
     if (!mod)
         return false;
-    void* target = reinterpret_cast<void*>(GetProcAddress(mod, name));
+    void* target = find_export_in_module(mod, name);
+    if (!target && allow_getproc)
+        target = reinterpret_cast<void*>(GetProcAddress(mod, name));
     if (!target)
         return false;
     return install_detour(target, hook, orig_slot);
 }
 
+bool patch_combase_exports(HMODULE mod, bool allow_getproc)
+{
+    if (!mod)
+        return false;
+    bool ok = false;
+    ok |= patch_export(mod, "CoCreateInstance", reinterpret_cast<void*>(&HookCoCreateInstance),
+                       reinterpret_cast<void**>(&g_orig_co), allow_getproc);
+    ok |= patch_export(mod, "CoCreateInstanceEx", reinterpret_cast<void*>(&HookCoCreateInstanceEx),
+                       reinterpret_cast<void**>(&g_orig_co_ex), allow_getproc);
+    ok |= patch_export(mod, "CoCreateInstanceFromApp",
+                       reinterpret_cast<void*>(&HookCoCreateInstanceFromApp),
+                       reinterpret_cast<void**>(&g_orig_co_app), allow_getproc);
+    ok |= patch_export(mod, "CoGetClassObject", reinterpret_cast<void*>(&HookCoGetClassObject),
+                       reinterpret_cast<void**>(&g_orig_cgco), allow_getproc);
+    return ok;
+}
+
+bool patch_comdlg_exports(HMODULE mod, bool allow_getproc)
+{
+    if (!mod)
+        return false;
+    bool ok = false;
+    ok |= patch_export(mod, "GetOpenFileNameW", reinterpret_cast<void*>(&HookGetOpenFileNameW),
+                       reinterpret_cast<void**>(&g_orig_gofnw), allow_getproc);
+    ok |= patch_export(mod, "GetOpenFileNameA", reinterpret_cast<void*>(&HookGetOpenFileNameA),
+                       reinterpret_cast<void**>(&g_orig_gofna), allow_getproc);
+    ok |= patch_export(mod, "GetSaveFileNameW", reinterpret_cast<void*>(&HookGetSaveFileNameW),
+                       reinterpret_cast<void**>(&g_orig_gsfnw), allow_getproc);
+    ok |= patch_export(mod, "GetSaveFileNameA", reinterpret_cast<void*>(&HookGetSaveFileNameA),
+                       reinterpret_cast<void**>(&g_orig_gsfna), allow_getproc);
+    return ok;
+}
+
+// Late-loaded modules (delay-load comdlg32/combase, lazily loaded plugins) are patched as
+// soon as the loader reports them, without touching the loader lock by calling loader APIs.
+struct LdrUnicodeString {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+};
+struct LdrDllNotificationData {
+    ULONG Flags;
+    const LdrUnicodeString* FullDllName;
+    const LdrUnicodeString* BaseDllName;
+    PVOID DllBase;
+    ULONG SizeOfImage;
+};
+using LdrDllNotificationFn = VOID(WINAPI*)(ULONG, const LdrDllNotificationData*, PVOID);
+using LdrRegisterDllNotificationFn = LONG(WINAPI*)(ULONG, LdrDllNotificationFn, PVOID, PVOID*);
+bool g_notify_registered = false;
+
+void patch_loaded_target_dll(PVOID dll_base, const wchar_t* base_name)
+{
+    if (!dll_base || !base_name)
+        return;
+    if (_wcsicmp(base_name, L"combase.dll") == 0) {
+        patch_combase_exports(static_cast<HMODULE>(dll_base), false);
+    } else if (_wcsicmp(base_name, L"ole32.dll") == 0) {
+        // Forwarders in ole32 resolve to combase; direct exports (older layouts) are patched too.
+        patch_combase_exports(static_cast<HMODULE>(dll_base), false);
+    } else if (_wcsicmp(base_name, L"comdlg32.dll") == 0) {
+        patch_comdlg_exports(static_cast<HMODULE>(dll_base), false);
+    }
+}
+
+VOID WINAPI on_dll_notification(ULONG reason, const LdrDllNotificationData* data, PVOID)
+{
+    if (!data || !reason || !data->BaseDllName || !data->BaseDllName->Buffer || data->BaseDllName->Length == 0)
+        return;
+    const size_t chars = data->BaseDllName->Length / sizeof(wchar_t);
+    if (chars == 0 || chars >= 64)
+        return;
+    wchar_t name[64]{};
+    memcpy(name, data->BaseDllName->Buffer, chars * sizeof(wchar_t));
+    name[chars] = L'\0';
+    patch_loaded_target_dll(data->DllBase, name);
+}
+
+void register_dll_notifications()
+{
+    if (g_notify_registered)
+        return;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll)
+        return;
+    auto fn = reinterpret_cast<LdrRegisterDllNotificationFn>(
+        reinterpret_cast<void*>(GetProcAddress(ntdll, "LdrRegisterDllNotification")));
+    if (!fn)
+        return;
+    PVOID cookie = nullptr;
+    if (fn(0, &on_dll_notification, nullptr, &cookie) == 0)
+        g_notify_registered = true;
+}
+
+void pin_module_loaded()
+{
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&HookCoCreateInstance)), &self);
+}
+
 bool is_module_name(const char* name, const char* want)
 {
     return name && _stricmp(name, want) == 0;
+}
+
+bool is_com_api_set(const char* dll)
+{
+    return dll && _strnicmp(dll, "api-ms-win-core-com-", 20) == 0;
 }
 
 void patch_iat_in_module(HMODULE mod)
@@ -1264,7 +1633,8 @@ void patch_iat_in_module(HMODULE mod)
     for (; desc->Name; ++desc) {
         const char* dll = reinterpret_cast<const char*>(base + desc->Name);
         const bool is_comdlg = is_module_name(dll, "comdlg32.dll");
-        const bool is_ole = is_module_name(dll, "ole32.dll") || is_module_name(dll, "combase.dll");
+        const bool is_ole = is_module_name(dll, "ole32.dll") || is_module_name(dll, "combase.dll") ||
+                            is_com_api_set(dll);
         if (!is_comdlg && !is_ole)
             continue;
         auto* orig_thunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(
@@ -1292,6 +1662,15 @@ void patch_iat_in_module(HMODULE mod)
             } else if (is_ole && strcmp(fname, "CoCreateInstance") == 0) {
                 hook = reinterpret_cast<void*>(&HookCoCreateInstance);
                 orig_slot = reinterpret_cast<void**>(&g_orig_co);
+            } else if (is_ole && strcmp(fname, "CoCreateInstanceEx") == 0) {
+                hook = reinterpret_cast<void*>(&HookCoCreateInstanceEx);
+                orig_slot = reinterpret_cast<void**>(&g_orig_co_ex);
+            } else if (is_ole && strcmp(fname, "CoCreateInstanceFromApp") == 0) {
+                hook = reinterpret_cast<void*>(&HookCoCreateInstanceFromApp);
+                orig_slot = reinterpret_cast<void**>(&g_orig_co_app);
+            } else if (is_ole && strcmp(fname, "CoGetClassObject") == 0) {
+                hook = reinterpret_cast<void*>(&HookCoGetClassObject);
+                orig_slot = reinterpret_cast<void**>(&g_orig_cgco);
             }
             if (!hook || !orig_slot || !iat_thunk->u1.Function)
                 continue;
@@ -1328,17 +1707,26 @@ std::wstring process_image_path()
     return n == 0 ? L"" : std::wstring(buf, n);
 }
 
-bool is_process_elevated()
+bool token_bool_information(TOKEN_INFORMATION_CLASS cls)
 {
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
         return false;
-    TOKEN_ELEVATION elevation{};
-    DWORD size = 0;
-    const bool elevated = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) &&
-                          elevation.TokenIsElevated != 0;
+    DWORD value = 0, size = 0;
+    const bool ok = GetTokenInformation(token, cls, &value, sizeof(value), &size) != 0;
     CloseHandle(token);
-    return elevated;
+    return ok && value != 0;
+}
+
+bool is_process_elevated()
+{
+    return token_bool_information(TokenElevation);
+}
+
+bool is_process_app_container()
+{
+    // TokenIsAppContainer is value 29 in TOKEN_INFORMATION_CLASS.
+    return token_bool_information(static_cast<TOKEN_INFORMATION_CLASS>(29));
 }
 
 void ensure_process_patched()
@@ -1356,31 +1744,24 @@ void ensure_process_patched()
         in.image_path = path;
         in.image_name = core::file_name(path);
         in.elevated = is_process_elevated();
+        in.app_container = is_process_app_container();
         in.dev_test_mode = g_config.dev_test;
         in.dev_allow_list = g_config.dev_allow;
         const core::HookPolicyDecision decision = core::hook_target_decision(in);
         if (!decision.inject)
             break;
 
-        HMODULE ole32 = GetModuleHandleW(L"ole32.dll");
-        HMODULE combase = GetModuleHandleW(L"combase.dll");
-        if (ole32)
-            patch_export(ole32, "CoCreateInstance", reinterpret_cast<void*>(&HookCoCreateInstance),
-                         reinterpret_cast<void**>(&g_orig_co));
-        if (combase && !g_orig_co)
-            patch_export(combase, "CoCreateInstance", reinterpret_cast<void*>(&HookCoCreateInstance),
-                         reinterpret_cast<void**>(&g_orig_co));
-        HMODULE comdlg = GetModuleHandleW(L"comdlg32.dll");
-        if (comdlg) {
-            patch_export(comdlg, "GetOpenFileNameW", reinterpret_cast<void*>(&HookGetOpenFileNameW),
-                         reinterpret_cast<void**>(&g_orig_gofnw));
-            patch_export(comdlg, "GetOpenFileNameA", reinterpret_cast<void*>(&HookGetOpenFileNameA),
-                         reinterpret_cast<void**>(&g_orig_gofna));
-            patch_export(comdlg, "GetSaveFileNameW", reinterpret_cast<void*>(&HookGetSaveFileNameW),
-                         reinterpret_cast<void**>(&g_orig_gsfnw));
-            patch_export(comdlg, "GetSaveFileNameA", reinterpret_cast<void*>(&HookGetSaveFileNameA),
-                         reinterpret_cast<void**>(&g_orig_gsfna));
-        }
+        // Keep the DLL mapped after the hook host unhooks or updates: patched exports jump
+        // into this image for the lifetime of the target process.
+        pin_module_loaded();
+        register_dll_notifications();
+
+        if (HMODULE combase = GetModuleHandleW(L"combase.dll"))
+            patch_combase_exports(combase, true);
+        if (HMODULE ole32 = GetModuleHandleW(L"ole32.dll"))
+            patch_combase_exports(ole32, true);
+        if (HMODULE comdlg = GetModuleHandleW(L"comdlg32.dll"))
+            patch_comdlg_exports(comdlg, true);
         patch_all_imports();
     } while (false);
     InterlockedExchange(&g_state, 2);

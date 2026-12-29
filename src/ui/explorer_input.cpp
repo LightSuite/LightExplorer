@@ -339,6 +339,12 @@ void ExplorerApp::update_marquee_selection()
                 sel[static_cast<size_t>(v.item)] = 1;
         }
     }
+    if (picker_single_select()) {
+        const int first = core::first_selected(sel);
+        std::fill(sel.begin(), sel.end(), 0);
+        if (first >= 0 && static_cast<size_t>(first) < sel.size())
+            sel[static_cast<size_t>(first)] = 1;
+    }
     if (sel != t.selected) {
         t.selected = std::move(sel);
         const int first = core::first_selected(t.selected);
@@ -710,7 +716,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             marquee_right_ = true;
             marquee_start_ = { x, y };
             marquee_end_ = { x, y };
-            marquee_additive_ = ctrl;
+            marquee_additive_ = ctrl && !picker_single_select();
             if (!marquee_additive_) {
                 std::fill(t.selected.begin(), t.selected.end(), 0);
                 t.anchor = -1;
@@ -846,7 +852,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         marquee_right_ = false;
         marquee_start_ = { x, y };
         marquee_end_ = { x, y };
-        marquee_additive_ = ctrl || shift;
+        marquee_additive_ = (ctrl || shift) && !picker_single_select();
         if (!marquee_additive_) {
             std::fill(t.selected.begin(), t.selected.end(), 0);
             t.anchor = -1;
@@ -1144,6 +1150,7 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
             TabState& t = tab();
             core::select_all_items(t.selected, static_cast<int>(t.arrangement.items.size()));
             t.anchor = t.arrangement.items.empty() ? -1 : 0;
+            enforce_picker_single_selection();
             update_preview_text();
             relayout();
             invalidate();
