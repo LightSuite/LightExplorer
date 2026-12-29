@@ -1,11 +1,17 @@
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
 
 #include "core/caret_blink.h"
 #include "core/model.h"
+#include "core/ooxml.h"
 #include "core/picker_protocol.h"
+#include "core/preview_formats.h"
+#include "core/shell_menu_protocol.h"
+#include "core/zip_reader.h"
+#include "core/taskbar_pin.h"
 #include "core/ui_scale.h"
 #include "core/update.h"
 #include "fake_platform.h"
@@ -73,6 +79,31 @@ void test_identity_and_dev()
     check(!core::dev_data_dir_is_isolated(base + L"\\..\\Local\\LightExplorer-DEV", base), "dev.isolated_dotdot");
     check(!core::dev_data_dir_is_isolated(L"LightExplorer-DEV", base), "dev.isolated_relative");
     check(!core::dev_data_dir_is_isolated(L"D:\\Local\\LightExplorer-DEV", base), "dev.isolated_wrong_base");
+
+    // Taskbar pin identity decision: legacy Taskband cache (pinned entry but no explicit AUMID)
+    // requires implicit process identity; explicit or absent pins keep explicit AUMID mode.
+    auto utf16 = [](const wchar_t* s) {
+        std::vector<uint8_t> out;
+        for (; *s; ++s) {
+            const uint16_t c = static_cast<uint16_t>(*s);
+            out.push_back(static_cast<uint8_t>(c & 0xFF));
+            out.push_back(static_cast<uint8_t>(c >> 8));
+        }
+        return out;
+    };
+    auto append = [](std::vector<uint8_t>& dst, const std::vector<uint8_t>& src) {
+        dst.insert(dst.end(), src.begin(), src.end());
+    };
+    std::vector<uint8_t> legacy_blob = { 0x01, 0x00, 0x02 };
+    append(legacy_blob, utf16(L"lightexplorer.lnk"));
+    append(legacy_blob, utf16(L"C:\\Apps\\LightExplorer.exe"));
+    std::vector<uint8_t> explicit_blob = legacy_blob;
+    append(explicit_blob, utf16(L"Light.LightExplorer"));
+    check(core::taskbar_pin_uses_explicit_aumid({}, false) &&
+              core::taskbar_pin_uses_explicit_aumid({}, true) &&
+              !core::taskbar_pin_uses_explicit_aumid(legacy_blob, true) &&
+              core::taskbar_pin_uses_explicit_aumid(explicit_blob, true),
+          "taskbar_pin.identity_mode");
 }
 
 void test_paths_and_types()
@@ -800,6 +831,521 @@ void test_picker_hook_recovery_caret()
           "caret.next_toggle");
 }
 
+void test_shell_menu_protocol()
+{
+    // Helper-process context-menu transport: requests and the bounded entry tree (submenus,
+    // flags, icons) round-trip losslessly; malformed payloads are rejected fail-closed.
+    core::ShellMenuRequest enum_req;
+    enum_req.type = core::ShellMenuRequestType::Enumerate;
+    enum_req.owner_hwnd = 0x1234ABCDULL;
+    enum_req.folder_path = L"F:\\SoulseekQt\\complete";
+    enum_req.paths = { L"F:\\SoulseekQt\\complete\\a.flac", L"F:\\SoulseekQt\\complete\\b.mp3" };
+    core::ShellMenuRequest enum_back;
+    const auto enum_bytes = core::encode_shell_menu_request(enum_req);
+    const bool enum_ok = core::decode_shell_menu_request(
+        enum_bytes.data(), enum_bytes.size(), enum_back);
+    core::ShellMenuRequest invoke_req;
+    invoke_req.type = core::ShellMenuRequestType::Invoke;
+    invoke_req.command_id = 42;
+    const auto invoke_bytes = core::encode_shell_menu_request(invoke_req);
+    core::ShellMenuRequest invoke_back;
+    check(enum_ok && enum_back.type == core::ShellMenuRequestType::Enumerate &&
+              enum_back.owner_hwnd == 0x1234ABCDULL &&
+              enum_back.folder_path == enum_req.folder_path && enum_back.paths == enum_req.paths &&
+              core::decode_shell_menu_request(invoke_bytes.data(), invoke_bytes.size(), invoke_back) &&
+              invoke_back.type == core::ShellMenuRequestType::Invoke && invoke_back.command_id == 42,
+          "shellmenu.request_roundtrip");
+    const uint8_t bad_type[] = { 99 };
+    core::ShellMenuRequest bad_req;
+    check(!core::decode_shell_menu_request(bad_type, sizeof(bad_type), bad_req),
+          "shellmenu.request_bad_type");
+
+    core::ShellMenuEntry open;
+    open.label = L"Open";
+    open.shortcut = L"Enter";
+    open.command_id = 7;
+    open.icon_w = 2;
+    open.icon_h = 1;
+    open.icon_bgra = { 0xFF112233u, 0x80445566u };
+    core::ShellMenuEntry sep;
+    sep.separator = true;
+    core::ShellMenuEntry sub;
+    sub.label = L"Open with";
+    sub.enabled = false;
+    sub.checked = true;
+    sub.radio = true;
+    core::ShellMenuEntry child;
+    child.label = L"Notepad";
+    child.command_id = 11;
+    sub.submenu = { child };
+    const std::vector<core::ShellMenuEntry> entries = { open, sep, sub };
+    const auto enc = core::encode_shell_menu_entries(true, entries);
+    bool ok = false;
+    std::vector<core::ShellMenuEntry> back;
+    const bool entries_ok = core::decode_shell_menu_entries(enc.data(), enc.size(), ok, back);
+    check(entries_ok && ok && back.size() == 3 && back[0].label == L"Open" &&
+              back[0].shortcut == L"Enter" && back[0].command_id == 7 && back[0].icon_w == 2 &&
+              back[0].icon_h == 1 && back[0].icon_bgra == open.icon_bgra && back[1].separator &&
+              back[2].label == L"Open with" && !back[2].enabled && back[2].checked && back[2].radio &&
+              back[2].submenu.size() == 1 && back[2].submenu[0].label == L"Notepad" &&
+              back[2].submenu[0].command_id == 11,
+          "shellmenu.entries_roundtrip");
+    std::vector<uint8_t> trailing = enc;
+    trailing.push_back(0);
+    bool fail_ok = true;
+    std::vector<core::ShellMenuEntry> fail_entries;
+    check(!core::decode_shell_menu_entries(trailing.data(), trailing.size(), fail_ok, fail_entries) &&
+              !core::decode_shell_menu_entries(enc.data(), enc.size() - 1, fail_ok, fail_entries),
+          "shellmenu.entries_reject_truncated_trailing");
+    // Icon pixel count must match w*h (rejects corrupt/hostile payloads before allocation).
+    std::vector<uint8_t> bad_icon = enc;
+    // header/first entry: ok(1) + count(4) + flags(1) + command(4) + label len(4)+"Open"(8) +
+    // shortcut len(4)+"Enter"(10) + icon_w(4)+icon_h(4)+pixels(4) -> patch pixels to 3.
+    const size_t pixel_count_off = 1 + 4 + 1 + 4 + 4 + 8 + 4 + 10 + 4 + 4;
+    bad_icon[pixel_count_off] = 3;
+    check(!core::decode_shell_menu_entries(bad_icon.data(), bad_icon.size(), fail_ok, fail_entries) &&
+              !core::decode_shell_menu_invoke_reply(bad_type, sizeof(bad_type), fail_ok),
+          "shellmenu.entries_reject_bad_icon");
+}
+
+void test_preview_formats()
+{
+    auto rd32le = [](const uint8_t* p) {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    };
+    // base64 + PDF detection + cache key.
+    std::vector<unsigned char> b64out;
+    check(core::base64_decode("SGVsbG8=", 8, b64out) && b64out.size() == 5 && b64out[0] == 'H' &&
+              b64out[4] == 'o' && !core::base64_decode("!!!", 3, b64out),
+          "preview.base64");
+    std::vector<unsigned char> pdfhdr = { '%', 'P', 'D', 'F', '-', '1', '.', '7' };
+    std::vector<unsigned char> notpdf = { '8', 'B', 'P', 'S' };
+    check(core::preview_bytes_are_pdf(pdfhdr) && !core::preview_bytes_are_pdf(notpdf),
+          "preview.pdf_header");
+    check(core::preview_cache_key(L"C:\\A\\x.png", 7, 99) ==
+                  core::preview_cache_key(L"c:\\a\\X.PNG", 7, 99) &&
+              core::preview_cache_key(L"C:\\A\\x.png", 7, 99) !=
+                  core::preview_cache_key(L"C:\\A\\x.png", 8, 99) &&
+              core::preview_cache_key(L"C:\\A\\x.png", 7, 99) !=
+                  core::preview_cache_key(L"C:\\A\\x.png", 7, 100),
+          "preview.cache_key_path_mtime_size");
+
+    // Hand-built PSD (v1 raw composite 2x2 + resource 1036 JPEG thumbnail).
+    const std::vector<unsigned char> jpeg = { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00,
+                                              0x01, 0x01, 0x00, 0xFF, 0xD9 };
+    auto make_resource = [&](uint16_t id, const std::vector<unsigned char>& img, bool legacy_header) {
+        std::vector<unsigned char> res;
+        auto put32 = [&](std::vector<unsigned char>& v, uint32_t x) {
+            v.push_back(static_cast<unsigned char>((x >> 24) & 0xFF));
+            v.push_back(static_cast<unsigned char>((x >> 16) & 0xFF));
+            v.push_back(static_cast<unsigned char>((x >> 8) & 0xFF));
+            v.push_back(static_cast<unsigned char>(x & 0xFF));
+        };
+        auto put16 = [&](std::vector<unsigned char>& v, uint16_t x) {
+            v.push_back(static_cast<unsigned char>((x >> 8) & 0xFF));
+            v.push_back(static_cast<unsigned char>(x & 0xFF));
+        };
+        res.insert(res.end(), { '8', 'B', 'I', 'M' });
+        put16(res, id);
+        res.push_back(0);
+        res.push_back(0);
+        std::vector<unsigned char> data;
+        put32(data, 1);
+        put32(data, 2);
+        put32(data, 2);
+        put32(data, 8);
+        put32(data, 8);
+        put32(data, static_cast<uint32_t>(img.size()));
+        put16(data, 24);
+        put16(data, 1);
+        data.insert(data.end(), img.begin(), img.end());
+        (void)legacy_header;
+        put32(res, static_cast<uint32_t>(data.size()));
+        res.insert(res.end(), data.begin(), data.end());
+        if (data.size() & 1)
+            res.push_back(0);
+        return res;
+    };
+    auto make_psd = [&](uint16_t version, const std::vector<unsigned char>& resource, bool include_composite,
+                        bool rle, bool psb_rle4) {
+        std::vector<unsigned char> f;
+        auto put16 = [&](std::vector<unsigned char>& v, uint16_t x) {
+            v.push_back(static_cast<unsigned char>((x >> 8) & 0xFF));
+            v.push_back(static_cast<unsigned char>(x & 0xFF));
+        };
+        auto put32 = [&](std::vector<unsigned char>& v, uint32_t x) {
+            v.push_back(static_cast<unsigned char>((x >> 24) & 0xFF));
+            v.push_back(static_cast<unsigned char>((x >> 16) & 0xFF));
+            v.push_back(static_cast<unsigned char>((x >> 8) & 0xFF));
+            v.push_back(static_cast<unsigned char>(x & 0xFF));
+        };
+        f.insert(f.end(), { '8', 'B', 'P', 'S' });
+        put16(f, version);
+        f.insert(f.end(), 6, 0);
+        put16(f, 3);    // channels
+        put32(f, 2);    // height
+        put32(f, 2);    // width
+        put16(f, 8);    // depth
+        put16(f, 3);    // RGB
+        put32(f, 0);    // color mode data length (always 4 bytes)
+        put32(f, static_cast<uint32_t>(resource.size()));
+        f.insert(f.end(), resource.begin(), resource.end());
+        if (version == 2) {
+            put32(f, 0);
+            put32(f, 0);  // layer/mask length 8 bytes PSB
+        } else {
+            put32(f, 0);
+        }
+        if (include_composite) {
+            // 2x2 pixels: R plane {255,0, 0,255}, G plane {0,255, 0,128}, B plane {0,0, 255,255}.
+            const std::vector<unsigned char> planes = { 255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255 };
+            if (!rle) {
+                put16(f, 0);
+                f.insert(f.end(), planes.begin(), planes.end());
+            } else {
+                put16(f, 1);
+                // Literal rows of 2 bytes -> [1, b0, b1] len 3; 6 rows.
+                std::vector<std::vector<unsigned char>> rows;
+                for (size_t ch = 0; ch < 3; ++ch)
+                    for (size_t y = 0; y < 2; ++y)
+                        rows.push_back({ 1, planes[ch * 4 + y * 2], planes[ch * 4 + y * 2 + 1] });
+                for (const auto& row : rows) {
+                    if (psb_rle4) {
+                        put32(f, static_cast<uint32_t>(row.size()));
+                    } else {
+                        put16(f, static_cast<uint16_t>(row.size()));
+                    }
+                }
+                for (const auto& row : rows)
+                    f.insert(f.end(), row.begin(), row.end());
+            }
+        }
+        return f;
+    };
+    const auto res1036 = make_resource(1036, jpeg, false);
+    std::vector<unsigned char> thumb;
+    const auto psd = make_psd(1, res1036, true, false, false);
+    check(core::extract_psd_thumbnail(psd, thumb) && thumb == jpeg, "preview.psd_thumbnail_1036");
+    int cw = 0, ch = 0;
+    std::vector<uint32_t> comp;
+    check(core::decode_psd_composite(psd, cw, ch, comp) && cw == 2 && ch == 2 && comp.size() == 4 &&
+              (comp[0] >> 24) == 255 && ((comp[0] >> 16) & 0xFF) == 255 && (comp[0] & 0xFF) == 0 &&
+              ((comp[1] >> 16) & 0xFF) == 0 && ((comp[1] >> 8) & 0xFF) == 255 &&
+              ((comp[3] >> 16) & 0xFF) == 255 && ((comp[3] >> 8) & 0xFF) == 128 &&
+              (comp[3] & 0xFF) == 255,
+          "preview.psd_composite_raw");
+    const auto res1033 = make_resource(1033, jpeg, true);
+    const auto psd_legacy = make_psd(1, res1033, false, false, false);
+    thumb.clear();
+    check(core::extract_psd_thumbnail(psd_legacy, thumb) && thumb == jpeg && !core::decode_psd_composite(psd_legacy, cw, ch, comp),
+          "preview.psd_thumbnail_1033_legacy");
+    const auto psd_rle = make_psd(1, res1036, true, true, false);
+    cw = ch = 0;
+    comp.clear();
+    check(core::decode_psd_composite(psd_rle, cw, ch, comp) && cw == 2 && ch == 2 && comp.size() == 4 &&
+              ((comp[1] >> 8) & 0xFF) == 255 && ((comp[3] >> 16) & 0xFF) == 255 &&
+              ((comp[3] >> 8) & 0xFF) == 128,
+          "preview.psd_composite_rle");
+    const auto psb = make_psd(2, res1036, true, true, true);
+    // PSB layer length widened to 8 bytes; resource length stays 4 bytes.
+    thumb.clear();
+    cw = ch = 0;
+    comp.clear();
+    check(core::extract_psd_thumbnail(psb, thumb) && thumb == jpeg &&
+              core::decode_psd_composite(psb, cw, ch, comp) && cw == 2 && ch == 2 && comp.size() == 4,
+          "preview.psb_thumbnail_and_rle4_composite");
+    // Corrupt/truncated containers never throw or allocate unbounded.
+    std::vector<unsigned char> bad = psd;
+    bad.resize(bad.size() / 2);
+    thumb.clear();
+    comp.clear();
+    check(!core::extract_psd_thumbnail(bad, thumb) && !core::decode_psd_composite(bad, cw, ch, comp),
+          "preview.psd_corrupt_truncated");
+    std::vector<unsigned char> huge = psd;
+    huge[12] = 0;
+    huge[13] = 3;
+    huge[14] = 0;
+    huge[15] = 0;
+    huge[16] = 0;
+    huge[17] = 0;
+    huge[18] = 0;
+    huge[19] = 0;
+    huge[20] = 0;
+    huge[21] = 0;
+    huge[22] = 0;
+    huge[23] = 0;
+    huge[14] = 0x75;
+    huge[15] = 0x30;  // 30000 height
+    huge[18] = 0x75;
+    huge[19] = 0x30;  // 30000 width
+    check(!core::decode_psd_composite(huge, cw, ch, comp), "preview.psd_huge_rejected");
+
+    // DOS EPS binary header TIFF preview and EPSI hex bitmap -> BMP.
+    std::vector<unsigned char> eps = { 0xC5, 0xD0, 0xD3, 0xC6 };
+    auto put32le = [&](std::vector<unsigned char>& v, uint32_t x) {
+        v.push_back(static_cast<unsigned char>(x & 0xFF));
+        v.push_back(static_cast<unsigned char>((x >> 8) & 0xFF));
+        v.push_back(static_cast<unsigned char>((x >> 16) & 0xFF));
+        v.push_back(static_cast<unsigned char>((x >> 24) & 0xFF));
+    };
+    put32le(eps, 38);  // ps start
+    put32le(eps, 0);   // ps len
+    put32le(eps, 0);
+    put32le(eps, 0);
+    put32le(eps, 38);  // tiff start
+    const std::vector<unsigned char> tiff = { 'I', 'I', 42, 0, 8, 0, 0, 0 };
+    put32le(eps, static_cast<uint32_t>(tiff.size()));
+    eps.push_back(0xFF);
+    eps.push_back(0xFF);
+    eps.insert(eps.end(), 8, 0);  // pad to 38
+    eps.insert(eps.end(), tiff.begin(), tiff.end());
+    std::vector<unsigned char> out;
+    check(core::extract_eps_preview(eps, out) && out == tiff, "preview.eps_dos_tiff");
+    eps[22] = 0xFF;
+    eps[23] = 0xFF;
+    eps[24] = 0xFF;
+    eps[25] = 0xFF;
+    out.clear();
+    check(!core::extract_eps_preview(eps, out), "preview.eps_corrupt_tiff");
+    const std::string epsi = "%!PS-Adobe-3.0 EPSF-3.0\n%%BeginPreview: 8 2 1 2\nFF\n0F\n%%EndPreview\n";
+    std::vector<unsigned char> epd(epsi.begin(), epsi.end());
+    out.clear();
+    check(core::extract_eps_preview(epd, out) && out.size() >= 54 && out[0] == 'B' && out[1] == 'M' &&
+              rd32le(out.data() + 14) == 40 && rd32le(out.data() + 18) == 8 && rd32le(out.data() + 22) == 2 &&
+              out[54] == 0 && out[54 + 24] == 255 && out[54 + 24 + 3] == 255,
+          "preview.epsi_hex_to_bmp");
+    const std::string epsi_bad = "%%BeginPreview: 8 2 1 2\nFF\n";
+    std::vector<unsigned char> epdb(epsi_bad.begin(), epsi_bad.end());
+    out.clear();
+    check(!core::extract_eps_preview(epdb, out), "preview.epsi_truncated");
+
+    // XMP base64 thumbnail and embedded JPEG fallback.
+    const std::string b64 = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAv/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABBQJ//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPwF//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPwF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPyF//9oADAMBAAIAAwAAABD/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/EB//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/EB//xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAE/EB//2Q==";
+    std::vector<unsigned char> xmp(b64.begin(), b64.end());
+    out.clear();
+    check(core::extract_xmp_thumbnail(xmp, out) && out.size() > 16 && out[0] == 0xFF && out[1] == 0xD8 &&
+              out[out.size() - 2] == 0xFF && out[out.size() - 1] == 0xD9,
+          "preview.xmp_data_uri_base64");
+    std::vector<unsigned char> xmp_bad = { '<', 'x', 'a', 'p', 'G', 'I', 'm', 'g', ':', 'i', 'm', 'a', 'g', 'e', '>',
+                                          '!', '!', '!', '<', '/' };
+    out.clear();
+    check(!core::extract_xmp_thumbnail(xmp_bad, out), "preview.xmp_invalid_base64");
+    std::vector<unsigned char> emb = { 0x00, 0x00, 0x00 };
+    for (size_t i = 0; i < 100; ++i)
+        emb.push_back(static_cast<unsigned char>(i));
+    std::vector<unsigned char> long_jpeg = { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10 };
+    for (size_t i = 0; i < 150; ++i)
+        long_jpeg.push_back(static_cast<unsigned char>(i & 0x7F));
+    long_jpeg.push_back(0xFF);
+    long_jpeg.push_back(0xD9);
+    emb.insert(emb.end(), long_jpeg.begin(), long_jpeg.end());
+    out.clear();
+    check(core::extract_embedded_jpeg(emb, out) && out == long_jpeg, "preview.embedded_jpeg_scan");
+    // ID3v2.3 APIC attached picture extraction.
+    std::vector<unsigned char> id3 = { 'I', 'D', '3', 3, 0, 0, 0, 0, 0, 0 };
+    std::vector<unsigned char> apic_body = { 0, 'i', 'm', 'a', 'g', 'e', '/', 'j', 'p', 'e', 'g', 0, 3, 0 };
+    apic_body.insert(apic_body.end(), jpeg.begin(), jpeg.end());
+    const uint32_t apic_size = static_cast<uint32_t>(apic_body.size());
+    id3.insert(id3.end(), { 'A', 'P', 'I', 'C', static_cast<unsigned char>((apic_size >> 24) & 0xFF),
+                            static_cast<unsigned char>((apic_size >> 16) & 0xFF),
+                            static_cast<unsigned char>((apic_size >> 8) & 0xFF),
+                            static_cast<unsigned char>(apic_size & 0xFF), 0, 0 });
+    id3.insert(id3.end(), apic_body.begin(), apic_body.end());
+    const size_t tag_len = id3.size() - 10;
+    id3[6] = static_cast<unsigned char>((tag_len >> 21) & 0x7F);
+    id3[7] = static_cast<unsigned char>((tag_len >> 14) & 0x7F);
+    id3[8] = static_cast<unsigned char>((tag_len >> 7) & 0x7F);
+    id3[9] = static_cast<unsigned char>(tag_len & 0x7F);
+    out.clear();
+    check(core::extract_id3_apic(id3, out) && out == jpeg, "preview.id3_apic");
+    std::vector<unsigned char> id3_bad = id3;
+    id3_bad.resize(12);
+    out.clear();
+    check(!core::extract_id3_apic(id3_bad, out), "preview.id3_truncated");
+    std::vector<unsigned char> tags = { 'I', 'D', '3', 3, 0, 0, 0, 0, 0, 28,
+                                        'T', 'I', 'T', '2', 0, 0, 0, 4, 0, 0, 0, 'T', 'i', 't',
+                                        'T', 'P', 'E', '1', 0, 0, 0, 4, 0, 0, 0, 'A', 'r', 't' };
+    check(core::extract_id3_summary(tags) == L"Tit \u00B7 Art", "preview.id3_summary_tags");
+    // Settings persistence for preview_pane_width + clamps.
+    core::Settings st;
+    st.preview_pane_width = 480;
+    const auto parsed = core::settings_parse(core::settings_serialize(st));
+    check(parsed.preview_pane_width == 480, "settings.preview_pane_width_roundtrip");
+    core::Settings low;
+    low.preview_pane_width = 10;
+    core::Settings high;
+    high.preview_pane_width = 9999;
+    check(core::settings_parse(core::settings_serialize(low)).preview_pane_width == 220 &&
+              core::settings_parse(core::settings_serialize(high)).preview_pane_width == 640,
+          "settings.preview_pane_width_clamps");
+}
+
+void test_zip_ooxml()
+{
+    auto put16 = [](std::vector<uint8_t>& v, uint16_t x) {
+        v.push_back(static_cast<uint8_t>(x & 0xFF));
+        v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+    };
+    auto put32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        for (int i = 0; i < 4; ++i)
+            v.push_back(static_cast<uint8_t>((x >> (8 * i)) & 0xFF));
+    };
+    auto put64 = [](std::vector<uint8_t>& v, uint64_t x) {
+        for (int i = 0; i < 8; ++i)
+            v.push_back(static_cast<uint8_t>((x >> (8 * i)) & 0xFF));
+    };
+    struct Entry { std::string name; std::vector<uint8_t> data; bool enc = false; bool dir = false; };
+    auto make_zip = [&](const std::vector<Entry>& entries, bool zip64 = false) {
+        std::vector<uint8_t> body, central;
+        for (const Entry& e : entries) {
+            const uint32_t off = static_cast<uint32_t>(body.size());
+            const uint16_t flags = static_cast<uint16_t>((e.enc ? 1 : 0) | 0x0800);
+            put32(body, 0x04034b50); put16(body, 20); put16(body, flags); put16(body, 0); put16(body, 0); put16(body, 0);
+            put32(body, 0); put32(body, static_cast<uint32_t>(e.data.size())); put32(body, static_cast<uint32_t>(e.data.size()));
+            put16(body, static_cast<uint16_t>(e.name.size())); put16(body, 0);
+            body.insert(body.end(), e.name.begin(), e.name.end());
+            body.insert(body.end(), e.data.begin(), e.data.end());
+            put32(central, 0x02014b50); put16(central, 20); put16(central, 20); put16(central, flags);
+            put16(central, 0); put16(central, 0); put16(central, 0); put32(central, 0);
+            if (zip64) {
+                put32(central, 0xFFFFFFFFu);
+                put32(central, 0xFFFFFFFFu);
+            } else {
+                put32(central, static_cast<uint32_t>(e.data.size()));
+                put32(central, static_cast<uint32_t>(e.data.size()));
+            }
+            put16(central, static_cast<uint16_t>(e.name.size()));
+            put16(central, zip64 ? 28 : 0);  // extra: id(2)+size(2)+24 bytes
+            put16(central, 0); put16(central, 0); put16(central, 0);
+            put32(central, e.dir ? 0x10 : 0);
+            put32(central, zip64 ? 0xFFFFFFFFu : off);
+            central.insert(central.end(), e.name.begin(), e.name.end());
+            if (zip64) {
+                put16(central, 0x0001); put16(central, 24);
+                put64(central, e.data.size()); put64(central, e.data.size()); put64(central, off);
+            }
+        }
+        const uint32_t cd_off = static_cast<uint32_t>(body.size());
+        std::vector<uint8_t> out = body;
+        out.insert(out.end(), central.begin(), central.end());
+        if (zip64) {
+            const uint64_t z64_off = out.size();
+            put32(out, 0x06064b50); put64(out, 44); put16(out, 45); put16(out, 45);
+            put32(out, 0); put32(out, 0);
+            put64(out, entries.size()); put64(out, entries.size());
+            put64(out, central.size()); put64(out, cd_off);
+            put32(out, 0x07064b50); put32(out, 0); put64(out, z64_off); put32(out, 1);
+            put32(out, 0x06054b50); put16(out, 0); put16(out, 0);
+            put16(out, 0xFFFF); put16(out, 0xFFFF); put32(out, 0xFFFFFFFFu); put32(out, 0xFFFFFFFFu); put16(out, 0);
+        } else {
+            put32(out, 0x06054b50); put16(out, 0); put16(out, 0);
+            put16(out, static_cast<uint16_t>(entries.size())); put16(out, static_cast<uint16_t>(entries.size()));
+            put32(out, static_cast<uint32_t>(central.size())); put32(out, cd_off); put16(out, 0);
+        }
+        return out;
+    };
+    const std::vector<uint8_t> hello = { 'h', 'e', 'l', 'l', 'o' };
+    const std::vector<uint8_t> defl = { 0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00 };
+    std::vector<unsigned char> out;
+    check(core::inflate_raw_deflate(defl.data(), defl.size(), 100, out) && out == hello,
+          "zip.inflate_raw_deflate");
+    const std::string uname = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E.txt";
+    const auto zip_bytes = make_zip({
+        { "folder/", {}, false, true },
+        { "secret.txt", { 's', 'e', 'c' }, true, false },
+        { "hello.txt", hello, false, false },
+        { uname, { 1, 2, 3 }, false, false },
+    });
+    core::ZipArchive zip;
+    check(zip.parse(zip_bytes) && zip.total_entries() == 4 && zip.entries().size() == 4 &&
+              zip.entries()[0].is_dir && zip.entries()[1].encrypted &&
+              zip.entries()[3].name == uname && !zip.entries_truncated(),
+          "zip.central_listing");
+    std::vector<unsigned char> data;
+    check(zip.extract("hello.txt", data) && data == hello && !zip.extract("secret.txt", data) &&
+              !zip.extract("missing.txt", data),
+          "zip.extract_stored_encrypted_reject");
+    check(core::utf8_to_wstring(uname) == L"\u65E5\u672C\u8A9E.txt", "zip.utf8_names");
+    std::vector<uint8_t> bad_zip = zip_bytes;
+    bad_zip.resize(bad_zip.size() / 2);
+    core::ZipArchive bad;
+    check(!bad.parse(bad_zip) && !bad.parse(std::vector<uint8_t>{ 'P', 'K', 3, 4 }), "zip.corrupt_truncated_rejected");
+    const auto zip64 = make_zip({ { "z64.txt", hello, false, false } }, true);
+    core::ZipArchive z64;
+    data.clear();
+    check(z64.parse(zip64) && z64.total_entries() == 1 && z64.entries().size() == 1 &&
+              z64.entries()[0].name == "z64.txt" && z64.entries()[0].uncomp_size == 5 &&
+              z64.extract("z64.txt", data) && data == hello,
+          "zip.zip64_eocd_extra");
+
+    // OOXML parsers on in-memory stored ZIP packages.
+    const std::string docxml =
+        "<w:document><w:body>"
+        "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Head</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>Body text</w:t></w:r></w:p>"
+        "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>Value</w:t></w:r></w:p></w:tc></w:tr>"
+        "<w:tr><w:tc><w:p><w:r><w:t>Alpha</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>10</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        "<w:p><w:r><w:t>End &amp; done</w:t></w:r></w:p>"
+        "</w:body></w:document>";
+    auto doczip_bytes = make_zip({ { "word/document.xml", std::vector<uint8_t>(docxml.begin(), docxml.end()) } });
+    core::ZipArchive doczip;
+    core::DocxDocument doc;
+    check(doczip.parse(doczip_bytes) && core::parse_docx(doczip, doc) && doc.blocks.size() == 4 &&
+              doc.blocks[0].type == core::DocxBlock::Type::Heading && doc.blocks[0].heading_level == 1 &&
+              doc.blocks[0].text == L"Head" && doc.blocks[1].text == L"Body text" &&
+              doc.blocks[2].type == core::DocxBlock::Type::Table && doc.blocks[2].rows.size() == 2 &&
+              doc.blocks[2].rows[1][0] == L"Alpha" && doc.blocks[3].text == L"End & done",
+          "zip.ooxml_docx_parse");
+    const std::string wbxml =
+        "<workbook><sheets><sheet name=\"QA\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>";
+    const std::string wbrels =
+        "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>";
+    const std::string shxml =
+        "<worksheet><cols><col min=\"1\" max=\"1\" width=\"22\"/></cols><sheetData>"
+        "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Item</t></is></c><c r=\"B1\" t=\"s\"><v>0</v></c></row>"
+        "<row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>Alpha</t></is></c><c r=\"B2\"><v>10</v></c></row>"
+        "</sheetData></worksheet>";
+    const std::string ssxml = "<sst><si><t>Value</t></si></sst>";
+    auto xlsx_bytes = make_zip({
+        { "xl/workbook.xml", std::vector<uint8_t>(wbxml.begin(), wbxml.end()) },
+        { "xl/_rels/workbook.xml.rels", std::vector<uint8_t>(wbrels.begin(), wbrels.end()) },
+        { "xl/worksheets/sheet1.xml", std::vector<uint8_t>(shxml.begin(), shxml.end()) },
+        { "xl/sharedStrings.xml", std::vector<uint8_t>(ssxml.begin(), ssxml.end()) },
+    });
+    core::ZipArchive xlsxzip;
+    core::SheetData sheet;
+    check(xlsxzip.parse(xlsx_bytes) && core::parse_xlsx(xlsxzip, sheet) && sheet.name == L"QA" &&
+              sheet.max_row == 2 && sheet.max_col == 2 && sheet.cells[1][1].text == L"Item" &&
+              sheet.cells[1][2].text == L"Value" && sheet.cells[2][2].text == L"10" &&
+              sheet.col_widths.size() == 2 && sheet.col_widths[0] > 20.0,
+          "zip.ooxml_xlsx_parse");
+    const std::string presxml =
+        "<p:presentation><p:sldIdLst><p:sldId id=\"1\" r:id=\"rId2\"/></p:sldIdLst>"
+        "<p:sldSz cx=\"9144000\" cy=\"6858000\"/></p:presentation>";
+    const std::string presrels = "<Relationships><Relationship Id=\"rId2\" Target=\"slides/slide1.xml\"/></Relationships>";
+    const std::string slxml =
+        "<p:sld><p:cSld><p:spTree><p:sp><p:spPr><a:xfrm><a:off x=\"914400\" y=\"914400\"/>"
+        "<a:ext cx=\"7315200\" cy=\"1371600\"/></a:xfrm><a:prstGeom prst=\"rect\"/>"
+        "<a:solidFill><a:srgbClr val=\"1F4E9C\"/></a:solidFill></p:spPr>"
+        "<p:txBody><a:p><a:r><a:rPr sz=\"3600\" b=\"1\"><a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill>"
+        "</a:rPr><a:t>Slide Title</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>";
+    auto pptx_bytes = make_zip({
+        { "ppt/presentation.xml", std::vector<uint8_t>(presxml.begin(), presxml.end()) },
+        { "ppt/_rels/presentation.xml.rels", std::vector<uint8_t>(presrels.begin(), presrels.end()) },
+        { "ppt/slides/slide1.xml", std::vector<uint8_t>(slxml.begin(), slxml.end()) },
+    });
+    core::ZipArchive pptxzip;
+    core::SlideData slide;
+    check(pptxzip.parse(pptx_bytes) && core::parse_pptx(pptxzip, slide) && slide.shapes.size() == 1 &&
+              slide.shapes[0].fill_rgb == 0x1F4E9C && slide.shapes[0].text == L"Slide Title" &&
+              slide.shapes[0].font_pt == 36.0 && slide.shapes[0].bold && slide.shapes[0].text_rgb == 0xFFFFFF &&
+              slide.plain_text == L"Slide Title",
+          "zip.ooxml_pptx_parse");
+}
+
 }  // namespace
 
 int wmain()
@@ -815,6 +1361,9 @@ int wmain()
     test_icon_and_thumb_cache();
     test_explorer_integration_cli();
     test_update_helpers();
+    test_shell_menu_protocol();
+    test_preview_formats();
+    test_zip_ooxml();
     if (g_fails > 0) {
         std::printf("TEST_FAILED %d/%d\n", g_fails, g_checks);
         return 1;

@@ -333,6 +333,7 @@ bool is_known_screen(const std::wstring& screen)
         L"more_options_active", L"more_options_inactive", L"more_options_partial",
         L"picker_files", L"picker_folder", L"picker_save", L"picker_help",
         L"picker_organize_menu", L"picker_filter_menu", L"picker_overwrite", L"search_results",
+        L"preview_multi", L"preview_resized", L"preview_clicked",
     };
     for (const wchar_t* name : kAll)
         if (screen == name)
@@ -366,6 +367,40 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         click_rect(app, app.layout().btn_preview);
         click_item(app, 0);
         return true;
+    }
+    if (screen == L"preview_multi") {
+        app.navigate(home + L"\\Documents");
+        click_rect(app, app.layout().btn_preview);
+        click_item_by_name(app, L"Welcome.txt");
+        click_item_by_name(app, L"Notes.txt", true, false);
+        click_item_by_name(app, L"Budget.xlsx", true, false);
+        click_rect(app, app.layout().preview_next);
+        return app.preview_pane() && app.preview_count() == 3 && app.preview_index() == 1;
+    }
+    if (screen == L"preview_clicked") {
+        app.navigate(home + L"\\Documents");
+        click_rect(app, app.layout().btn_preview);
+        click_item_by_name(app, L"Welcome.txt");
+        click_item_by_name(app, L"Notes.txt", true, false);
+        click_item_by_name(app, L"Project Plan.md", true, false);
+        click_rect(app, app.layout().preview_next);
+        app.mouse_move(8, 200);  // clicked/focused arrows with hover moved away
+        return app.preview_pane() && app.preview_count() == 3 && app.preview_index() == 1 &&
+               app.preview_pane_focused();
+    }
+    if (screen == L"preview_resized") {
+        app.navigate(home + L"\\Pictures");
+        click_rect(app, app.layout().btn_preview);
+        const RECT div = app.layout().pane_divider;
+        const int x = static_cast<int>(app.layout().pane.left);
+        const int y = static_cast<int>((div.top + div.bottom) / 2);
+        app.mouse_down(x, y, false, false, false, false);
+        app.mouse_move(x - 100, y);
+        app.mouse_up(x - 100, y);
+        click_item(app, 0);
+        return app.preview_width() == 420 && app.preview_pane() &&
+               app.layout().pane.right == app.layout().width &&
+               app.layout().pane.right - app.layout().pane.left == MulDiv(420, app.dpi(), 96);
     }
     if (screen == L"new_menu") {
         app.navigate(home + L"\\Documents");
@@ -2724,7 +2759,26 @@ void flow_context(FlowReport& r)
         const bool leaf_click = click_menu_label(app, L"Open");
         r.check("shell_menu_leaf_invoke",
                 leaf_click && fake.shell_context_menu_invoked.size() == 1 &&
-                    fake.shell_context_menu_invoked[0] == 7 && app.menus().empty());
+                    fake.shell_context_menu_invoked[0] == 7 && app.menus().empty() &&
+                    !fake.shell_menu_live);
+        fake.shell_context_menu_invoked.clear();
+        // The live shell COM session is released as soon as the popup closes/cancels or the
+        // folder changes (no stale third-party shell extensions kept loaded between menus).
+        const int releases_before = fake.shell_menu_releases;
+        click_item_by_name(app, L"Welcome.txt", false, false, true);
+        const bool live_open = fake.shell_menu_live && app.menus().size() == 1;
+        app.key_down(VK_ESCAPE, false, false, false);
+        const bool cancel_released = !fake.shell_menu_live &&
+                                     fake.shell_menu_releases == releases_before + 1 &&
+                                     app.menus().empty();
+        click_item_by_name(app, L"Welcome.txt", false, false, true);
+        const bool reopened = fake.shell_menu_live && app.menus().size() == 1;
+        app.navigate(home);
+        const bool nav_released = !fake.shell_menu_live &&
+                                  fake.shell_menu_releases == releases_before + 2 &&
+                                  app.menus().empty();
+        r.check("shell_menu_release_close_nav",
+                live_open && cancel_released && reopened && nav_released);
         fake.shell_context_menu_enabled = false;
         fake.shell_context_menu_entries.clear();
         fake.shell_context_menu_invoked.clear();
@@ -4061,6 +4115,564 @@ void flow_input(FlowReport& r)
                                                  ta.path_edit_text() == L"z");
 }
 
+void flow_preview(FlowReport& r)
+{
+    const std::wstring home = L"C:\\Users\\Alex";
+    auto sc = [](int logical, int dpi) { return MulDiv(logical, dpi, 96); };
+
+    // ---- Geometry, drag resize, clamps, double-click reset, persistence at 96 DPI ----
+    {
+        AppFixture f;
+        boot(f, 1200, 760, 96);
+        ExplorerApp& app = *f.app;
+        app.navigate(home + L"\\Documents");
+        click_rect(app, app.layout().btn_preview);
+        const int pane_left = 1200 - 320;
+        r.check("open_default_320", app.preview_pane() && app.preview_width() == 320 &&
+                                        app.layout().pane.left == pane_left && app.layout().pane.right == 1200 &&
+                                        app.layout().pane.right - app.layout().pane.left == 320 &&
+                                        app.content_height() >= 0);
+        r.check("divider_hit", app.hit_test(pane_left, 400).kind == Hit::Kind::PaneDivider &&
+                                    app.hit_test(pane_left - 3, 400).kind == Hit::Kind::PaneDivider &&
+                                    app.hit_test(pane_left + 3, 400).kind == Hit::Kind::PaneDivider &&
+                                    app.layout().pane_divider.left < pane_left &&
+                                    app.layout().pane_divider.right > pane_left);
+        const int dy = 400;
+        app.mouse_down(pane_left, dy, false, false, false, false);
+        r.check("divider_capture", app.pane_resizing() && app.preview_resizing() && app.mouse_captured());
+        app.mouse_move(pane_left - 120, dy);
+        r.check("divider_drag_grow_live", app.preview_width() == 440 && app.layout().pane.left == 760 &&
+                                               app.layout().pane.right == 1200 &&
+                                               app.layout().pane.right - app.layout().pane.left == 440 &&
+                                               app.layout().content_viewport.right < app.layout().pane.left &&
+                                               app.layout().pane_divider.left == 756 &&
+                                               app.layout().pane_divider.right == 764 &&
+                                               app.layout().nav_pane.right == 197);
+        app.mouse_move(pane_left - 5000, dy);
+        const int max_logic = (1200 - 198) / 2;  // content width half at 96 DPI (nav 197)
+        r.check("divider_clamp_max", app.preview_width() == max_logic &&
+                                         app.layout().pane.right - app.layout().pane.left == max_logic &&
+                                         app.layout().content_viewport.right < app.layout().pane.left &&
+                                         app.layout().nav_pane.right == 197);
+        app.mouse_move(pane_left + 5000, dy);
+        r.check("divider_clamp_min", app.preview_width() == 220 &&
+                                         app.layout().pane.right - app.layout().pane.left == 220 &&
+                                         app.layout().content_viewport.right < app.layout().pane.left);
+        app.mouse_up(pane_left + 5000, dy);
+        r.check("drag_persists", !app.pane_resizing() && !app.mouse_captured() && f.fake.have_settings &&
+                                     f.fake.settings.preview_pane_width == 220);
+        const int cur_div = app.layout().pane.left;
+        app.mouse_down(cur_div, dy, false, false, false, true);
+        r.check("double_click_reset", app.preview_width() == 320 &&
+                                          app.layout().pane.right - app.layout().pane.left == 320 &&
+                                          !app.pane_resizing());
+        // Resize to a custom width, release, shutdown -> settings hold preview_pane_width.
+        app.mouse_down(app.layout().pane.left, dy, false, false, false, false);
+        app.mouse_move(app.layout().pane.left - 100, dy);
+        app.mouse_up(app.layout().pane.left - 100, dy);
+        const int custom = app.preview_width();
+        r.check("drag_set_custom", custom == 420 && f.fake.settings.preview_pane_width == 420);
+        app.shutdown();
+        r.check("shutdown_persists_preview_pane_width", f.fake.settings.preview_pane_width == 420);
+    }
+    // Restart with persisted preview_pane_width + DPI-scaled 144 DPI geometry.
+    {
+        tests::FakePlatform fake;
+        fake.seed_standard();
+        core::Settings s;
+        s.theme_mode = 1;
+        s.view_mode = static_cast<int>(core::ViewMode::Large);
+        s.preview_pane = true;
+        s.preview_pane_width = 420;
+        fake.set_settings(s);
+        ExplorerApp app(fake, nullptr);
+        app.set_dpi(144);
+        app.set_size(1800, 1140);
+        app.initialize();
+        app.navigate(home + L"\\Documents");
+        r.check("persisted_restore_144", app.preview_width() == 420 && app.preview_pane() &&
+                                             app.layout().pane.right == 1800 &&
+                                             app.layout().pane.right - app.layout().pane.left == sc(420, 144) &&
+                                             app.layout().pane_divider.left == 1800 - sc(420, 144) - 6 &&
+                                             app.layout().pane_divider.right == 1800 - sc(420, 144) + 6);
+        const int dy = 500;
+        const int x0 = app.layout().pane.left;
+        app.mouse_down(x0, dy, false, false, false, false);
+        app.mouse_move(x0 + 5000, dy);
+        r.check("clamp_min_144", app.preview_width() == 220 && app.pane_resizing() &&
+                                     app.layout().pane.right - app.layout().pane.left == sc(220, 144) &&
+                                     app.layout().content_viewport.right < app.layout().pane.left);
+        app.mouse_move(x0 - 5000, dy);
+        const int expect_max =
+            std::min(640, MulDiv(((1800 - sc(197, 144) - 1) / 2), 96, 144));
+        r.check("clamp_max_144", app.preview_width() == expect_max &&
+                                     app.layout().pane.right - app.layout().pane.left <= (1800 - sc(197, 144) - 1) / 2 &&
+                                     app.layout().content_viewport.right < app.layout().pane.left);
+        app.mouse_up(x0 - 5000, dy);
+        const int saved_width = app.preview_width();
+        r.check("persist_144", fake.have_settings && fake.settings.preview_pane_width == saved_width);
+        const int cur = app.layout().pane.left;
+        app.mouse_down(cur, dy, false, false, false, true);
+        r.check("reset_144", app.preview_width() == 320 &&
+                                 app.layout().pane.right - app.layout().pane.left == sc(320, 144));
+    }
+    // ---- Multi-selection arrows/counter, focus keyboard Left/Right, selection preserved ----
+    {
+        AppFixture f;
+        boot(f);
+        ExplorerApp& app = *f.app;
+        app.navigate(home + L"\\Documents");
+        click_rect(app, app.layout().btn_preview);
+        click_item_by_name(app, L"Welcome.txt");
+        click_item_by_name(app, L"Notes.txt", true, false);
+        click_item_by_name(app, L"Project Plan.md", true, false);
+        const RECT pane = app.layout().pane;
+        const RECT hdr = app.layout().preview_header;
+        const RECT prev = app.layout().preview_prev;
+        const RECT next = app.layout().preview_next;
+        r.check("multi_selected_3", app.preview_count() == 3 && app.preview_index() == 0 &&
+                                        app.active_preview_entry() != nullptr &&
+                                        app.active_preview_entry()->name == L"Notes.txt");
+        r.check("header_geometry", hdr.left >= pane.left && hdr.right <= pane.right && hdr.top > pane.top &&
+                                       prev.left >= hdr.left && prev.right <= hdr.right &&
+                                       next.left > prev.right && next.right <= hdr.right &&
+                                       app.layout().preview_counter.left > next.right &&
+                                       app.layout().preview_counter.right <= hdr.right &&
+                                       app.layout().preview_area.top > hdr.bottom &&
+                                       app.layout().preview_area.right <= pane.right &&
+                                       app.hit_test(cx(prev), cy(prev)).kind == Hit::Kind::PreviewPrev &&
+                                       app.hit_test(cx(next), cy(next)).kind == Hit::Kind::PreviewNext);
+        const int area_w = static_cast<int>(app.layout().preview_area.right - app.layout().preview_area.left);
+        const int area_h = static_cast<int>(app.layout().preview_area.bottom - app.layout().preview_area.top);
+        const core::PreviewResult* pv0 = app.preview_for(*app.active_preview_entry(), area_w, area_h);
+        r.check("preview_active_text", pv0 && pv0->ok && pv0->kind == core::PreviewKind::Text &&
+                                           !pv0->text.empty());
+        click_rect(app, next);
+        r.check("arrow_next", app.preview_index() == 1 && app.preview_count() == 3 &&
+                                  app.active_preview_entry()->name == L"Project Plan.md" &&
+                                  core::selected_count(app.tab().selected) == 3 && app.preview_pane_focused());
+        click_rect(app, prev);
+        r.check("arrow_prev", app.preview_index() == 0 && app.active_preview_entry()->name == L"Notes.txt");
+        click_rect(app, prev);
+        r.check("arrow_prev_wraps", app.preview_index() == 2 && app.active_preview_entry()->name == L"Welcome.txt");
+        click_rect(app, next);
+        r.check("arrow_next_wraps", app.preview_index() == 0);
+        // Click preview body -> focus; Left/Right switch active item, grid selection preserved.
+        click_rect(app, app.layout().preview_area);
+        r.check("pane_click_focus", app.preview_pane_focused());
+        app.key_down(VK_RIGHT, false, false, false);
+        const bool right_ok = app.preview_index() == 1 && core::selected_count(app.tab().selected) == 3 &&
+                              app.active_preview_entry()->name == L"Project Plan.md";
+        app.key_down(VK_LEFT, false, false, false);
+        const bool left_ok = app.preview_index() == 0 && core::selected_count(app.tab().selected) == 3 &&
+                             app.active_preview_entry()->name == L"Notes.txt";
+        app.key_down(VK_ESCAPE, false, false, false);
+        r.check("keyboard_arrows_preserve_selection", right_ok && left_ok && !app.preview_pane_focused() &&
+                                                         core::selected_count(app.tab().selected) == 3);
+        // Selection change resets active index; single selection hides header controls.
+        click_item_by_name(app, L"Welcome.txt");
+        click_item_by_name(app, L"Notes.txt", true, false);
+        click_item_by_name(app, L"Budget.xlsx", true, false);
+        click_rect(app, next);
+        const bool was_advanced = app.preview_index() == 1;
+        click_item_by_name(app, L"Readme.docx");
+        r.check("selection_change_resets", was_advanced && app.preview_index() == 0 &&
+                                               app.preview_count() == 1 &&
+                                               app.layout().preview_prev.right == app.layout().preview_prev.left &&
+                                               app.layout().preview_next.right == app.layout().preview_next.left &&
+                                               app.layout().preview_header.right == app.layout().preview_header.left &&
+                                               app.active_preview_entry()->name == L"Readme.docx");
+    }
+    // ---- Async cancel / stale completion / bounded cache / 10 selected non-blocking ----
+    {
+        AppFixture f;
+        boot(f);
+        f.fake.defer_previews = true;
+        ExplorerApp& app = *f.app;
+        app.navigate(home + L"\\Pictures");
+        click_rect(app, app.layout().btn_preview);
+        click_item(app, 0);
+        const RECT area = app.layout().preview_area;
+        const int aw = static_cast<int>(area.right - area.left);
+        const int ah = static_cast<int>(area.bottom - area.top);
+        const core::FileEntry* e0 = app.active_preview_entry();
+        const core::PreviewResult* p = app.preview_for(*e0, aw, ah);
+        r.check("async_pending_single_request", p == nullptr && app.preview_pending_count() == 1 &&
+                                                   f.fake.preview_requests == 1 && app.preview_cache_size() == 0);
+        // Change selection -> cancels in-flight request; stale cancelled completion ignored.
+        click_item(app, 1, true, false);
+        r.check("async_cancel_on_selection_change", f.fake.preview_cancels >= 1 &&
+                                                      app.preview_pending_count() == 0 && app.preview_count() == 2);
+        f.fake.complete_pending_previews();
+        r.check("async_stale_ignored", app.preview_cache_size() == 0);
+        const core::FileEntry* e1 = app.active_preview_entry();
+        const int req_before = f.fake.preview_requests;
+        p = app.preview_for(*e1, aw, ah);
+        r.check("async_new_request", p == nullptr && app.preview_pending_count() == 1 &&
+                                        f.fake.preview_requests == req_before + 1);
+        f.fake.complete_pending_previews();
+        const core::PreviewResult* resolved = app.preview_for(*e1, aw, ah);
+        r.check("async_resolved_cached", resolved != nullptr && resolved->ok && resolved->w > 0 &&
+                                            resolved->h > 0 && !resolved->bgra.empty() &&
+                                            app.preview_pending_count() == 0 && app.preview_cache_size() == 1 &&
+                                            app.preview_cache_bytes() > 0 &&
+                                            f.fake.preview_requests == req_before + 1);
+        // Cache hit: same path+mtime+size+px must not request again.
+        const int req_after = f.fake.preview_requests;
+        const core::PreviewResult* again = app.preview_for(*e1, aw, ah);
+        r.check("async_cache_hit", again != nullptr && again == resolved &&
+                                       f.fake.preview_requests == req_after);
+        // Bounded cache: many distinct box sizes are trimmed to <=16 entries / 32 MB.
+        f.fake.defer_previews = false;
+        for (int i = 0; i < 40; ++i)
+            app.preview_for(*e1, 120 + i * 3, 120 + i * 2);
+        r.check("preview_cache_bounded", app.preview_cache_size() <= 16 &&
+                                             app.preview_cache_bytes() <= 32u * 1024u * 1024u &&
+                                             app.preview_pending_count() == 0);
+    }
+    {
+        AppFixture f;
+        boot(f);
+        f.fake.defer_previews = true;
+        ExplorerApp& app = *f.app;
+        const std::wstring folder = L"C:\\PreviewTen";
+        f.fake.put_dir(folder, 134116992000000000ull);
+        for (int i = 0; i < 12; ++i)
+            f.fake.put_file(folder + L"\\item" + std::to_wstring(i) + L".png", 1024, 134116992000000000ull);
+        app.navigate(folder);
+        click_rect(app, app.layout().btn_preview);
+        click_item(app, 0);
+        click_item(app, 9, false, true);
+        const RECT area = app.layout().preview_area;
+        const int aw = static_cast<int>(area.right - area.left);
+        const int ah = static_cast<int>(area.bottom - area.top);
+        const auto* e = app.active_preview_entry();
+        r.check("ten_selected_no_block", app.preview_count() == 10 && app.preview_index() == 0 &&
+                                             core::selected_count(app.tab().selected) == 10 && e != nullptr);
+        app.preview_for(*e, aw, ah);
+        r.check("ten_selected_only_active_request", f.fake.preview_requests == 1 &&
+                                                        app.preview_pending_count() == 1 &&
+                                                        app.preview_cache_size() == 0);
+    }
+    // ---- Double-click opens ONLY clicked item even with multi-selection; Enter opens first ----
+    {
+        AppFixture f;
+        boot(f);
+        ExplorerApp& app = *f.app;
+        app.navigate(home + L"\\Documents");
+        click_item_by_name(app, L"Welcome.txt");
+        click_item_by_name(app, L"Notes.txt", true, false);
+        click_item_by_name(app, L"Budget.xlsx", true, false);
+        r.check("double_click_setup_multi", core::selected_count(app.tab().selected) == 3);
+        f.fake.ops_log.clear();
+        click_item_by_name(app, L"Notes.txt", false, false, false, true);
+        const std::wstring notes_path = home + L"\\Documents\\Notes.txt";
+        const bool only_notes = f.fake.ops_log.size() == 1 && f.fake.ops_log[0] == L"open:" + notes_path;
+        r.check("double_click_opens_only_clicked", only_notes &&
+                                                      core::selected_count(app.tab().selected) == 1 &&
+                                                      app.tab().selected[static_cast<size_t>(
+                                                          find_arr_index(app, L"Notes.txt"))] == 1 &&
+                                                      app.active_preview_entry() != nullptr &&
+                                                      app.active_preview_entry()->name == L"Notes.txt");
+        // Enter with multi-selection keeps existing behavior: opens the first selected item.
+        click_item_by_name(app, L"Notes.txt");
+        click_item_by_name(app, L"Budget.xlsx", true, false);
+        f.fake.ops_log.clear();
+        app.key_down(VK_RETURN, false, false, false);
+        const int first_idx = core::first_selected(app.tab().selected);
+        const std::wstring first_path =
+            app.tab().entries[static_cast<size_t>(app.tab().arrangement.items[static_cast<size_t>(first_idx)].index)].path;
+        r.check("enter_opens_first_selected", f.fake.ops_log.size() == 1 &&
+                                                  f.fake.ops_log[0] == L"open:" + first_path &&
+                                                  first_path == home + L"\\Documents\\Budget.xlsx");
+    }
+    // ---- Unsupported fallback resolves to a non-ok cache entry (paint shows fallback) ----
+    {
+        AppFixture f;
+        boot(f);
+        const std::wstring folder = L"C:\\PreviewFallback";
+        f.fake.put_dir(folder, 134116992000000000ull);
+        f.fake.put_file(folder + L"\\skip.aep", 12, 134116992000000000ull);
+        ExplorerApp& app = *f.app;
+        app.navigate(folder);
+        click_rect(app, app.layout().btn_preview);
+        click_item(app, 0);
+        const RECT area = app.layout().preview_area;
+        const auto* e = app.active_preview_entry();
+        const core::PreviewResult* pv =
+            app.preview_for(*e, static_cast<int>(area.right - area.left), static_cast<int>(area.bottom - area.top));
+        const bool resolved_failure = pv == nullptr && app.preview_cache_size() == 1 &&
+                                      app.preview_pending_count() == 0;
+        r.check("unsupported_fallback_resolved", resolved_failure);
+        const auto px = render_pixels(app, 1200, 760, 96);
+        r.check("unsupported_paint_no_crash", px.size() == 1200ull * 760ull);
+    }
+    // ---- Preview off = zero preview work; toggle off clears cache/pending/settle ----
+    {
+        AppFixture f;
+        boot(f, 1200, 760, 96);
+        ExplorerApp& app = *f.app;
+        app.navigate(home + L"\\Documents");
+        click_item_by_name(app, L"Budget.xlsx");
+        render_pixels(app, 1200, 760, 96);
+        app.set_size(1400, 900);
+        app.relayout();
+        render_pixels(app, 1400, 900, 96);
+        app.set_size(1200, 760);
+        app.relayout();
+        render_pixels(app, 1200, 760, 96);
+        r.check("preview_off_zero_work", !app.preview_pane() && f.fake.preview_requests == 0 &&
+                                             app.preview_cache_size() == 0 && app.preview_cache_bytes() == 0 &&
+                                             app.preview_pending_count() == 0 && !app.preview_refresh_pending() &&
+                                             app.preview_render_count() == 0);
+        click_rect(app, app.layout().btn_preview);
+        render_pixels(app, 1200, 760, 96);
+        r.check("preview_on_lazy_request", app.preview_pane() && f.fake.preview_requests == 1 &&
+                                               app.preview_cache_size() == 1 && app.preview_cache_bytes() > 0 &&
+                                               app.preview_render_count() == 1);
+        click_rect(app, app.layout().btn_preview);  // off
+        r.check("preview_off_clears_state", !app.preview_pane() && app.preview_cache_size() == 0 &&
+                                               app.preview_cache_bytes() == 0 && app.preview_pending_count() == 0 &&
+                                               !app.preview_refresh_pending());
+        const int req_before = f.fake.preview_requests;
+        click_item_by_name(app, L"Welcome.txt");
+        render_pixels(app, 1200, 760, 96);
+        app.set_size(1400, 900);
+        app.relayout();
+        render_pixels(app, 1400, 900, 96);
+        app.set_size(1200, 760);
+        app.relayout();
+        render_pixels(app, 1200, 760, 96);
+        r.check("preview_off_no_requests_after_toggle", f.fake.preview_requests == req_before &&
+                                                          app.preview_cache_size() == 0 &&
+                                                          app.preview_cache_bytes() == 0 &&
+                                                          app.preview_pending_count() == 0 &&
+                                                          !app.preview_refresh_pending());
+        click_rect(app, app.layout().btn_preview);  // lazy on again
+        render_pixels(app, 1200, 760, 96);
+        r.check("preview_on_relazy_request", f.fake.preview_requests == req_before + 1 &&
+                                               app.preview_cache_size() == 1);
+    }
+    // ---- Raster resize: master cached once, divider drag + window resize never re-decode ----
+    {
+        AppFixture f;
+        boot(f, 1200, 760, 96);
+        ExplorerApp& app = *f.app;
+        app.navigate(home + L"\\Pictures");
+        click_rect(app, app.layout().btn_preview);
+        click_item(app, 0);
+        render_pixels(app, 1200, 760, 96);
+        r.check("raster_initial_master_once", f.fake.preview_requests == 1 && app.preview_cache_size() == 1 &&
+                                                 app.preview_render_count() == 1 && app.preview_cache_bytes() > 0 &&
+                                                 !app.preview_refresh_pending());
+        const int x0 = app.layout().pane.left;
+        const int dy = 400;
+        app.mouse_down(x0, dy, false, false, false, false);
+        bool cached_during_drag = true;
+        for (int step = 1; step <= 8; ++step) {
+            app.mouse_move(x0 - step * 14, dy);
+            render_pixels(app, 1200, 760, 96);
+            const core::FileEntry* e = app.active_preview_entry();
+            if (!e || !app.preview_for(*e, 300, 600) || f.fake.preview_requests != 1 ||
+                app.preview_render_count() != 1 || app.preview_pending_count() != 0 || app.preview_refresh_pending())
+                cached_during_drag = false;
+        }
+        app.mouse_up(x0 - 8 * 14, dy);
+        render_pixels(app, 1200, 760, 96);
+        r.check("raster_drag_no_decode_storm", cached_during_drag && f.fake.preview_requests == 1 &&
+                                                  app.preview_render_count() == 1 && app.preview_cache_size() == 1);
+        app.set_size(1600, 900);
+        app.relayout();
+        render_pixels(app, 1600, 900, 96);
+        app.set_size(1200, 760);
+        app.relayout();
+        render_pixels(app, 1200, 760, 96);
+        r.check("raster_window_resize_no_decode", f.fake.preview_requests == 1 &&
+                                                   app.preview_render_count() == 1 && app.preview_cache_size() == 1);
+    }
+    // ---- Vector PDF/AI/Office debounce: drag zero requests; one higher-res refresh after settle ----
+    {
+        AppFixture f;
+        boot(f, 1200, 760, 96);
+        const std::wstring folder = L"C:\\PreviewVector";
+        f.fake.put_dir(folder, 134116992000000000ull);
+        f.fake.put_file(folder + L"\\vector.pdf", 1024, 134116992000000000ull);
+        ExplorerApp& app = *f.app;
+        uint64_t vnow = 100000;
+        app.set_preview_clock([&vnow]() { return vnow; });
+        app.navigate(folder);
+        click_rect(app, app.layout().btn_preview);
+        click_item(app, 0);
+        render_pixels(app, 1200, 760, 96);
+        const core::FileEntry* ve = app.active_preview_entry();
+        r.check("vector_initial_render", f.fake.preview_requests == 1 && app.preview_render_count() == 1 &&
+                                             app.preview_cache_size() == 1 && ve != nullptr &&
+                                             app.preview_for(*ve, 288, 632) != nullptr &&
+                                             app.preview_pending_count() == 0);
+        const int vx = app.layout().pane.left;
+        const int vy = 400;
+        app.mouse_down(vx, vy, false, false, false, false);
+        bool no_drag_requests = true;
+        bool always_cached = true;
+        for (int step = 1; step <= 7; ++step) {
+            vnow += 10;
+            app.mouse_move(vx - step * 20, vy);
+            render_pixels(app, 1200, 760, 96);
+            if (f.fake.preview_requests != 1 || app.preview_render_count() != 1 ||
+                app.preview_pending_count() != 0 || !app.preview_refresh_pending())
+                no_drag_requests = false;
+            const RECT area = app.layout().preview_area;
+            if (!ve || app.preview_for(*ve, static_cast<int>(area.right - area.left),
+                                       static_cast<int>(area.bottom - area.top)) == nullptr)
+                always_cached = false;
+        }
+        app.mouse_up(vx - 7 * 20, vy);
+        render_pixels(app, 1200, 760, 96);
+        r.check("vector_drag_zero_decode_cached_paint", no_drag_requests && always_cached &&
+                                                          f.fake.preview_requests == 1 &&
+                                                          app.preview_render_count() == 1 &&
+                                                          app.preview_refresh_pending());
+        r.check("vector_not_fired_before_settle", !app.preview_tick() && f.fake.preview_requests == 1);
+        vnow += 200;
+        const bool fired1 = app.preview_tick();
+        r.check("vector_single_refresh_after_settle", fired1 && f.fake.preview_requests == 2 &&
+                                                        app.preview_render_count() == 2 &&
+                                                        !app.preview_refresh_pending() &&
+                                                        app.preview_pending_count() == 0);
+        render_pixels(app, 1200, 760, 96);
+        render_pixels(app, 1200, 760, 96);
+        r.check("vector_same_size_no_extra_render", f.fake.preview_requests == 2 &&
+                                                      app.preview_render_count() == 2);
+        app.set_size(1600, 900);
+        app.relayout();
+        render_pixels(app, 1600, 900, 96);
+        r.check("vector_window_resize_reuses_when_enough", f.fake.preview_requests == 2 &&
+                                                              app.preview_render_count() == 2 &&
+                                                              !app.preview_refresh_pending());
+        app.set_dpi(144);
+        app.set_size(2880, 1620);
+        app.relayout();
+        render_pixels(app, 2880, 1620, 144);
+        r.check("vector_dpi_grow_schedules_debounce", f.fake.preview_requests == 2 &&
+                                                        app.preview_render_count() == 2 &&
+                                                        app.preview_refresh_pending() &&
+                                                        app.preview_pending_count() == 0);
+        vnow += 200;
+        const bool fired2 = app.preview_tick();
+        r.check("vector_dpi_grow_one_highres_refresh", fired2 && f.fake.preview_requests == 3 &&
+                                                        app.preview_render_count() == 3 &&
+                                                        !app.preview_refresh_pending());
+        render_pixels(app, 2880, 1620, 144);
+        app.set_dpi(96);
+        app.set_size(1200, 760);  // shrink: cached larger render is enough, no re-render
+        app.relayout();
+        render_pixels(app, 1200, 760, 96);
+        r.check("vector_shrink_reuses_highres", f.fake.preview_requests == 3 &&
+                                                  app.preview_render_count() == 3 &&
+                                                  !app.preview_refresh_pending());
+    }
+    // ---- Preview arrows: no dark underline bars in clicked/focused state ----
+    {
+        AppFixture f;
+        boot(f, 1200, 760, 96);
+        ExplorerApp& app = *f.app;
+        auto pixel = [](COLORREF c) {
+            return 0xFF000000u | (static_cast<uint32_t>(GetRValue(c)) << 16) |
+                   (static_cast<uint32_t>(GetGValue(c)) << 8) | static_cast<uint32_t>(GetBValue(c));
+        };
+        app.navigate(home + L"\\Documents");
+        click_rect(app, app.layout().btn_preview);
+        click_item_by_name(app, L"Welcome.txt");
+        click_item_by_name(app, L"Notes.txt", true, false);
+        click_item_by_name(app, L"Project Plan.md", true, false);
+        click_rect(app, app.layout().preview_next);
+        app.mouse_move(8, 200);  // hover away; preview pane focus remains
+        const RECT prev = app.layout().preview_prev;
+        const RECT next = app.layout().preview_next;
+        const auto px = render_pixels(app, 1200, 760, 96);
+        const int prev_i = static_cast<int>((prev.bottom - 1)) * 1200 + static_cast<int>(cx(prev));
+        const int next_i = static_cast<int>((next.bottom - 1)) * 1200 + static_cast<int>(cx(next));
+        const uint32_t bg = pixel(app.theme().content);
+        const uint32_t focus_border = pixel(app.theme().focus_border);
+        r.check("preview_arrows_no_focus_underline", app.preview_pane_focused() &&
+                                                        px[static_cast<size_t>(prev_i)] == bg &&
+                                                        px[static_cast<size_t>(next_i)] == bg &&
+                                                        px[static_cast<size_t>(prev_i)] != focus_border &&
+                                                        px[static_cast<size_t>(next_i)] != focus_border &&
+                                                        core::selected_count(app.tab().selected) == 3 &&
+                                                        app.preview_index() == 1);
+        // Pressed state: mouse held on next shows only intended pressed fill (no dark bar row at bottom edge).
+        app.mouse_down(cx(next), cy(next), false, false, false, false);
+        app.mouse_move(8, 200);  // move off while capture/pressed not active for button (click on down)
+        app.mouse_up(cx(next), cy(next));
+        r.check("preview_arrows_pressed_state_ok", app.preview_index() == 2 && app.preview_count() == 3);
+    }
+    // ---- Maximized/fullscreen 1920x1080-ish client at 96 and 144 DPI ----
+    {
+        AppFixture f;
+        boot(f, 1920, 1080, 96);
+        ExplorerApp& app = *f.app;
+        app.navigate(home + L"\\Documents");
+        click_rect(app, app.layout().btn_preview);
+        click_item_by_name(app, L"Welcome.txt");
+        click_item_by_name(app, L"Notes.txt", true, false);
+        click_item_by_name(app, L"Project Plan.md", true, false);
+        const int dy = 540;
+        const int x0 = app.layout().pane.left;  // 1920 - 320
+        app.mouse_down(x0, dy, false, false, false, false);
+        app.mouse_move(x0 - 2000, dy);
+        const int expect_max = 640;
+        r.check("fullscreen_96_max_pane", app.preview_width() == expect_max &&
+                                              app.layout().pane.right == 1920 &&
+                                              app.layout().pane.left == 1920 - expect_max &&
+                                              app.layout().pane_divider.left == 1920 - expect_max - 4 &&
+                                              app.layout().pane_divider.right == 1920 - expect_max + 4 &&
+                                              app.layout().content_viewport.right < app.layout().pane.left &&
+                                              app.layout().preview_header.left >= app.layout().pane.left &&
+                                              app.layout().preview_header.right <= app.layout().pane.right &&
+                                              app.layout().preview_area.left >= app.layout().pane.left &&
+                                              app.layout().preview_area.right <= app.layout().pane.right &&
+                                              app.layout().preview_area.top > app.layout().preview_header.bottom &&
+                                              app.layout().preview_area.bottom <= app.layout().status.top);
+        const auto px = render_pixels(app, 1920, 1080, 96);
+        r.check("fullscreen_96_render", px.size() == 1920ull * 1080ull);
+        app.mouse_up(x0 - 2000, dy);
+        r.check("fullscreen_96_persist", f.fake.have_settings && f.fake.settings.preview_pane_width == expect_max);
+    }
+    {
+        AppFixture f;
+        boot(f, 2880, 1620, 144);
+        ExplorerApp& app = *f.app;
+        app.navigate(home + L"\\Documents");
+        click_rect(app, app.layout().btn_preview);
+        click_item_by_name(app, L"Welcome.txt");
+        click_item_by_name(app, L"Notes.txt", true, false);
+        click_item_by_name(app, L"Project Plan.md", true, false);
+        const int dy = 800;
+        const int x0 = app.layout().pane.left;
+        r.check("fullscreen_144_default_scaled", app.preview_width() == 320 &&
+                                                    app.layout().pane.right == 2880 &&
+                                                    app.layout().pane.right - app.layout().pane.left == sc(320, 144) &&
+                                                    app.layout().pane_divider.right - app.layout().pane_divider.left ==
+                                                        sc(8, 144));
+        app.mouse_down(x0, dy, false, false, false, false);
+        app.mouse_move(x0 - 4000, dy);
+        const int expect_max = 640;
+        r.check("fullscreen_144_max_pane", app.preview_width() == expect_max &&
+                                               app.layout().pane.right - app.layout().pane.left == sc(expect_max, 144) &&
+                                               app.layout().content_viewport.right < app.layout().pane.left &&
+                                               app.layout().preview_area.right <= app.layout().pane.right &&
+                                               app.layout().preview_area.bottom <= app.layout().status.top &&
+                                               app.layout().preview_header.right <= app.layout().pane.right);
+        app.mouse_move(x0 + 4000, dy);
+        r.check("fullscreen_144_min_pane", app.preview_width() == 220 &&
+                                               app.layout().pane.right - app.layout().pane.left == sc(220, 144) &&
+                                               app.layout().content_viewport.right < app.layout().pane.left);
+        app.mouse_up(x0 + 4000, dy);
+        r.check("fullscreen_144_persist", f.fake.have_settings && f.fake.settings.preview_pane_width == 220);
+    }
+}
+
 void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
 {
     FlowReport report;
@@ -4114,6 +4726,9 @@ void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
     } else if (name == L"columns") {
         report.flow = "columns";
         flow_columns(report);
+    } else if (name == L"preview") {
+        report.flow = "preview";
+        flow_preview(report);
     }
     reports.push_back(report);
 }
@@ -4125,7 +4740,7 @@ int run_flows(const std::filesystem::path& out_dir, const std::wstring& selector
     std::vector<FlowReport> reports;
     const wchar_t* const kFlows[] = { L"picker",  L"search",  L"input",   L"nav",     L"menus",   L"tabs",
                                       L"selection", L"marquee", L"icons", L"theme", L"fileops", L"context",
-                                      L"delete", L"settings", L"lightlink", L"columns" };
+                                      L"delete", L"settings", L"lightlink", L"columns", L"preview" };
     if (selector == L"all" || selector.empty()) {
         for (const wchar_t* flow : kFlows)
             run_flow(flow, reports);

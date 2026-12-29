@@ -43,6 +43,7 @@ private:
     void sync_resolution_scale(int monitor_dpi, const RECT* suggested);
     void sync_window_state();
     void sync_animation_timer();
+    void sync_preview_timer();
     void sync_caret_timer();
     void paint(HDC hdc);
     void apply_theme();
@@ -71,6 +72,7 @@ private:
     uint64_t open_fade_start_ = 0;
     UINT_PTR coalesce_timer_ = 0;
     UINT_PTR caret_timer_ = 0;
+    UINT_PTR preview_timer_ = 0;
     uint64_t last_async_paint_ms_ = 0;
     uint64_t close_fade_start_ = 0;
     bool closing_ = false;

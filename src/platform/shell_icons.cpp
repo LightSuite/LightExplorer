@@ -18,8 +18,8 @@ namespace platform {
 namespace {
 
 constexpr size_t kIconCacheCap = 1024;
-constexpr size_t kExtIconByteBudget = 4u * 1024u * 1024u;
-constexpr size_t kPathIconByteBudget = 8u * 1024u * 1024u;
+constexpr size_t kExtIconByteBudget = 2u * 1024u * 1024u;
+constexpr size_t kPathIconByteBudget = 4u * 1024u * 1024u;
 constexpr size_t kFailedCap = 2048;
 
 // UI-thread-only bounded LRU cache (map nodes stay valid across inserts/evictions), capped by

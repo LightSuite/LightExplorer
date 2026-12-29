@@ -144,7 +144,8 @@ struct Settings {
     bool preview_pane = false;
     bool show_in_taskbar = true;
     int nav_pane_width = 197;  // resizable navigation pane (160..420 logical px)
-    int pane_width = 275;
+    int pane_width = 275;       // details pane width (220..640 logical px)
+    int preview_pane_width = 320;  // resizable preview pane width (220..640 logical px)
     int theme_mode = 0;  // 0 system, 1 light, 2 dark
     std::vector<std::wstring> tabs;
     int active_tab = 0;
@@ -182,6 +183,10 @@ bool icon_path_based(const FileEntry& entry);
 std::wstring path_icon_cache_key(const std::wstring& path, uint64_t mtime, int px);
 std::wstring ext_icon_cache_key(const std::wstring& name, int px);
 std::wstring thumb_cache_key(const std::wstring& path, uint64_t mtime, int px);
+// Preview cache identity is source-only (path + mtime + size): raster/PSD/EPS/composite/Office
+// and archive listings are decoded/parsed once at master resolution and scaled/laid out on
+// paint; vector PDF/AI refresh is debounced by the app rather than keyed by pane pixels.
+std::wstring preview_cache_key(const std::wstring& path, uint64_t mtime, uint64_t size);
 std::wstring display_name(const std::wstring& name, bool is_dir, bool show_extensions);
 bool is_image_file(const std::wstring& name);
 bool is_audio_file(const std::wstring& name);

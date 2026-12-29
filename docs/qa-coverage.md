@@ -1,7 +1,26 @@
 # LightExplorer — QA Coverage
 
 Reference map of automated checks. `PASS` means the check ran and passed in
-`build\LightExplorer-tests.exe` or `build\LightExplorerRender.exe` (2026-12-29, v0.1.14 Lote 1:
+`build\LightExplorer-tests.exe`, `build\LightExplorerRender.exe` or the real-fixture
+`build\LightExplorerPreview.exe` harness (2026-12-29, v0.1.32: preview-off zero preview
+work/cache/tokens/settle/timers + lazy on, source-only preview cache key path+mtime+size,
+raster master 1280 decode once + paint-time bilinear fit (no re-decode on divider drag/window
+resize), debounced 180ms vector PDF/AI/Office re-render (host timer, cancel superseded),
+native OOXML Office preview docx/xlsx/pptx via pure ZIP+DEFLATE+XML (`core/zip_reader.*`,
+`core/ooxml.*`) + GDI+ render at target size, legacy Office/ODF shell fallback, ZIP archive
+listing preview `.zip/.zipx/.cbz`/ZIP signature from central directory only (no extraction,
+nested indented rows/glyph/size/ellipsis/encrypted/empty/corrupt/`… +N more`, ZIP64, UTF8),
+arrow header underline removed in all states (focused chevron accent only), 57-fixture matrix
+41/41 required 14/14 corrupt 2/2 optional 89 captures + `COST_PROBE` memory/CPU numbers;
+v0.1.31: multi-file preview pane
+carousel `‹ › N / M`, resizable preview pane `preview_pane_width` 220..640 logical clamped to
+half content, double-click reset 320, double-click grid opens only clicked item, async preview
+decode/cancel/cache (16 entries / 32 MB LRU keyed path+mtime+size+maxWxH), WIC/shell images +
+TGA/ICO fallback, Windows.Data.Pdf raw COM/WinRT first page for PDF/AI-as-PDF, PSD/PSB merged
+composite raw/RLE + 1036/1033 thumbnail fallback, EPS DOS TIFF/EPSI hex, INDD/INDT XMP
+best-effort, MP3 ID3 APIC/tags + shell audio/video/office, text/code/MD/CSV/JSON/XML/INI/log;
+`LightExplorerPreview.exe` 42-fixture matrix 30/30 required, 10/10 corrupt, 2/2 optional,
+59 capture PNGs inspected under `build\qa\preview\`; v0.1.14 Lote 1:
 command-bar flyouts 32 px rows/14 px text/8 px radius/full-width separators, item + header
 select-all checkboxes share 14x14 paint/hit rect (`checkbox_rect_14px`, `checkbox_paint_hit_match`,
 `header_select_all_toggles`), sidebar shell icons via IconProvider with vector fallback + neutral
@@ -24,7 +43,22 @@ v0.1.10 native IFileOperation delete dialog, Explorer `- Copy` collision names, 
 context menu metrics, submenu flip/clamp/scroll/keyboard anchoring, shell type names, native
 error task dialog, Fluent toolbar glyphs).
 
-## Pure core + FakePlatform (`build\LightExplorer-tests.exe`, marker `TEST_OK 241 checks`)
+## Pure core + FakePlatform (`build\LightExplorer-tests.exe`, marker `TEST_OK 290 checks`)
+- ZIP/OOXML core (0.1.32): standalone raw DEFLATE inflate (`zip.inflate_raw_deflate` "hello"),
+  central-directory listing 4 entries dir/encrypted/UTF8 name (`zip.central_listing`), stored
+  extract + encrypted/missing rejected (`zip.extract_stored_encrypted_reject`), UTF8 decode
+  (`zip.utf8_names`), corrupt/truncated rejected (`zip.corrupt_truncated_rejected`), ZIP64
+  EOCD+extra entry extraction (`zip.zip64_eocd_extra`), OOXML parsers on in-memory stored
+  packages (`zip.ooxml_docx_parse` heading+paragraph+table+entity, `zip.ooxml_xlsx_parse`
+  workbook/rels/sharedStrings/cols/cells, `zip.ooxml_pptx_parse` sldSz/rels/shape fill/text).
+- Preview parsers/settings (0.1.31 + 0.1.32 key): base64/data-URI, `%PDF-` detection, source
+  preview cache key path+mtime+size (`preview.cache_key_path_mtime_size`), hand-built PSD/PSB bytes
+  (`preview.psd_thumbnail_1036`, `psd_thumbnail_1033_legacy`, `psd_composite_raw`,
+  `psd_composite_rle`, `psb_thumbnail_and_rle4_composite`, `psd_corrupt_truncated`,
+  `psd_huge_rejected`), DOS EPS TIFF + corrupt length (`eps_dos_tiff`, `eps_corrupt_tiff`),
+  EPSI hex->BMP + truncated (`epsi_hex_to_bmp`, `epsi_truncated`), XMP data-URI base64/invalid
+  (`xmp_data_uri_base64`, `xmp_invalid_base64`), embedded JPEG scan, ID3 APIC + summary tags +
+  truncated, `preview_pane_width` roundtrip/clamps 220/640.
 - Identity and DEV fail-closed validation (production/DEV identity, exe-name DEV, isolated data
   dir valid/invalid cases).
 - Path/type helpers (incl. `is_audio_file`, `is_archive_file`), formatting (size, capacity,
@@ -45,6 +79,15 @@ error task dialog, Fluent toolbar glyphs).
   (ON).lnk` -> `--explorer-on`, `LightExplorer (OFF).lnk` -> `--explorer-off`, empty args for
   main) + Desktop `LightExplorer.lnk`; the same list drives setup creation and uninstall
   cleanup.
+- Shell context-menu helper transport (`core/shell_menu_protocol`): enumerate/invoke request
+  round-trip, owner hwnd/paths/folder, bounded nested entry tree with icons/shortcut/flags/
+  radio/submenus, invalid request type, truncated/trailing blob and mismatched icon pixel
+  count rejected fail-closed (`shellmenu.request_roundtrip`, `request_bad_type`,
+  `entries_roundtrip`, `entries_reject_truncated_trailing`, `entries_reject_bad_icon`).
+- Taskbar pin identity decision (`core/taskbar_pin_uses_explicit_aumid`): legacy Taskband
+  Favorites cache with pin entry but no explicit `Light.LightExplorer` -> implicit mode;
+  explicit cached pin, absent blob, or no pinned shortcut -> explicit AUMID mode
+  (`taskbar_pin.identity_mode`, case-insensitive UTF-16 scan).
 - Update helpers (`core/update`): version compare (`v0.2.0` > `0.1.9`, equal, older), GitHub
   `releases/latest` JSON parse (setup `.exe` preferred + `.sha256` sidecar, portable win64
   `.zip` + `.sha256` fallback), untrusted host/repo URL rejection, 64-hex sidecar extraction
@@ -64,7 +107,56 @@ error task dialog, Fluent toolbar glyphs).
   on/off, sync enum, 4:3 thumbnails, archive logs (compress/extract, new window, folder
   options, add network location).
 
-## Windowless harness flows (`--flows build\qa\flows`, `FLOWS_DONE flows=13 checks=344 failures=0`)
+## Windowless harness flows (`--flows build\qa\flows`, `FLOWS_DONE flows=17 checks=504 failures=0`)
+- 0.1.32 `preview` additions (65 checks total): `preview_off_zero_work` (select/paint/window
+  resize with Preview off -> requests 0, cache 0/bytes 0, pending 0, render count 0),
+  `preview_on_lazy_request`/`preview_off_clears_state`/`preview_off_no_requests_after_toggle`/
+  `preview_on_relazy_request`; raster `raster_initial_master_once`, `raster_drag_no_decode_storm`
+  (8 divider moves + paint each -> request/render count stays 1, cached paint always available),
+  `raster_window_resize_no_decode`; vector PDF debounce `vector_initial_render`,
+  `vector_drag_zero_decode_cached_paint` (7 moves -> requests 1, settle pending, cached image),
+  `vector_not_fired_before_settle`, `vector_single_refresh_after_settle` (count 2),
+  `vector_same_size_no_extra_render`, `vector_window_resize_reuses_when_enough`,
+  `vector_dpi_grow_schedules_debounce` (144 DPI 2880x1620 pane growth -> settle pending, no
+  request yet), `vector_dpi_grow_one_highres_refresh` (count 3), `vector_shrink_reuses_highres`;
+  arrows `preview_arrows_no_focus_underline` (clicked+focus, hover moved away: pixel rows below
+  both chevrons == pane background, not focus border, selection/index preserved) +
+  `preview_arrows_pressed_state_ok`.
+- 0.1.31 `preview` (65 checks): resizable preview divider hit/drag grow-shrink/clamp min 220
+  and content-half max/double-click reset 320/persist `preview_pane_width` at 96 DPI, persisted
+  restore and DPI-scaled 144 geometry/clamps; multi-selection 3 files header
+  `preview_header/prev/next/counter/area` geometry/hit, active index arrows/wrap, click-body
+  focus + keyboard Left/Right preserve grid selection, selection change resets/hides header;
+  async deferred preview pending/cancel on selection change/stale completion ignored/resolve
+  cache hit/bounded cache <=16 entries & <=32 MB; 10 selected files only request active item;
+  double-click Notes with 3 selected opens only `open:...Notes.txt` + collapses selection,
+  Enter with multi-selection opens first selected; unsupported `.aep` resolves failure cache +
+  paints no-crash; maximized 1920x1080@96 and 2880x1620@144 geometry/render/persist checks
+  (max pane 640, min 220 scaled, content viewport no overlap, header/area inside pane, pixel
+  render size, persisted preview_pane_width).
+- Real-fixture preview harness (dev-only, `build\LightExplorerPreview.exe --fixtures
+  build\qa\preview-fixtures --out build\qa\preview`): generates fixtures with
+  `python scripts\make-preview-fixtures.py` (57 rows: 41 required, 14 corrupt/unsupported,
+  2 optional); per-file kind/ok/dims/aspect/ms/sample-colour assertions + 900x1300 large decode
+  sharpness checks + PNG/Office non-blank checks + Office/ZIP content assertions + 89 rendered
+  preview-pane PNGs under `build\qa\preview\` at 1600x900 (pane 480), sidebar 275 and maximized
+  1920x1080@96 / 2880x1620@144 (pane 600); matrix `required=41/41 corrupt=14/14 optional=2/2
+  captures=89 capture_fails=0` (`PREVIEW_OK`). Covered: PNG/JPG/GIF/BMP/WEBP/TIFF/TGA/ICO,
+  wide/tall/tiny letterbox, PDF + AI-as-PDF, AI XMP, PSD raw/RLE high-res, PSB RLE4, PSD legacy
+  1033/thumb-only, EPS TIFF + EPSI hex, INDD/INDT XMP, TXT/MD/CSV/JSON/XML/INI/LOG, MP3 ID3
+  art+tags (`sample_art.mp3 artwork`), WAV fallback no-art, Office native docx/xlsx/pptx + 3
+  corrupt, ZIP sample/cbz/zipx/unicode_long/many(140)/encrypted/empty/zip64 + corrupt_zip,
+  corrupt/truncated/huge/empty/skip fixtures. `COST_PROBE`: preview_off ws=21.0MiB priv=14.0MiB
+  cpu=62ms requests=0 cache=0/0 pending=0; preview_on ws=76.1MiB priv=50.1MiB cpu=296ms
+  requests=6 cache=6 bytes=5,477,682; preview_off_after requests_delta=0 cache=0 bytes=0
+  pending=0 (ws=70.9MiB priv=44.9MiB, OS heap retains freed pages). Installed-Office shell probe:
+  IShellItemImageFactory returns docx 99x128 and pptx 128x96, xlsx none on this PC (native OOXML
+  used for higher-res docx/xlsx/pptx). Unverified on this machine: Adobe shell handlers and
+  real INDD on an Adobe-installed PC (INDD path is XMP/embedded-JPEG best effort; PSD/PSB ZIP
+  composite and CMYK/16-bit fall back to embedded thumbnail/shell); legacy .doc/.xls/.ppt/ODF
+  shell path lacks valid legacy fixtures; docx embedded images/pptx charts/SmartArt/media not
+  rendered natively; ZIP listing caps at 128 MB file size and 200 displayed entries (summary
+  counts captured up to 2048 entries); encrypted entries are listed only.
 - 0.1.14 caption checks (`theme`): `caption_rects_46x32`, `caption_flush_top_right` (y=0..32,
   close.right == width, max/min flush side-by-side, same top/bottom), `caption_hit_rects`
   (including top edge pixels); `caption_hover_{light,dark}_{96,144}` render-pixel checks:
@@ -94,8 +186,9 @@ error task dialog, Fluent toolbar glyphs).
   folder... | Paste, extensions | Give access to | New | Properties after our View/Sort/Group/
   Refresh prefix, 239 width, submenu invoke), `shell_menu_submenu_disabled_invoke` (hover opens
   submenu, disabled click ignored, enabled leaf invokes shell id 11 once), `shell_menu_leaf_invoke`
-  (root leaf invokes id 7), `dev_shell_fallback_builtin` (DEV/failed enumeration uses built-in
-  items with no shell verb and no invoke).
+  (root leaf invokes id 7), `shell_menu_release_close_nav` (live shell session released on
+  Escape/cancel and folder navigation), `dev_shell_fallback_builtin` (DEV/failed enumeration
+  uses built-in items with no shell verb and no invoke).
 - 0.1.13 delete flow rewrite (`delete` 7 checks; `fileops` delete checks):
   `delete_no_custom_overlay_state` (no in-app overlay/state), `delete_recycle_direct`
   (1 platform `delete_items`, item recycled, notice, undo), `delete_native_cancel_seam`
@@ -203,6 +296,14 @@ error task dialog, Fluent toolbar glyphs).
 ## Renders (`--render build\qa\renders ...`)
 - Primary light-96: `thispc`, `folder`, `view_menu`, `sort_menu`, `pictures_preview`,
   `new_menu` — `RENDER_OK images=6`.
+- 0.1.31/0.1.32 preview extras: `preview_multi` (Documents 3 selected, `‹ › 2 / 3` header +
+  Notes text preview), `preview_resized` (Pictures, pane dragged to 420, Beach image centered),
+  `preview_clicked` (clicked focused › with hover moved away; only accent chevrons, no underline
+  bars) inspected light-96 and `preview_clicked@dark-144` + `preview_multi@dark-144`, plus
+  `pictures_preview` light-96 re-inspected; harness captures `pane_*` / `sidebar_*` /
+  `large_*` for Office `sample_docx/xlsx/pptx` and ZIP `sample_zip/many_zip/...` inspected
+  (readable document/table/slide, ZIP summary/tree rows/ellipsis/encrypted/empty/+N more,
+  large 144 DPI crisp).
 - `all` matrix: 24 PNGs (light/dark x 96/144) — `RENDER_OK images=24`.
 - Extras: `details`, `details_group`, `group_grid`, `context` (richer Win11 file menu),
   `context_bg` (empty-background Win11 context menu), `more_menu`,
@@ -313,11 +414,17 @@ error task dialog, Fluent toolbar glyphs).
   command dispatch.
 - Real-window DWM minimize/maximize/restore animation, close alpha fade and hover cursor
   (`IDC_SIZEWE`) were not captured from a live DEV window; verified by code + build only.
-- Live real-shell `IContextMenu` enumeration/invoke (QueryContextMenu bounded tree, submenu
-  `MFT_*` items, HBITMAP icon conversion, third-party shell extensions like WinRAR/7-Zip/VS
-  Code) was not executed against the real shell in this pass: the harness uses the
-  FakePlatform fake-list seam + DEV wall. Code is STA COM on the UI thread, bounds items/depth,
-  releases interfaces on all paths, falls back to built-in items, and refuses in DEV.
+- Live real-shell `IContextMenu` is exercised in production probes (v0.1.29/v0.1.30 on
+  F:\SoulseekQt\complete, right-click + hover + invoke), not in the windowless harness which
+  uses the FakePlatform seam + DEV wall. Since 0.1.30 the real COM session runs in the hidden
+  `--shell-menu-host` helper process (bounded tree serialized over pipes, helper killed on
+  close/cancel/nav, fail-open built-in fallback, DEV blocked); probe confirmed main process
+  stays at baseline modules/threads/handles and real InvokeCommand dialog ran in the helper.
+  Automated coverage is the pure protocol round-trip/rejection tests + fake seam flows.
+- Pinned taskbar identity grouping is verified live on the user's legacy pin (single icon,
+  click minimizes/restores); automated coverage is the pure Taskband cache decision test,
+  setup shortcut writing has no harness (manual property inspection). Jump-list tasks in
+  implicit-identity mode (no SetAppID) were not visually inspected.
 - Live GitHub update check/download/install (WinHTTP GET releases/latest, `%TEMP%\LightExplorer-update`,
   BCrypt SHA-256 sidecar verification, silent setup `--wait-pid ... --relaunch`, portable zip
   tar fallback) was not executed against the real network in this pass; pure parsing/

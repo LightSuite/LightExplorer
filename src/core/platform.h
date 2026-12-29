@@ -36,6 +36,57 @@ struct ThumbResult {
     bool cancelled = false;
 };
 
+// Preview pane decode result (images/documents/audio art), decoded to fit the pane box.
+enum class PreviewKind {
+    None = 0,
+    Image,
+    Text,
+    Audio,
+    Video,
+    Pdf,
+    Office,
+    Archive,
+    Document,  // Adobe formats (PSD/PSB/AI/EPS/INDD) decoded from embedded/native previews
+    Unsupported,
+};
+
+struct ArchiveEntry {
+    std::wstring name;
+    uint64_t uncompressed = 0;
+    uint64_t compressed = 0;
+    bool is_dir = false;
+    bool encrypted = false;
+};
+
+struct PreviewResult {
+    std::wstring path;
+    PreviewKind kind = PreviewKind::None;
+    std::wstring format;  // short format label ("PSD", "PDF", "DOCX", "ZIP", ...) when known
+    int max_w = 0;
+    int max_h = 0;
+    int w = 0;
+    int h = 0;
+    std::vector<uint32_t> bgra;  // premultiplied BGRA, stride = w
+    std::wstring text;           // text previews / extracted Office text / archive error message
+    bool ok = false;
+    bool cancelled = false;
+    // Vector-layout sources (PDF/AI-as-PDF/native Office) are rendered at the requested target
+    // box; the app debounces re-render when the pane grows past the current render resolution.
+    bool vector_source = false;
+    int target_w = 0;
+    int target_h = 0;
+    std::wstring message;  // clear fallback/empty message (archive empty/corrupt, etc.)
+    // ZIP archive listing (central directory only; never extracted).
+    std::vector<ArchiveEntry> archive_entries;
+    size_t archive_total = 0;
+    size_t archive_files = 0;
+    size_t archive_dirs = 0;
+    uint64_t archive_uncompressed = 0;
+    uint64_t archive_compressed = 0;
+    bool archive_truncated = false;
+    bool archive_has_encrypted = false;
+};
+
 // One asynchronous recursive search batch. The platform enumerates a folder once into an
 // in-memory cached index (reparse points skipped, hidden entries skipped unless enabled), then
 // filters/sorts incrementally on a worker and streams batches; stale queries are cancelled by
@@ -135,6 +186,12 @@ public:
     virtual std::shared_ptr<CancelToken> request_thumb(const std::wstring& path, int px,
                                                        std::function<void(ThumbResult)> done) = 0;
     virtual void cancel_thumb(const std::shared_ptr<CancelToken>& token) = 0;
+    // Async preview pane decode fitted to the pane box (max_w x max_h physical px). Workers
+    // check the token; stale completions are ignored by the caller's generation/request id.
+    virtual std::shared_ptr<CancelToken> request_preview(const std::wstring& path, int max_w,
+                                                         int max_h,
+                                                         std::function<void(PreviewResult)> done) = 0;
+    virtual void cancel_preview(const std::shared_ptr<CancelToken>& token) = 0;
 
     virtual std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) = 0;
     virtual bool dir_exists(const std::wstring& path) const = 0;
@@ -182,6 +239,9 @@ public:
                                               const std::wstring& folder_path,
                                               std::vector<ShellMenuEntry>& out) = 0;
     virtual bool invoke_shell_context_menu_command(uint32_t command_id) = 0;
+    // Releases the live shell IContextMenu session and unloads unused in-proc shell extensions
+    // as soon as the popup closes/cancels or the folder/application goes away.
+    virtual void release_shell_context_menu() = 0;
     // Opens a file in Notepad (context menu "Edit in Notepad" / "Open with > Notepad").
     virtual void open_in_notepad(const std::wstring& path) = 0;
     // Opens an https URL in the default browser (GitHub project link in Settings).

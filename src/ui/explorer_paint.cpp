@@ -1491,100 +1491,295 @@ void ExplorerApp::paint_pane(Canvas& c)
     const RECT pane = layout_.pane;
     if (rect_empty(pane))
         return;
-    c.fill_rect(pane.left - S(1), pane.top, pane.left, pane.bottom, theme_.pane_divider);
-    const RECT area{ pane.left + S(16), pane.top + S(16), pane.right - S(16), pane.bottom - S(14) };
+    const bool divider_hot = pane_resize_active_ || hover_.kind == Hit::Kind::PaneDivider;
+    c.fill_rect(pane.left - S(1), pane.top, pane.left, pane.bottom,
+                divider_hot ? theme_.focus_border : theme_.pane_divider);
     if (preview_pane_)
-        paint_preview(c, area);
-    else
+        paint_preview(c, layout_.preview_area);
+    else {
+        const RECT area{ pane.left + S(16), pane.top + S(16), pane.right - S(16), pane.bottom - S(14) };
         paint_details_pane(c, area);
+    }
 }
 
 void ExplorerApp::paint_preview(Canvas& c, const RECT& area)
 {
+    if (tabs_.empty())
+        return;
     const auto entries = selected_entries();
     const RECT pane = layout_.pane;
-    RECT center_rect{ pane.left + S(12), pane.top + rect_h(pane) / 2 - S(10), pane.right - S(12),
-                      pane.top + rect_h(pane) / 2 + S(10) };
-    auto centered_msg = [&](const wchar_t* text) {
-        c.text(fonts_.sub, text, center_rect, DT_CENTER | DT_END_ELLIPSIS, theme_.text_secondary);
-    };
-
+    const int sel_count = static_cast<int>(entries.size());
+    if (sel_count > 1 && !rect_empty(layout_.preview_header)) {
+        auto arrow = [&](const RECT& r, Hit::Kind kind, wchar_t code) {
+            if (rect_empty(r))
+                return;
+            const bool hot = hover_.kind == kind;
+            const bool pressed = pressed_.kind == kind;
+            if (hot || pressed)
+                c.round_fill(r.left, r.top, r.right, r.bottom, S(2),
+                             pressed ? theme_.pressed : theme_.hover);
+            draw_glyph(c, fonts_.glyph_small, code, r,
+                       preview_focus_ ? theme_.accent : theme_.cmd_icon);
+        };
+        arrow(layout_.preview_prev, Hit::Kind::PreviewPrev, glyph::ChevronLeft);
+        arrow(layout_.preview_next, Hit::Kind::PreviewNext, glyph::ChevronRight);
+        const int cur = std::clamp(static_cast<int>(tab().preview_index), 0, sel_count - 1);
+        const std::wstring counter =
+            std::to_wstring(cur + 1) + L" / " + std::to_wstring(sel_count);
+        c.text(fonts_.sub, counter, layout_.preview_counter,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
+    }
     if (entries.empty()) {
-        centered_msg(L"Select a file to preview.");
+        const int cy = (area.top + area.bottom) / 2;
+        c.text(fonts_.sub, L"Select a file to preview.",
+               RECT{ pane.left + S(12), cy - S(10), pane.right - S(12), cy + S(10) },
+               DT_CENTER | DT_END_ELLIPSIS, theme_.text_secondary);
         return;
     }
-    if (entries.size() > 1) {
+    const core::FileEntry* ep = active_preview_entry();
+    if (!ep)
+        return;
+    const core::FileEntry& e = *ep;
+    const int aw = rect_w(area);
+    const int ah = rect_h(area);
+
+    auto centered_msg = [&](const wchar_t* text) {
+        const int cy = (area.top + area.bottom) / 2;
+        c.text(fonts_.sub, text, RECT{ area.left, cy - S(10), area.right, cy + S(10) },
+               DT_CENTER | DT_END_ELLIPSIS, theme_.text_secondary);
+    };
+    auto fallback = [&](const wchar_t* text) {
+        if (e.is_dir) {
+            centered_msg(text);
+            return;
+        }
+        const int isz = S(48);
+        const int cx = (area.left + area.right) / 2;
+        const int cy = (area.top + area.bottom) / 2;
+        draw_item_icon(c, e, cx - isz / 2, cy - isz - S(6), isz);
+        if (text) {
+            c.text(fonts_.sub, text, RECT{ area.left, cy + S(2), area.right, cy + S(22) },
+                   DT_CENTER | DT_END_ELLIPSIS, theme_.text_secondary);
+        }
+    };
+
+    const std::wstring key = core::preview_cache_key(e.path, e.mtime, e.size);
+    const core::PreviewResult* pv = preview_for(e, aw, ah);
+    const bool resolved = preview_cache_.count(key) != 0;
+    const core::PreviewResult* resolved_pv = nullptr;
+    if (resolved) {
+        const auto cit = preview_cache_.find(key);
+        if (cit != preview_cache_.end())
+            resolved_pv = &cit->second.value;
+    }
+
+    if (pv && pv->ok && pv->kind == core::PreviewKind::Archive) {
+        const int title_h = S(kPreviewArchiveTitleH);
+        const int meta_h = S(kPreviewArchiveMetaH);
+        const int line_gap = S(kPreviewArchiveLinesGap);
+        c.text(fonts_.display, core::display_name(e.name, false, show_extensions_),
+               RECT{ area.left, area.top, area.right, area.top + title_h },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.item_text);
+        std::wstring meta1 = std::to_wstring(pv->archive_total) +
+                             (pv->archive_total == 1 ? L" item" : L" items") + L" \u00B7 " +
+                             std::to_wstring(pv->archive_files) + L" files, " +
+                             std::to_wstring(pv->archive_dirs) + L" folders";
+        if (pv->archive_has_encrypted)
+            meta1 += L" \u00B7 encrypted entries";
+        c.text(fonts_.sub, meta1,
+               RECT{ area.left, area.top + title_h, area.right, area.top + title_h + meta_h },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.item_sub);
+        std::wstring meta2 = core::format_size(pv->archive_uncompressed) + L" original \u00B7 " +
+                             core::format_size(pv->archive_compressed) + L" compressed";
+        if (pv->archive_uncompressed > 0) {
+            const unsigned long long pct =
+                std::min<unsigned long long>(100, pv->archive_compressed * 100 / pv->archive_uncompressed);
+            meta2 += L" \u00B7 " + std::to_wstring(pct) + L"% of original";
+        }
+        c.text(fonts_.sub, meta2,
+               RECT{ area.left, area.top + title_h + meta_h, area.right,
+                     area.top + title_h + 2 * meta_h },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.item_sub);
+        int y = area.top + title_h + 2 * meta_h + line_gap;
+        if (!pv->message.empty()) {
+            c.text(fonts_.body, pv->message,
+                   RECT{ area.left, y, area.right, y + S(kPreviewArchiveRowH) },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
+            return;
+        }
+        const int row_h = S(kPreviewArchiveRowH);
+        const int avail = std::max(0, static_cast<int>(area.bottom) - y);
+        int max_rows = std::clamp(avail / std::max(1, row_h), 1, kPreviewArchiveMaxRows);
+        const size_t stored = pv->archive_entries.size();
+        size_t shown = std::min(stored, static_cast<size_t>(max_rows));
+        size_t hidden = pv->archive_total > shown ? pv->archive_total - shown : 0;
+        if (hidden > 0 && shown == static_cast<size_t>(max_rows) && max_rows >= 2) {
+            shown = static_cast<size_t>(max_rows - 1);
+            hidden = pv->archive_total > shown ? pv->archive_total - shown : 0;
+        }
+        const int size_w = S(kPreviewArchiveSizeW);
+        const int glyph_w = S(kPreviewArchiveGlyphW);
+        const int indent_step = S(kPreviewArchiveIndent);
+        const int name_gap = S(kPreviewArchiveNameGap);
+        for (size_t i = 0; i < shown && y + row_h <= area.bottom; ++i) {
+            const core::ArchiveEntry& ae = pv->archive_entries[i];
+            int depth = 0;
+            for (size_t cpos = 0; cpos < ae.name.size(); ++cpos) {
+                if (ae.name[cpos] == L'/' || ae.name[cpos] == L'\\')
+                    ++depth;
+            }
+            depth = std::clamp(depth, 0, kPreviewArchiveMaxIndent);
+            int x = area.left + depth * indent_step;
+            const int glyph_x = x;
+            x += glyph_w + name_gap;
+            const RECT glyph_rect{ glyph_x, y, glyph_x + glyph_w, y + row_h };
+            draw_glyph(c, fonts_.glyph_small, ae.is_dir ? glyph::Folder : glyph::Page, glyph_rect,
+                       ae.is_dir ? theme_.item_sub : theme_.cmd_icon);
+            const int size_left = std::max(x + S(40), static_cast<int>(area.right) - size_w);
+            std::wstring label = ae.name;
+            if (ae.encrypted)
+                label += L"  \u00B7 encrypted";
+            c.text(fonts_.body, label, RECT{ x, y, size_left - S(4), y + row_h },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.item_text);
+            if (!ae.is_dir) {
+                c.text(fonts_.sub, core::format_size(ae.uncompressed),
+                       RECT{ size_left, y, area.right, y + row_h },
+                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.item_sub);
+            }
+            y += row_h;
+        }
+        if (hidden > 0 && y + row_h <= area.bottom) {
+            c.text(fonts_.sub, L"\u2026 +" + std::to_wstring(hidden) + L" more",
+                   RECT{ area.left, y, area.right, y + row_h },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
+        }
+        return;
+    }
+    if (pv && pv->ok && (!pv->bgra.empty() || pv->kind == core::PreviewKind::Text)) {
+        if (pv->kind == core::PreviewKind::Text) {
+            const int title_h = S(24);
+            const int meta_h = S(18);
+            const int line_h = S(18);
+            c.text(fonts_.display, core::display_name(e.name, false, show_extensions_),
+                   RECT{ area.left, area.top, area.right, area.top + title_h },
+                   DT_LEFT | DT_END_ELLIPSIS, theme_.item_text);
+            std::wstring meta = e.type_name.empty() ? pv->format : e.type_name;
+            if (!pv->format.empty() && !e.type_name.empty())
+                meta += L" \u00B7 " + pv->format;
+            if (e.size > 0)
+                meta += L" \u00B7 " + core::format_size(e.size);
+            c.text(fonts_.sub, meta, RECT{ area.left, area.top + title_h, area.right, area.top + title_h + meta_h },
+                   DT_LEFT | DT_END_ELLIPSIS, theme_.item_sub);
+            const int y0 = area.top + title_h + meta_h + S(10);
+            const int max_lines = std::max(1, static_cast<int>(area.bottom) - y0) / std::max(1, line_h);
+            if (pv->text.empty()) {
+                c.text(fonts_.body, L"(Empty file)", RECT{ area.left, y0, area.right, y0 + line_h },
+                       DT_LEFT | DT_END_ELLIPSIS, theme_.text_tertiary);
+                return;
+            }
+            const auto lines = wrap_text(c, fonts_.body, pv->text, aw, max_lines);
+            int y = y0;
+            for (const auto& line : lines) {
+                c.text(fonts_.body, line, RECT{ area.left, y, area.right, y + line_h }, DT_LEFT | DT_END_ELLIPSIS,
+                       theme_.text);
+                y += line_h;
+            }
+            return;
+        }
+        if (pv->w > 0 && pv->h > 0 && !pv->bgra.empty()) {
+            // Paint scales the cached master/vector image immediately to fit the pane geometry
+            // (aspect preserved, bilinear premultiplied) so divider drag/window resize never
+            // flashes "Loading" or triggers a decode per pixel.
+            const double fit = std::min(1.0, std::min(static_cast<double>(aw) / pv->w,
+                                                  static_cast<double>(ah) / pv->h));
+            const int tw = std::max(1, static_cast<int>(std::lround(pv->w * fit)));
+            const int th = std::max(1, static_cast<int>(std::lround(pv->h * fit)));
+            const int x = area.left + (aw - tw) / 2;
+            const int y = area.top + (ah - th) / 2;
+            std::vector<uint32_t> scaled;
+            const uint32_t* pixels = pv->bgra.data();
+            int stride_px = pv->w;
+            if (tw != pv->w || th != pv->h) {
+                scaled.assign(static_cast<size_t>(tw) * static_cast<size_t>(th), 0);
+                const double sx = static_cast<double>(pv->w) / tw;
+                const double sy = static_cast<double>(pv->h) / th;
+                for (int dy = 0; dy < th; ++dy) {
+                    const double fy = std::max(0.0, (dy + 0.5) * sy - 0.5);
+                    const int y0 = std::min(pv->h - 1, static_cast<int>(std::floor(fy)));
+                    const int y1 = std::min(pv->h - 1, y0 + 1);
+                    const double ty = std::clamp(fy - y0, 0.0, 1.0);
+                    for (int dx = 0; dx < tw; ++dx) {
+                        const double fx = std::max(0.0, (dx + 0.5) * sx - 0.5);
+                        const int x0 = std::min(pv->w - 1, static_cast<int>(std::floor(fx)));
+                        const int x1 = std::min(pv->w - 1, x0 + 1);
+                        const double tx = std::clamp(fx - x0, 0.0, 1.0);
+                        const uint32_t p00 = pv->bgra[static_cast<size_t>(y0) * pv->w + x0];
+                        const uint32_t p10 = pv->bgra[static_cast<size_t>(y0) * pv->w + x1];
+                        const uint32_t p01 = pv->bgra[static_cast<size_t>(y1) * pv->w + x0];
+                        const uint32_t p11 = pv->bgra[static_cast<size_t>(y1) * pv->w + x1];
+                        auto ch = [&](int shift) {
+                            const double c00 = (p00 >> shift) & 0xFF;
+                            const double c10 = (p10 >> shift) & 0xFF;
+                            const double c01 = (p01 >> shift) & 0xFF;
+                            const double c11 = (p11 >> shift) & 0xFF;
+                            const double top = c00 + (c10 - c00) * tx;
+                            const double bot = c01 + (c11 - c01) * tx;
+                            return static_cast<uint32_t>(std::clamp(std::lround(top + (bot - top) * ty), 0L, 255L));
+                        };
+                        scaled[static_cast<size_t>(dy) * tw + dx] =
+                            (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+                    }
+                }
+                pixels = scaled.data();
+                stride_px = tw;
+            }
+            if (pv->kind == core::PreviewKind::Audio) {
+                const int rad = std::min({ S(4), tw / 4, th / 4 });
+                if (rad > 0)
+                    c.blend_premul_rounded(x, y, tw, th, pixels, stride_px * 4, rad);
+                else
+                    c.blend_premul(x, y, tw, th, pixels, stride_px * 4);
+                if (!pv->text.empty())
+                    c.text(fonts_.sub, pv->text,
+                           RECT{ area.left, area.bottom - S(22), area.right, area.bottom },
+                           DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                           theme_.text_secondary);
+            } else {
+                c.blend_premul(x, y, tw, th, pixels, stride_px * 4);
+            }
+            return;
+        }
+    }
+    if (!resolved) {
+        if (e.is_dir)
+            centered_msg(L"No preview available.");
+        else
+            centered_msg(L"Loading preview\u2026");
+        return;
+    }
+    // Resolved failure: archive shows its clear message; audio keeps its metadata card.
+    if (resolved_pv && resolved_pv->kind == core::PreviewKind::Archive) {
+        fallback(resolved_pv->message.empty() ? L"Could not read this ZIP archive."
+                                               : resolved_pv->message.c_str());
+        return;
+    }
+    if (e.is_dir || core::is_audio_file(e.name)) {
+        if (!e.is_dir && core::is_audio_file(e.name)) {
+            c.text(fonts_.display, core::display_name(e.name, false, show_extensions_),
+                   RECT{ area.left, area.top, area.right, area.top + S(24) },
+                   DT_LEFT | DT_END_ELLIPSIS, theme_.item_text);
+            std::wstring meta = e.type_name;
+            if (e.size > 0)
+                meta += L" \u00B7 " + core::format_size(e.size);
+            c.text(fonts_.sub, meta, RECT{ area.left, area.top + S(24), area.right, area.top + S(42) },
+                   DT_LEFT | DT_END_ELLIPSIS, theme_.item_sub);
+            centered_msg(L"No album art available.");
+            return;
+        }
         centered_msg(L"No preview available.");
         return;
     }
-    const core::FileEntry& e = *entries[0];
-    if (e.is_image && !e.is_dir) {
-        const int aw = rect_w(area);
-        const int ah = rect_h(area);
-        const int px = std::min(aw, ah);
-        if (const core::ThumbResult* th = thumb_for(e, px)) {
-            const int tw = std::min(th->w, aw);
-            const int thh = std::min(th->h, ah);
-            if (tw > 0 && thh > 0) {
-                const int x = area.left + (aw - tw) / 2;
-                const int y = area.top + (ah - thh) / 2 - S(14);
-                c.blend_premul(x, std::max(static_cast<int>(area.top), y), tw, thh, th->bgra.data(), th->w * 4);
-                return;
-            }
-        }
-        centered_msg(L"Loading preview\u2026");
-        return;
-    }
-    if (core::is_audio_file(e.name) && !e.is_dir) {
-        const int aw = rect_w(area);
-        const int ah = rect_h(area);
-        const int px = std::min(aw, ah);
-        if (const core::ThumbResult* th = thumb_for(e, px)) {
-            const int tw = std::min(th->w, aw);
-            const int thh = std::min(th->h, ah);
-            if (tw > 0 && thh > 0) {
-                const int x = area.left + (aw - tw) / 2;
-                const int y = area.top + (ah - thh) / 2 - S(14);
-                const int rad = std::min({ S(4), tw / 4, thh / 4 });
-                if (rad > 0)
-                    c.blend_premul_rounded(x, std::max(static_cast<int>(area.top), y), tw, thh, th->bgra.data(),
-                                           th->w * 4, rad);
-                else
-                    c.blend_premul(x, std::max(static_cast<int>(area.top), y), tw, thh, th->bgra.data(), th->w * 4);
-                return;
-            }
-        }
-        const bool resolved = thumb_cache_.count(core::thumb_cache_key(e.path, e.mtime, px)) != 0;
-        centered_msg(resolved ? L"No preview available." : L"Loading preview\u2026");
-        return;
-    }
-    if (e.is_text && !e.is_dir) {
-        c.text(fonts_.display, core::display_name(e.name, false, show_extensions_),
-               RECT{ area.left, area.top, area.right, area.top + S(24) }, DT_LEFT | DT_END_ELLIPSIS, theme_.item_text);
-        std::wstring meta = e.type_name;
-        if (e.size > 0)
-            meta += L" \u00B7 " + core::format_size(e.size);
-        c.text(fonts_.sub, meta, RECT{ area.left, area.top + S(24), area.right, area.top + S(42) },
-               DT_LEFT | DT_END_ELLIPSIS, theme_.item_sub);
-        const int line_h = S(18);
-        const int y0 = area.top + S(54);
-        const int max_lines = std::max(1, rect_h(area) - (y0 - static_cast<int>(area.top))) / std::max(1, line_h);
-        const std::wstring& body_text = tab().preview_text;
-        if (body_text.empty()) {
-            c.text(fonts_.body, L"(Empty file)", RECT{ area.left, y0, area.right, y0 + line_h },
-                   DT_LEFT | DT_END_ELLIPSIS, theme_.text_tertiary);
-            return;
-        }
-        const auto lines = wrap_text(c, fonts_.body, body_text, rect_w(area), max_lines);
-        int y = y0;
-        for (const auto& line : lines) {
-            c.text(fonts_.body, line, RECT{ area.left, y, area.right, y + line_h }, DT_LEFT | DT_END_ELLIPSIS,
-                   theme_.text);
-            y += line_h;
-        }
-        return;
-    }
-    centered_msg(L"No preview available.");
+    fallback(L"No preview available.");
 }
 
 void ExplorerApp::paint_details_pane(Canvas& c, const RECT& area)

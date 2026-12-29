@@ -27,8 +27,10 @@
 
 #include "app_version.h"
 #include "lightlink.h"
+#include "preview_decode.h"
 #include "search_index.h"
 #include "shell_image.h"
+#include "shell_menu_host.h"
 #include "update.h"
 #include "work_pool.h"
 
@@ -1058,6 +1060,38 @@ void Win32Platform::cancel_thumb(const std::shared_ptr<core::CancelToken>& token
         token->cancelled.store(true);
 }
 
+std::shared_ptr<core::CancelToken> Win32Platform::request_preview(const std::wstring& path, int max_w,
+                                                                   int max_h,
+                                                                   std::function<void(core::PreviewResult)> done)
+{
+    auto token = std::make_shared<core::CancelToken>();
+    auto shared = shared_;
+    shared_work_pool().post([token, shared, path, max_w, max_h, done = std::move(done)]() {
+        core::PreviewResult result;
+        result.path = path;
+        if (!token->cancelled.load())
+            decode_preview_file(path, max_w, max_h, token.get(), result);
+        if (token->cancelled.load()) {
+            result.cancelled = true;
+            result.ok = false;
+            result.bgra.clear();
+        }
+        auto deliver = [done = std::move(done), result = std::move(result)]() mutable {
+            if (done)
+                done(std::move(result));
+        };
+        if (shared && shared->dispatch)
+            shared->dispatch(std::move(deliver));
+    });
+    return token;
+}
+
+void Win32Platform::cancel_preview(const std::shared_ptr<core::CancelToken>& token)
+{
+    if (token)
+        token->cancelled.store(true);
+}
+
 std::wstring Win32Platform::load_text_preview(const std::wstring& path, size_t max_bytes)
 {
     std::vector<unsigned char> bytes;
@@ -1785,18 +1819,18 @@ void Win32Platform::open_in_notepad(const std::wstring& path)
 
 void Win32Platform::release_shell_menu()
 {
-    if (shell_menu3_) {
-        static_cast<IContextMenu3*>(shell_menu3_)->Release();
-        shell_menu3_ = nullptr;
+    // Stops the hidden shell-menu helper process (if any): all third-party shell extensions,
+    // their threads/handles and the shell namespace providers they loaded die with it; this
+    // process never loaded them.
+    if (shell_menu_host_) {
+        shell_menu_host_->release();
+        shell_menu_host_.reset();
     }
-    if (shell_menu2_) {
-        static_cast<IContextMenu2*>(shell_menu2_)->Release();
-        shell_menu2_ = nullptr;
-    }
-    if (shell_menu_) {
-        static_cast<IContextMenu*>(shell_menu_)->Release();
-        shell_menu_ = nullptr;
-    }
+}
+
+void Win32Platform::release_shell_context_menu()
+{
+    release_shell_menu();
 }
 
 Win32Platform::~Win32Platform()
@@ -1816,287 +1850,26 @@ bool Win32Platform::enumerate_shell_context_menu(const std::vector<std::wstring>
     // DEV never loads third-party shell extensions; the harness uses FakePlatform instead.
     if (dev_ || !owner_)
         return false;
-    const HWND hwnd = static_cast<HWND>(owner_);
-
-    struct Pidl {
-        PIDLIST_ABSOLUTE p = nullptr;
-        ~Pidl()
-        {
-            if (p)
-                CoTaskMemFree(p);
-        }
-        Pidl() = default;
-        Pidl(const Pidl&) = delete;
-        Pidl& operator=(const Pidl&) = delete;
-    };
-    auto parse = [](const std::wstring& path, PIDLIST_ABSOLUTE* pidl) {
-        *pidl = nullptr;
-        if (path.empty())
-            return false;
-        SFGAOF attrs = 0;
-        return SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, pidl, 0, &attrs)) && *pidl;
-    };
-
-    // COM STA on the UI thread; every interface is released on all paths, and enumeration is
-    // bounded (item/depth caps) so a misbehaving shell extension cannot hang the popup build.
-    IContextMenu* menu = nullptr;
-    if (paths.empty()) {
-        if (folder_path.empty())
-            return false;
-        // The folder background menu is the folder view's IContextMenu: GetUIObjectOf with zero
-        // items fails for filesystem folders, CreateViewObject is the documented shell path.
-        // This PC is a virtual namespace root ("::thispc" in the app) parsed via its CLSID.
-        std::wstring parse_path = folder_path;
-        if (core::is_this_pc(parse_path))
-            parse_path = L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
-        Pidl folder;
-        if (!parse(parse_path, &folder.p))
-            return false;
-        IShellFolder* sf = nullptr;
-        if (FAILED(SHBindToObject(nullptr, folder.p, nullptr, IID_IShellFolder,
-                                  reinterpret_cast<void**>(&sf))) ||
-            !sf)
-            return false;
-        HRESULT hr = sf->CreateViewObject(hwnd, IID_IContextMenu, reinterpret_cast<void**>(&menu));
-        if (FAILED(hr) || !menu) {
-            menu = nullptr;
-            hr = sf->GetUIObjectOf(hwnd, 0, nullptr, IID_IContextMenu, nullptr,
-                                   reinterpret_cast<void**>(&menu));
-        }
-        sf->Release();
-        if (FAILED(hr) || !menu)
-            return false;
-    } else {
-        std::vector<std::unique_ptr<Pidl>> abs;
-        for (const auto& path : paths) {
-            auto pidl = std::make_unique<Pidl>();
-            if (!parse(path, &pidl->p))
-                break;
-            abs.push_back(std::move(pidl));
-        }
-        if (abs.empty())
-            return false;
-        bool same_parent = true;
-        for (size_t i = 1; i < abs.size(); ++i) {
-            if (!core::iequals(core::parent_path(paths[i]), core::parent_path(paths[0]))) {
-                same_parent = false;
-                break;
-            }
-        }
-        if (!same_parent)
-            abs.resize(1);
-        IShellFolder* parent = nullptr;
-        PCUITEMID_CHILD first = nullptr;
-        if (FAILED(SHBindToParent(abs[0]->p, IID_IShellFolder, reinterpret_cast<void**>(&parent),
-                                  &first)) ||
-            !parent)
-            return false;
-        std::vector<PCUITEMID_CHILD> children;
-        children.reserve(abs.size());
-        for (const auto& a : abs) {
-            if (PCUITEMID_CHILD child = ILFindLastID(reinterpret_cast<PCUIDLIST_RELATIVE>(a->p)))
-                children.push_back(child);
-        }
-        HRESULT hr = E_FAIL;
-        if (!children.empty())
-            hr = parent->GetUIObjectOf(hwnd, static_cast<UINT>(children.size()), children.data(),
-                                       IID_IContextMenu, nullptr, reinterpret_cast<void**>(&menu));
-        parent->Release();
-        if (FAILED(hr) || !menu)
-            return false;
-    }
-
-    HMENU popup = CreatePopupMenu();
-    if (!popup) {
-        menu->Release();
+    // The real IContextMenu session (COM in-proc shell extensions + namespace providers they
+    // load, their worker threads/handles/DLLs) lives in a short-lived helper process. This UI
+    // process only receives the bounded entry tree over a pipe and forwards the invoked id.
+    auto client = std::make_unique<ShellMenuHostClient>();
+    const uint64_t hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(owner_));
+    if (!client->enumerate(hwnd, paths, folder_path, out)) {
+        out.clear();
         return false;
     }
-    const UINT id_first = 1;
-    const UINT id_last = 0x7FFF;
-    bool ok = false;
-    IContextMenu2* menu2 = nullptr;
-    IContextMenu3* menu3 = nullptr;
-    if (SUCCEEDED(menu->QueryInterface(IID_IContextMenu3, reinterpret_cast<void**>(&menu3))) && menu3) {
-        menu2 = nullptr;
-    } else {
-        menu3 = nullptr;
-        if (SUCCEEDED(menu->QueryInterface(IID_IContextMenu2, reinterpret_cast<void**>(&menu2))) && menu2)
-            menu3 = nullptr;
-    }
-    // Shell extensions (notably the "New" and "Give access to" submenus) populate their items
-    // and owner-drawn entries in response to IContextMenu2/3 HandleMenuMsg(WM_INITMENUPOPUP).
-    auto init_popup = [&](HMENU hm, int pos) {
-        const WPARAM wp = reinterpret_cast<WPARAM>(hm);
-        const LPARAM lp = MAKELPARAM(pos, FALSE);
-        if (menu3)
-            menu3->HandleMenuMsg2(WM_INITMENUPOPUP, wp, lp, nullptr);
-        else if (menu2)
-            menu2->HandleMenuMsg(WM_INITMENUPOPUP, wp, lp);
-    };
-    if (SUCCEEDED(menu->QueryContextMenu(popup, 0, id_first, id_last, CMF_NORMAL | CMF_EXPLORE))) {
-        init_popup(popup, 0);
-        auto convert_icon = [](HBITMAP hbmp, core::ShellMenuEntry& entry) {
-            if (!hbmp || reinterpret_cast<ULONG_PTR>(hbmp) <= 0xFFFF)
-                return;
-            BITMAP bm{};
-            if (!GetObjectW(hbmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0 ||
-                bm.bmWidth > 256 || bm.bmHeight > 256)
-                return;
-            const int w = bm.bmWidth;
-            const int h = bm.bmHeight;
-            BITMAPINFO bi{};
-            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bi.bmiHeader.biWidth = w;
-            bi.bmiHeader.biHeight = -h;
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            bi.bmiHeader.biCompression = BI_RGB;
-            std::vector<uint32_t> pixels(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
-            HDC dc = CreateCompatibleDC(nullptr);
-            if (!dc)
-                return;
-            const int lines = GetDIBits(dc, hbmp, 0, static_cast<UINT>(h), pixels.data(), &bi, DIB_RGB_COLORS);
-            DeleteDC(dc);
-            if (lines <= 0)
-                return;
-            bool any_alpha = false;
-            for (uint32_t px : pixels)
-                if ((px >> 24) != 0) {
-                    any_alpha = true;
-                    break;
-                }
-            for (uint32_t& px : pixels) {
-                const uint32_t a = any_alpha ? (px >> 24) : 255u;
-                const uint32_t r = (px >> 16) & 0xFF;
-                const uint32_t g = (px >> 8) & 0xFF;
-                const uint32_t b = px & 0xFF;
-                if (a == 255u) {
-                    px = 0xFF000000u | (r << 16) | (g << 8) | b;
-                } else {
-                    const uint32_t pr = (r * a + 127) / 255;
-                    const uint32_t pg = (g * a + 127) / 255;
-                    const uint32_t pb = (b * a + 127) / 255;
-                    px = (a << 24) | (pr << 16) | (pg << 8) | pb;
-                }
-            }
-            entry.icon_w = w;
-            entry.icon_h = h;
-            entry.icon_bgra = std::move(pixels);
-        };
-        int budget = 200;
-        auto walk = [&](auto&& self, HMENU hm, int depth, std::vector<core::ShellMenuEntry>& dst) -> void {
-            if (!hm || budget <= 0)
-                return;
-            int count = GetMenuItemCount(hm);
-            if (count < 0)
-                return;
-            if (count > 200)
-                count = 200;
-            for (int i = 0; i < count && budget > 0; ++i) {
-                MENUITEMINFOW mii{};
-                mii.cbSize = sizeof(mii);
-                mii.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_BITMAP;
-                if (!GetMenuItemInfoW(hm, static_cast<UINT>(i), TRUE, &mii))
-                    continue;
-                core::ShellMenuEntry entry;
-                if (mii.fType & MFT_SEPARATOR) {
-                    entry.separator = true;
-                    dst.push_back(std::move(entry));
-                    --budget;
-                    continue;
-                }
-                std::wstring text;
-                const int len = GetMenuStringW(hm, static_cast<UINT>(i), nullptr, 0, MF_BYPOSITION);
-                if (len > 0) {
-                    text.assign(static_cast<size_t>(len) + 1, L'\0');
-                    const int got = GetMenuStringW(hm, static_cast<UINT>(i), text.data(), len + 1, MF_BYPOSITION);
-                    text.resize(got > 0 ? static_cast<size_t>(got) : 0);
-                }
-                const size_t tab = text.find(L'\t');
-                if (tab != std::wstring::npos) {
-                    entry.shortcut = core::trim(text.substr(tab + 1));
-                    text.resize(tab);
-                }
-                std::wstring clean;
-                for (size_t c = 0; c < text.size(); ++c) {
-                    if (text[c] == L'&') {
-                        if (c + 1 < text.size() && text[c + 1] == L'&') {
-                            clean.push_back(L'&');
-                            ++c;
-                        }
-                        continue;
-                    }
-                    clean.push_back(text[c]);
-                }
-                entry.label = core::trim(clean);
-                if (entry.label.empty() && !mii.hSubMenu)
-                    continue;
-                entry.enabled = (mii.fState & (MF_GRAYED | MF_DISABLED)) == 0;
-                entry.checked = (mii.fState & MF_CHECKED) != 0;
-                entry.radio = (mii.fType & MFT_RADIOCHECK) != 0;
-                if (mii.wID >= id_first && mii.wID <= id_last)
-                    entry.command_id = static_cast<uint32_t>(mii.wID - id_first);
-                convert_icon(mii.hbmpItem, entry);
-                if (mii.hSubMenu) {
-                    // Let shell extensions populate the submenu before reading its children.
-                    init_popup(mii.hSubMenu, i);
-                    if (depth < 2)
-                        self(self, mii.hSubMenu, depth + 1, entry.submenu);
-                }
-                dst.push_back(std::move(entry));
-                --budget;
-            }
-        };
-        walk(walk, popup, 0, out);
-        bool has_item = false;
-        for (const auto& e : out) {
-            if (!e.separator) {
-                has_item = true;
-                break;
-            }
-        }
-        ok = has_item;
-    }
-    DestroyMenu(popup);
-    if (ok) {
-        shell_menu_ = menu;
-        shell_menu2_ = menu2;
-        shell_menu3_ = menu3;
-    } else {
-        out.clear();
-        menu->Release();
-        if (menu2)
-            menu2->Release();
-        if (menu3)
-            menu3->Release();
-    }
-    return ok;
+    shell_menu_host_ = std::move(client);
+    return true;
 }
 
 bool Win32Platform::invoke_shell_context_menu_command(uint32_t command_id)
 {
-    if (dev_ || !shell_menu_)
+    if (dev_ || !shell_menu_host_)
         return false;
-    if (shell_menu2_) {
-        static_cast<IContextMenu2*>(shell_menu2_)->Release();
-        shell_menu2_ = nullptr;
-    }
-    if (shell_menu3_) {
-        static_cast<IContextMenu3*>(shell_menu3_)->Release();
-        shell_menu3_ = nullptr;
-    }
-    auto* menu = static_cast<IContextMenu*>(shell_menu_);
-    shell_menu_ = nullptr;
-    CMINVOKECOMMANDINFOEX info{};
-    info.cbSize = sizeof(info);
-    info.fMask = CMIC_MASK_UNICODE;
-    info.hwnd = owner_ ? static_cast<HWND>(owner_) : nullptr;
-    info.lpVerb = MAKEINTRESOURCEA(command_id);
-    info.lpVerbW = MAKEINTRESOURCEW(command_id);
-    info.nShow = SW_SHOWNORMAL;
-    const HRESULT hr = menu->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&info));
-    menu->Release();
-    return SUCCEEDED(hr);
+    const bool ok = shell_menu_host_->invoke(command_id);
+    shell_menu_host_.reset();
+    return ok;
 }
 
 core::OpResult Win32Platform::run_as_admin(const std::wstring& path)

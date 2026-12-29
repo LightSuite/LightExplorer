@@ -41,6 +41,7 @@
 
 #include "app_version.h"
 #include "core/explorer_integration.h"
+#include "platform/taskbar_pin.h"
 #include "ui/fonts.h"
 #include "ui/gfx.h"
 #include "ui/text.h"
@@ -313,7 +314,7 @@ bool write_embedded_exe(const std::wstring& exe_path)
 }
 
 bool create_shortcut(const std::wstring& lnk_path, const std::wstring& target, const wchar_t* args = L"",
-                     const wchar_t* description = L"LightExplorer")
+                     const wchar_t* description = L"LightExplorer", bool with_aumid = true)
 {
     IShellLinkW* link = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
@@ -328,21 +329,25 @@ bool create_shortcut(const std::wstring& lnk_path, const std::wstring& target, c
         link->SetWorkingDirectory(workdir.c_str());
     link->SetDescription(description ? description : L"LightExplorer");
     link->SetShowCmd(SW_SHOWNORMAL);
-    // Match the process AppUserModelID so the pinned/taskbar shortcut groups with the running
-    // window (native taskbar toggle + jump-list menu) instead of launching a second instance.
-    static const IID kPropertyStoreIid = {
-        0x886d8eeb, 0x8cf2, 0x4446, { 0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99 } };
-    static const PROPERTYKEY kAppUserModelIdKey = {
-        { 0x9F4C2855, 0x9F79, 0x4B23, { 0xA4, 0x8E, 0xE2, 0xE1, 0xD0, 0x4C, 0xA3, 0xB1 } }, 5 };
-    IPropertyStore* store = nullptr;
-    if (SUCCEEDED(link->QueryInterface(kPropertyStoreIid, reinterpret_cast<void**>(&store))) &&
-        store) {
-        PROPVARIANT pv{};
-        pv.vt = VT_LPWSTR;
-        pv.pwszVal = const_cast<wchar_t*>(L"Light.LightExplorer");
-        if (SUCCEEDED(store->SetValue(kAppUserModelIdKey, pv)))
-            store->Commit();
-        store->Release();
+    // Explicit AUMID mode (no legacy pin cached without one): match the process AppUserModelID
+    // so the pinned/taskbar shortcut groups with the running window. Implicit mode writes no
+    // AUMID so shortcut and process identities both follow the stable target exe path and a
+    // legacy pin cached without an AUMID keeps grouping after updates.
+    if (with_aumid) {
+        static const IID kPropertyStoreIid = {
+            0x886d8eeb, 0x8cf2, 0x4446, { 0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99 } };
+        static const PROPERTYKEY kAppUserModelIdKey = {
+            { 0x9F4C2855, 0x9F79, 0x4B23, { 0xA4, 0x8E, 0xE2, 0xE1, 0xD0, 0x4C, 0xA3, 0xB1 } }, 5 };
+        IPropertyStore* store = nullptr;
+        if (SUCCEEDED(link->QueryInterface(kPropertyStoreIid, reinterpret_cast<void**>(&store))) &&
+            store) {
+            PROPVARIANT pv{};
+            pv.vt = VT_LPWSTR;
+            pv.pwszVal = const_cast<wchar_t*>(L"Light.LightExplorer");
+            if (SUCCEEDED(store->SetValue(kAppUserModelIdKey, pv)))
+                store->Commit();
+            store->Release();
+        }
     }
     IPersistFile* file = nullptr;
     HRESULT hr = link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&file));
@@ -654,11 +659,13 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     }
 
     bool shortcuts_changed = false;
+    const bool explicit_aumid = platform::use_explicit_taskbar_aumid();
     delete_legacy_shortcuts();
     if (c.desktop) {
         const std::wstring desktop = desktop_dir();
         if (desktop.empty() ||
-            !create_shortcut(join(desktop, core::explorer_desktop_shortcut_name()), exe, L"", L"LightExplorer")) {
+            !create_shortcut(join(desktop, core::explorer_desktop_shortcut_name()), exe, L"", L"LightExplorer",
+                             explicit_aumid)) {
             add_warning(L"Could not create the Desktop shortcut.");
             console_line(L"SETUP_WARN desktop_shortcut");
         } else {
@@ -682,7 +689,8 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
             const core::ExplorerShortcutSpec* specs = core::explorer_start_menu_shortcuts(spec_count);
             bool all_ok = true;
             for (size_t i = 0; i < spec_count; ++i) {
-                if (!create_shortcut(join(programs, specs[i].file_name), exe, specs[i].args, specs[i].description))
+                if (!create_shortcut(join(programs, specs[i].file_name), exe, specs[i].args, specs[i].description,
+                                     explicit_aumid))
                     all_ok = false;
             }
             if (!all_ok) {
@@ -704,15 +712,15 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     if (shortcuts_changed)
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, nullptr, nullptr);
 
-    // Refresh an existing pinned taskbar shortcut in place (no unpin/re-pin): older pins lack
-    // the AppUserModelID, so the shell treated the pinned icon as a separate launcher and the
-    // second click opened a window instead of minimizing the running one.
-    if (!o.no_shortcuts) {
+    // Refresh an existing pinned taskbar shortcut in place (no unpin/re-pin): keep its target
+    // current and either add the AppUserModelID or strip a stale one, matching the same cached
+    // Taskband identity decision the app uses at startup (legacy pin = implicit mode).
+    {
         const std::wstring pinned =
             join(env_path(L"APPDATA"),
                  L"Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\\LightExplorer.lnk");
         if (file_exists(pinned))
-            create_shortcut(pinned, exe, L"", L"LightExplorer");
+            create_shortcut(pinned, exe, L"", L"LightExplorer", explicit_aumid);
     }
 
     bool taskbar_done = false;

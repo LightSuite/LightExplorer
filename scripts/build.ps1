@@ -17,7 +17,7 @@ $cxxflags = @('-std=c++17','-O2','-Wall','-Wextra','-DUNICODE','-D_UNICODE',
     '-D_WIN32_WINNT=0x0A00','-DWINVER=0x0A00','-Isrc')
 $libs = @('-lgdi32','-lgdiplus','-luser32','-lshell32','-lshlwapi','-lole32','-loleaut32','-luuid',
     '-ladvapi32','-ldwmapi','-lcomctl32','-lwindowscodecs','-ldwrite','-lversion','-lwinhttp','-lbcrypt',
-    '-loleacc')
+    '-loleacc','-lruntimeobject','-lpsapi')
 $linkCommon = @('-std=c++17','-O2','-municode','-mwindows',
     '-specs=scripts\no-default-manifest.specs','-static')
 $specs = 'scripts\no-default-manifest.specs'
@@ -181,7 +181,7 @@ if (Needs-Resource $setupRes @('resources\LightExplorerSetup.rc', 'resources\Lig
     & windres -I src -I resources resources\LightExplorerSetup.rc -O coff -o $setupRes
     if ($LASTEXITCODE -ne 0) { throw 'setup resource compile failed' }
 }
-$setupObjs = Build-Objects @('src\setup\setup.cpp', 'src\ui\gfx.cpp', 'src\ui\text.cpp', 'src\ui\theme.cpp') 'setup'
+$setupObjs = Build-Objects @('src\setup\setup.cpp', 'src\platform\taskbar_pin.cpp', 'src\ui\gfx.cpp', 'src\ui\text.cpp', 'src\ui\theme.cpp') 'setup'
 $setupExe = Join-Path $Build 'LightExplorerSetup.exe'
 if (Test-NeedsLink $setupExe ($setupObjs + @($setupRes) + $coreObjs)) {
     Write-Host '  LINK build\LightExplorerSetup.exe'
@@ -205,6 +205,20 @@ if (-not $SkipTests) {
         & g++ -std=c++17 -O2 -municode -static "-specs=$specs" @renderInputs -o $renderExe @libs
         if ($LASTEXITCODE -ne 0) { throw 'render link failed' }
         Assert-StaticRuntime $renderExe
+    }
+}
+
+# ---- 6b. Real-fixture preview harness (dev-only: actual decode pipeline + pane captures) ----
+if (-not $SkipTests) {
+    $previewPlatformObjs = Build-Objects @('src\platform\preview_decode.cpp', 'src\platform\shell_image.cpp') 'preview_platform'
+    $previewObjs = Build-Objects @('src\tests\preview_main.cpp') 'preview_main'
+    $previewExe = Join-Path $Build 'LightExplorerPreview.exe'
+    $previewInputs = @($previewObjs) + @($fakeObjs) + @($coreObjs) + @($uiWithoutHost) + @($previewPlatformObjs)
+    if (Test-NeedsLink $previewExe $previewInputs) {
+        Write-Host '  LINK build\LightExplorerPreview.exe'
+        & g++ -std=c++17 -O2 -municode -static "-specs=$specs" @previewInputs -o $previewExe @libs
+        if ($LASTEXITCODE -ne 0) { throw 'preview harness link failed' }
+        Assert-StaticRuntime $previewExe
     }
 }
 

@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,8 @@
 #include "app_version.h"
 #include "core/explorer_integration.h"
 #include "core/model.h"
+#include "platform/shell_menu_host.h"
+#include "platform/taskbar_pin.h"
 #include "platform/win32_platform.h"
 #include "ui/main_window.h"
 #include "ui/text.h"
@@ -141,14 +144,17 @@ void add_jump_task(IObjectCollection* tasks, const std::wstring& exe, const wcha
 
 void register_jump_list_tasks(const std::wstring& exe, const wchar_t* aumid)
 {
-    if (exe.empty() || !aumid || !*aumid)
+    if (exe.empty())
         return;
     ICustomDestinationList* dest = nullptr;
     if (FAILED(CoCreateInstance(CLSID_DestinationList, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_ICustomDestinationList, reinterpret_cast<void**>(&dest))) ||
         !dest)
         return;
-    dest->SetAppID(aumid);
+    // Without an explicit AppUserModelID, SetAppID must be skipped: BeginList then deduces the
+    // same system-assigned identity as the taskbar button (docs: SetAppID is for explicit IDs).
+    if (aumid && *aumid)
+        dest->SetAppID(aumid);
     UINT max_slots = 0;
     IObjectArray* removed = nullptr;
     if (FAILED(dest->BeginList(&max_slots, IID_IObjectArray, reinterpret_cast<void**>(&removed)))) {
@@ -265,6 +271,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     bool dev_mode = exe_name_is_dev();
     bool version_flag = false;
     bool new_window = false;
+    bool shell_menu_host = false;
+    uintptr_t shell_menu_in = 0;
+    uintptr_t shell_menu_out = 0;
     core::ExplorerCliFlags integration_flags;
     std::wstring start_path;
     std::wstring navigate_path;
@@ -277,6 +286,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             const std::wstring arg = argv[i];
             if (core::parse_explorer_cli_flag(arg, integration_flags)) {
                 continue;
+            } else if (arg == L"--shell-menu-host") {
+                // Hidden internal mode: context-menu helper process (spawned only by the
+                // production platform layer; DEV/exe-name DEV refuses to act as host).
+                shell_menu_host = true;
+                if (i + 2 < argc) {
+                    shell_menu_in = static_cast<uintptr_t>(wcstoull(argv[i + 1], nullptr, 10));
+                    shell_menu_out = static_cast<uintptr_t>(wcstoull(argv[i + 2], nullptr, 10));
+                    i += 2;
+                }
             } else if (arg == L"--dev") {
                 dev_mode = true;
             } else if (arg == L"--version") {
@@ -335,6 +353,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             }
         }
         LocalFree(argv);
+    }
+    if (shell_menu_host) {
+        if (dev_mode || shell_menu_in == 0 || shell_menu_out == 0)
+            return 1;
+        return platform::run_shell_menu_host(reinterpret_cast<void*>(shell_menu_in),
+                                             reinterpret_cast<void*>(shell_menu_out));
     }
     if (!start_path.empty()) {
         if (resolve_shell_start(start_path) == 1)
@@ -403,7 +427,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     if (picker_launch)
         new_window = true;
 
-    SetCurrentProcessExplicitAppUserModelID(identity.aumid);
+    // A legacy pinned taskbar shortcut cached without an explicit AUMID only groups with a
+    // process using the system implicit identity (stable exe path), so skip our explicit ID in
+    // that case; DEV always keeps its isolated DEV ID.
+    const bool explicit_aumid = dev_mode || platform::use_explicit_taskbar_aumid();
+    if (explicit_aumid)
+        SetCurrentProcessExplicitAppUserModelID(identity.aumid);
 
     HANDLE mutex = CreateMutexW(nullptr, FALSE, identity.mutex_name);
     if (dev_mode && !mutex) {
@@ -485,7 +514,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     if (!dev_mode && !picker_launch && SUCCEEDED(com)) {
         wchar_t self[MAX_PATH * 2]{};
         if (GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self))) > 0)
-            register_jump_list_tasks(self, identity.aumid);
+            register_jump_list_tasks(self, explicit_aumid ? identity.aumid : nullptr);
     }
     if (!text_init()) {
         if (SUCCEEDED(com))

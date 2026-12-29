@@ -39,6 +39,9 @@ public:
     std::shared_ptr<core::CancelToken> request_thumb(const std::wstring& path, int px,
                                                      std::function<void(core::ThumbResult)> done) override;
     void cancel_thumb(const std::shared_ptr<core::CancelToken>& token) override;
+    std::shared_ptr<core::CancelToken> request_preview(const std::wstring& path, int max_w, int max_h,
+                                                       std::function<void(core::PreviewResult)> done) override;
+    void cancel_preview(const std::shared_ptr<core::CancelToken>& token) override;
     std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) override;
     bool dir_exists(const std::wstring& path) const override;
     bool file_exists(const std::wstring& path) const override;
@@ -76,6 +79,7 @@ public:
                                       const std::wstring& folder_path,
                                       std::vector<core::ShellMenuEntry>& out) override;
     bool invoke_shell_context_menu_command(uint32_t command_id) override;
+    void release_shell_context_menu() override;
     void open_in_notepad(const std::wstring& path) override;
     void open_url(const std::wstring& url) override;
     void check_for_updates(std::function<void(core::UpdateCheckResult)> done) override;
@@ -150,6 +154,8 @@ public:
     bool shell_context_menu_enabled = false;
     std::vector<core::ShellMenuEntry> shell_context_menu_entries;
     std::vector<uint32_t> shell_context_menu_invoked;
+    bool shell_menu_live = false;
+    int shell_menu_releases = 0;
     // Deterministic delete seam: the app always calls delete_items directly (production shows
     // only the native IFileOperation dialog); tests can emulate a canceled shell operation.
     bool cancel_next_delete = false;
@@ -177,6 +183,14 @@ public:
     std::vector<std::string> lightlink_commands;
     int lightlink_poll_count = 0;
     bool lightlink_cleared = false;
+    // Preview seam: default deterministic in-memory previews; optional real decoder hook
+    // (dev preview harness) runs the actual platform decoder over real fixture files, and
+    // `defer_previews` keeps requests pending for async/cancel/cache tests.
+    bool defer_previews = false;
+    int preview_requests = 0;
+    int preview_cancels = 0;
+    std::function<bool(const std::wstring&, int, int, core::PreviewResult&)> real_preview_decoder;
+    void complete_pending_previews();
     core::Settings settings;
     int save_count = 0;
     mutable int thumb_requests = 0;
@@ -193,6 +207,14 @@ private:
         std::wstring text;
         bool has_text = false;
     };
+    struct PendingPreview {
+        std::wstring path;
+        int max_w = 0;
+        int max_h = 0;
+        std::shared_ptr<core::CancelToken> token;
+        std::function<void(core::PreviewResult)> done;
+    };
+    std::vector<PendingPreview> pending_previews_;
     std::map<std::wstring, std::vector<core::FileEntry>> tables_;
     std::map<std::wstring, std::wstring> text_files_;
     std::vector<UndoEntry> undo_entries_;

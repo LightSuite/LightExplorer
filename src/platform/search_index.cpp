@@ -24,7 +24,7 @@ namespace {
 
 constexpr size_t kMaxIndexEntries = 200000;  // bounded memory for very large trees
 constexpr size_t kMaxIndexDirs = 50000;
-constexpr size_t kMaxCachedIndexes = 6;
+constexpr size_t kMaxCachedIndexes = 1;
 constexpr int kInitialBatch = 24;            // fast first results
 constexpr int kMaxBatch = 2048;
 

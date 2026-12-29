@@ -19,6 +19,7 @@ constexpr wchar_t Cancel = L'\uE711';
 constexpr wchar_t Folder = L'\uE8B7';
 constexpr wchar_t ChevronDown = L'\uE70D';
 constexpr wchar_t ChevronUp = L'\uE70E';
+constexpr wchar_t ChevronLeft = L'\uE76B';
 constexpr wchar_t ChevronRight = L'\uE76C';
 constexpr wchar_t More = L'\uE712';
 constexpr wchar_t Check = L'\uE73E';
@@ -30,6 +31,8 @@ constexpr wchar_t Paste = L'\uE77F';
 constexpr wchar_t Rename = L'\uE8AC';
 constexpr wchar_t Share = L'\uE72D';
 constexpr wchar_t Delete = L'\uE74D';
+constexpr wchar_t Page = L'\uE7C3';
+constexpr wchar_t Lock = L'\uE72E';
 constexpr wchar_t Sort = L'\uE8CB';
 constexpr wchar_t Monitor = L'\uE7F4';
 // Command-bar Fluent glyphs (replacing hand-drawn vectors; both fonts carry them).

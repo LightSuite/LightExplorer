@@ -539,6 +539,142 @@ void FakePlatform::cancel_thumb(const std::shared_ptr<core::CancelToken>& token)
         token->cancelled.store(true);
 }
 
+std::shared_ptr<core::CancelToken> FakePlatform::request_preview(const std::wstring& path, int max_w, int max_h,
+                                                                 std::function<void(core::PreviewResult)> done)
+{
+    auto token = std::make_shared<core::CancelToken>();
+    ++preview_requests;
+    if (defer_previews) {
+        pending_previews_.push_back(PendingPreview{ path, max_w, max_h, token, std::move(done) });
+        return token;
+    }
+    core::PreviewResult result;
+    result.path = path;
+    result.max_w = max_w;
+    result.max_h = max_h;
+    const std::wstring name = core::file_name(path);
+    const std::wstring ext = core::extension_lower(name);
+    if (real_preview_decoder) {
+        real_preview_decoder(path, max_w, max_h, result);
+    } else if (core::is_text_file(name)) {
+        result.kind = core::PreviewKind::Text;
+        result.text = load_text_preview(path, 16384);
+        result.ok = true;
+    } else if (core::is_image_file(name)) {
+        const core::ThumbResult th = make_photo(path, 512);
+        result.kind = core::PreviewKind::Image;
+        result.w = th.w;
+        result.h = th.h;
+        result.bgra = th.bgra;
+        result.ok = true;
+    } else if (ext == L".pdf" || ext == L".ai" || ext == L".docx" || ext == L".xlsx" || ext == L".pptx") {
+        const bool pdf = ext == L".pdf" || ext == L".ai";
+        const double aspect = pdf ? (ext == L".ai" ? 1.5 : 1.5)
+                                  : (ext == L".docx" ? (850.0 / 1100.0)
+                                                     : (ext == L".xlsx" ? 1.6 : (4.0 / 3.0)));
+        const double base_h = 1000.0 / aspect;
+        const double scale = std::min(static_cast<double>(max_w) / 1000.0,
+                                      static_cast<double>(max_h) / base_h);
+        const int w = std::max(1, static_cast<int>(std::lround(1000.0 * scale)));
+        const int h = std::max(1, static_cast<int>(std::lround(base_h * scale)));
+        result.kind = pdf ? core::PreviewKind::Pdf : core::PreviewKind::Office;
+        result.format = ext == L".pdf" ? L"PDF" : ext == L".ai" ? L"AI" : ext == L".docx" ? L"DOCX"
+                                      : ext == L".xlsx" ? L"XLSX" : L"PPTX";
+        result.w = w;
+        result.h = h;
+        const uint32_t fill = 0xFF000000u |
+                              ((static_cast<uint32_t>((path.size() * 37) % 160u) + 48u) << 16) | (0x90u << 8) | 0x70u;
+        result.bgra.assign(static_cast<size_t>(w) * static_cast<size_t>(h), fill);
+        result.vector_source = true;
+        result.target_w = max_w;
+        result.target_h = max_h;
+        result.ok = true;
+    } else if (ext == L".zip" || ext == L".zipx" || ext == L".cbz") {
+        result.kind = core::PreviewKind::Archive;
+        result.format = L"ZIP";
+        result.archive_total = 3;
+        result.archive_files = 2;
+        result.archive_dirs = 1;
+        result.archive_uncompressed = 4096;
+        result.archive_compressed = 2048;
+        core::ArchiveEntry dir;
+        dir.name = L"folder/";
+        dir.is_dir = true;
+        core::ArchiveEntry file;
+        file.name = L"folder/file.txt";
+        file.uncompressed = 2048;
+        file.compressed = 1024;
+        core::ArchiveEntry other;
+        other.name = L"readme.txt";
+        other.uncompressed = 2048;
+        other.compressed = 1024;
+        result.archive_entries = { dir, file, other };
+        result.ok = true;
+    } else if (core::is_audio_file(name)) {
+        result.kind = core::PreviewKind::Audio;
+        result.ok = false;
+    } else {
+        result.kind = core::PreviewKind::Unsupported;
+        result.ok = false;
+    }
+    if (done)
+        done(std::move(result));
+    return token;
+}
+
+void FakePlatform::cancel_preview(const std::shared_ptr<core::CancelToken>& token)
+{
+    ++preview_cancels;
+    if (token)
+        token->cancelled.store(true);
+}
+
+void FakePlatform::complete_pending_previews()
+{
+    std::vector<PendingPreview> pending;
+    pending.swap(pending_previews_);
+    for (auto& p : pending) {
+        core::PreviewResult result;
+        result.path = p.path;
+        result.max_w = p.max_w;
+        result.max_h = p.max_h;
+        const std::wstring name = core::file_name(p.path);
+        const std::wstring ext = core::extension_lower(name);
+        if (p.token && p.token->cancelled.load()) {
+            result.cancelled = true;
+            result.ok = false;
+        } else if (core::is_image_file(name)) {
+            const core::ThumbResult th = make_photo(p.path, 512);
+            result.kind = core::PreviewKind::Image;
+            result.w = th.w;
+            result.h = th.h;
+            result.bgra = th.bgra;
+            result.ok = true;
+        } else if (core::is_text_file(name)) {
+            result.kind = core::PreviewKind::Text;
+            result.text = load_text_preview(p.path, 16384);
+            result.ok = true;
+        } else if (ext == L".pdf" || ext == L".docx" || ext == L".xlsx" || ext == L".pptx") {
+            const double aspect = ext == L".docx" ? (850.0 / 1100.0) : (ext == L".xlsx" ? 1.6 : (ext == L".pptx" ? 4.0 / 3.0 : 1.5));
+            const double base_h = 1000.0 / aspect;
+            const double scale = std::min(static_cast<double>(p.max_w) / 1000.0,
+                                          static_cast<double>(p.max_h) / base_h);
+            const int w = std::max(1, static_cast<int>(std::lround(1000.0 * scale)));
+            const int h = std::max(1, static_cast<int>(std::lround(base_h * scale)));
+            result.kind = ext == L".pdf" ? core::PreviewKind::Pdf : core::PreviewKind::Office;
+            result.w = w;
+            result.h = h;
+            result.bgra.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0xFF4C8CC8u);
+            result.vector_source = true;
+            result.target_w = p.max_w;
+            result.target_h = p.max_h;
+            result.ok = true;
+        }
+        if (p.done)
+            p.done(std::move(result));
+    }
+}
+
 std::wstring FakePlatform::load_text_preview(const std::wstring& path, size_t max_bytes)
 {
     const auto it = text_files_.find(key(path));
@@ -963,11 +1099,13 @@ bool FakePlatform::enumerate_shell_context_menu(const std::vector<std::wstring>&
         line += paths[i];
     }
     ops_log.push_back(line);
+    shell_menu_live = false;
     if (!shell_context_menu_enabled || dev_flag || shell_context_menu_entries.empty()) {
         out.clear();
         return false;
     }
     out = shell_context_menu_entries;
+    shell_menu_live = true;
     return true;
 }
 
@@ -976,6 +1114,14 @@ bool FakePlatform::invoke_shell_context_menu_command(uint32_t command_id)
     shell_context_menu_invoked.push_back(command_id);
     ops_log.push_back(L"shell_menu_cmd:" + std::to_wstring(command_id));
     return true;
+}
+
+void FakePlatform::release_shell_context_menu()
+{
+    if (!shell_menu_live)
+        return;
+    shell_menu_live = false;
+    ++shell_menu_releases;
 }
 
 void FakePlatform::open_in_notepad(const std::wstring& path) { ops_log.push_back(L"notepad:" + path); }

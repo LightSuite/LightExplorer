@@ -527,16 +527,46 @@ void ExplorerApp::relayout_content_frame()
     const int content_left = show_nav_pane_ ? nav_w + S(1) : 0;
     layout_.content = { content_left, content_top, client_w_, status_top };
 
+    layout_.pane_divider = {};
+    layout_.preview_header = layout_.preview_prev = layout_.preview_next = layout_.preview_counter = {};
+    layout_.preview_area = {};
     const bool pane_visible = preview_pane_ || details_pane_;
     if (pane_visible) {
         const int content_w = static_cast<int>(layout_.content.right - layout_.content.left);
-        const int pw = std::clamp(S(pane_width_), S(200), std::max(S(200), content_w / 2));
+        const int active_w = preview_pane_ ? preview_width_ : pane_width_;
+        const int max_pw = std::max(S(kPaneMinW), content_w / 2);
+        const int pw = std::clamp(S(active_w), S(kPaneMinW), max_pw);
         layout_.pane = { layout_.content.right - pw, content_top, layout_.content.right, status_top };
+        const int hot = S(kPaneDividerHot);
+        layout_.pane_divider = { layout_.pane.left - hot, content_top, layout_.pane.left + hot, status_top };
     } else {
         layout_.pane = {};
     }
     const int content_right = pane_visible ? static_cast<int>(layout_.pane.left) - S(1)
                                            : static_cast<int>(layout_.content.right);
+
+    if (preview_pane_ && pane_visible && !tabs_.empty()) {
+        const RECT pane = layout_.pane;
+        const size_t sel = core::selected_count(tab().selected);
+        int area_top = content_top + S(kPreviewAreaInset);
+        if (sel > 1) {
+            layout_.preview_header = { pane.left + S(kPreviewHeaderInset), content_top + S(kPreviewHeaderTop),
+                                       pane.right - S(kPreviewHeaderInset),
+                                       content_top + S(kPreviewHeaderTop + kPreviewHeaderH) };
+            const int ah = S(kPreviewArrowW);
+            const int acy = (layout_.preview_header.top + layout_.preview_header.bottom) / 2;
+            layout_.preview_prev = { layout_.preview_header.left, acy - ah / 2,
+                                     layout_.preview_header.left + ah, acy + ah / 2 };
+            layout_.preview_next = { layout_.preview_prev.right + S(kPreviewArrowGap), acy - ah / 2,
+                                     layout_.preview_prev.right + S(kPreviewArrowGap) + ah, acy + ah / 2 };
+            layout_.preview_counter = { layout_.preview_next.right + S(kPreviewCounterGap),
+                                        layout_.preview_header.top, layout_.preview_header.right,
+                                        layout_.preview_header.bottom };
+            area_top = layout_.preview_header.bottom + S(kPreviewHeaderAreaGap);
+        }
+        layout_.preview_area = { pane.left + S(kPreviewAreaInset), area_top, pane.right - S(kPreviewAreaInset),
+                                 pane.bottom - S(kPreviewFooterInset) };
+    }
 
     const int vp_l = layout_.content.left + S(kPadLeft);
     const int vp_t = content_top + S(kPadTop);
@@ -609,6 +639,13 @@ void ExplorerApp::relayout_content_frame()
         if (item_check_boxes_)
             layout_.details_select_all = item_checkbox_rect(layout_.details_header, true);
     }
+}
+
+int ExplorerApp::pane_max_width_logical() const
+{
+    const int content_w = std::max(0, static_cast<int>(layout_.content.right - layout_.content.left));
+    const int half_phys = std::max(S(kPaneMinW), content_w / 2);
+    return std::max(kPaneMinW, std::min(kPaneMaxW, MulDiv(half_phys, 96, std::max(1, dpi_))));
 }
 
 void ExplorerApp::relayout_nav_pane()

@@ -97,6 +97,15 @@ verbatim for this repo. Summary of non-negotiables:
   if another DEV window exists; HDD runs use a fresh safe `<HDD>:\LightExplorerBench\<tree>`.
 - `scripts\release-local.ps1` builds/tests once and packages `dist\LightExplorer-v<ver>-win64.zip`,
   `-win64-setup.exe` and `.sha256`. Installing/relaunching is left to the parent delivery flow.
+- Real-fixture preview harness (dev-only, never packaged): `python scripts\make-preview-fixtures.py`
+  then `build\LightExplorerPreview.exe --fixtures build\qa\preview-fixtures --out build\qa\preview`
+  decodes 57 real fixtures (incl. native Office OOXML and ZIP listing) through
+  `platform::decode_preview_file`, asserts kind/dims/aspect/sample colours/Office+ZIP content/
+  large sharpness/corrupt fallback, runs the `COST_PROBE` preview-off/on RAM+CPU check and
+  renders preview-pane PNG captures under `build\qa\preview\` (matrix prints `PREVIEW_OK`).
+  See `docs\qa-coverage.md` for results and documented limitations (Adobe shell providers/real
+  INDD/legacy Office shell unverified; PSD/PSB ZIP/CMYK/16-bit fall back to thumbnail/shell;
+  INDD preview is XMP/embedded-JPEG only; ZIP listing is central-directory only, no extraction).
 
 ## DEV sandbox and safety
 

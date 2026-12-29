@@ -33,6 +33,7 @@ constexpr UINT_PTR kCoalesceInvalidateTimerId = 4;
 constexpr UINT kCoalesceInvalidateMs = 15;  // batch async icon/thumbnail completions into one frame
 constexpr UINT_PTR kCaretTimerId = 6;
 constexpr UINT kCaretTimerMs = 50;           // centralized blink tick for all text edits
+constexpr UINT_PTR kPreviewTimerId = 7;      // debounced PDF/AI/Office vector re-render settle
 
 bool system_animations_enabled()
 {
@@ -412,6 +413,7 @@ bool MainWindow::create()
             InvalidateRect(hwnd_, nullptr, FALSE);
         sync_animation_timer();
         sync_caret_timer();
+        sync_preview_timer();
     });
     app_->set_taskbar_visibility_callback([this](bool visible) { apply_taskbar_visibility(visible); });
     app_->set_async_invalidate_callback([this]() {
@@ -612,6 +614,22 @@ void MainWindow::sync_caret_timer()
     } else if (caret_timer_) {
         KillTimer(hwnd_, kCaretTimerId);
         caret_timer_ = 0;
+    }
+}
+
+void MainWindow::sync_preview_timer()
+{
+    if (!hwnd_ || !app_)
+        return;
+    if (app_->preview_refresh_pending()) {
+        const UINT delay = static_cast<UINT>(
+            std::clamp<uint64_t>(app_->preview_settle_remaining_ms(), 1, 250));
+        if (preview_timer_)
+            KillTimer(hwnd_, kPreviewTimerId);
+        preview_timer_ = SetTimer(hwnd_, kPreviewTimerId, delay, nullptr);
+    } else if (preview_timer_) {
+        KillTimer(hwnd_, kPreviewTimerId);
+        preview_timer_ = 0;
     }
 }
 
@@ -839,6 +857,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         HDC hdc = BeginPaint(hwnd_, &ps);
         paint(hdc);
         EndPaint(hwnd_, &ps);
+        sync_preview_timer();
         return 0;
     }
     case WM_SIZE: {
@@ -881,8 +900,9 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             POINT pt{};
             if (GetCursorPos(&pt) && ScreenToClient(hwnd_, &pt)) {
                 const ui::Hit::Kind hk = app_->hit_test(pt.x, pt.y).kind;
-                if (app_->nav_resizing() || app_->detail_resizing() || hk == ui::Hit::Kind::NavDivider ||
-                    hk == ui::Hit::Kind::DetailDivider) {
+                if (app_->nav_resizing() || app_->detail_resizing() || app_->pane_resizing() ||
+                    hk == ui::Hit::Kind::NavDivider || hk == ui::Hit::Kind::DetailDivider ||
+                    hk == ui::Hit::Kind::PaneDivider) {
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
                     return TRUE;
                 }
@@ -920,6 +940,12 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             last_async_paint_ms_ = GetTickCount64();
             if (hwnd_ && !closing_)
                 InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (wparam == kPreviewTimerId) {
+            if (app_)
+                app_->preview_tick();
+            sync_preview_timer();
             return 0;
         }
         if (wparam == kOpenFadeTimerId) {
@@ -1145,6 +1171,10 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (caret_timer_) {
             KillTimer(hwnd_, kCaretTimerId);
             caret_timer_ = 0;
+        }
+        if (preview_timer_) {
+            KillTimer(hwnd_, kPreviewTimerId);
+            preview_timer_ = 0;
         }
         KillTimer(hwnd_, kLightLinkTimerId);
         if (channel_)

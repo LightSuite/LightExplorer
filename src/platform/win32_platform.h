@@ -11,6 +11,7 @@ namespace platform {
 
 struct UpdateDownloadInfo;
 class SearchEngine;
+class ShellMenuHostClient;
 
 // Real Windows implementation of the core::Platform seam. All async completions are posted
 // through the dispatcher supplied by the window host, so the UI code only ever runs on the
@@ -50,6 +51,9 @@ public:
     std::shared_ptr<core::CancelToken> request_thumb(const std::wstring& path, int px,
                                                      std::function<void(core::ThumbResult)> done) override;
     void cancel_thumb(const std::shared_ptr<core::CancelToken>& token) override;
+    std::shared_ptr<core::CancelToken> request_preview(const std::wstring& path, int max_w, int max_h,
+                                                       std::function<void(core::PreviewResult)> done) override;
+    void cancel_preview(const std::shared_ptr<core::CancelToken>& token) override;
 
     std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) override;
     bool dir_exists(const std::wstring& path) const override;
@@ -88,6 +92,7 @@ public:
                                       const std::wstring& folder_path,
                                       std::vector<core::ShellMenuEntry>& out) override;
     bool invoke_shell_context_menu_command(uint32_t command_id) override;
+    void release_shell_context_menu() override;
     void open_in_notepad(const std::wstring& path) override;
     void open_url(const std::wstring& url) override;
 
@@ -132,9 +137,8 @@ private:
     std::vector<std::wstring> last_delete_paths_;
     bool last_delete_undoable_ = false;
     void* owner_ = nullptr;
-    void* shell_menu_ = nullptr;  // live IContextMenu* enumerated for the open context menu
-    void* shell_menu2_ = nullptr; // live IContextMenu2* (HandleMenuMsg) for the open context menu
-    void* shell_menu3_ = nullptr; // live IContextMenu3* (HandleMenuMsg2, preferred) when available
+    // Helper process owning the live shell IContextMenu session (kept out of this process).
+    std::unique_ptr<ShellMenuHostClient> shell_menu_host_;
     void release_shell_menu();
     std::shared_ptr<UpdateDownloadInfo> update_info_;
     std::shared_ptr<std::wstring> downloaded_update_;

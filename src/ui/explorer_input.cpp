@@ -206,6 +206,14 @@ Hit ExplorerApp::hit_test(int x, int y) const
             return Hit{ Hit::Kind::NavRow, static_cast<int>(i) };
     }
 
+    // Content/right pane divider (preview/details pane) wins over content/pane edges.
+    if (rect_has_area(layout_.pane_divider) && pt_in(layout_.pane_divider, x, y))
+        return Hit{ Hit::Kind::PaneDivider, -1 };
+    if (preview_pane_ && rect_has_area(layout_.preview_header)) {
+        if (pt_in(layout_.preview_prev, x, y)) return Hit{ Hit::Kind::PreviewPrev, -1 };
+        if (pt_in(layout_.preview_next, x, y)) return Hit{ Hit::Kind::PreviewNext, -1 };
+    }
+
     // Content items (virtualized layout rects, local coordinates).
     if (rect_has_area(layout_.detail_hscroll_track) && pt_in(layout_.detail_hscroll_track, x, y))
         return Hit{ Hit::Kind::DetailHScroll, -1 };
@@ -239,6 +247,10 @@ Hit ExplorerApp::hit_test(int x, int y) const
         }
         return Hit{};
     }
+
+    // Right pane (preview) owns focus clicks; arrows are matched above.
+    if (preview_pane_ && pt_in(layout_.pane, x, y))
+        return Hit{ Hit::Kind::PreviewPane, -1 };
 
     // Status bar view toggles (right side).
     if (pt_in(layout_.status_preview_toggle, x, y)) return Hit{ Hit::Kind::StatusPreview, -1 };
@@ -289,6 +301,12 @@ void ExplorerApp::mouse_capture_lost()
 {
     if (nav_resize_active_) {
         nav_resize_active_ = false;
+        hover_ = Hit{};
+        invalidate();
+        return;
+    }
+    if (pane_resize_active_) {
+        pane_resize_active_ = false;
         hover_ = Hit{};
         invalidate();
         return;
@@ -423,6 +441,23 @@ void ExplorerApp::mouse_move(int x, int y)
                 header_drop_index_ = drop;
                 invalidate();
             }
+        }
+        return;
+    }
+    if (pane_resize_active_) {
+        const int delta = MulDiv(x - pane_resize_start_x_, 96, dpi_);
+        const int max_logic = pane_max_width_logical();
+        const int want = std::clamp(pane_resize_start_w_ - delta, kPaneMinW, max_logic);
+        if (pane_resize_preview_) {
+            if (preview_width_ != want) {
+                preview_width_ = want;
+                relayout();
+                invalidate();
+            }
+        } else if (pane_width_ != want) {
+            pane_width_ = want;
+            relayout();
+            invalidate();
         }
         return;
     }
@@ -640,8 +675,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
                         pending_submenu_kind_ = MenuKind::None;
                         return;
                     }
-                    close_menus();
-                    execute_command(item.command, item.data);
+                    activate_menu_item(item);
                     return;
                 }
             }
@@ -780,6 +814,32 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         h = hit_test(x, y);
     }
     hover_ = h;
+    if (preview_focus_ && h.kind != Hit::Kind::PreviewPrev && h.kind != Hit::Kind::PreviewNext &&
+        h.kind != Hit::Kind::PreviewPane) {
+        preview_focus_ = false;
+        invalidate();
+    }
+
+    // Preview/details pane divider: drag resizes live; double-click resets the default width.
+    if (h.kind == Hit::Kind::PaneDivider) {
+        pressed_ = Hit{};
+        if (double_click) {
+            pane_resize_active_ = false;
+            if (preview_pane_)
+                preview_width_ = kPreviewPaneDefaultW;
+            else
+                pane_width_ = kPaneDefaultW;
+            relayout();
+            invalidate();
+            return;
+        }
+        pane_resize_active_ = true;
+        pane_resize_preview_ = preview_pane_;
+        pane_resize_start_x_ = x;
+        pane_resize_start_w_ = preview_pane_ ? preview_width_ : pane_width_;
+        invalidate();
+        return;
+    }
 
     // Details-view column header: divider drag resizes (double-click auto-fits), label press
     // starts a drag-reorder and still activates sort on click release.
@@ -945,6 +1005,13 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
         column_resize_active_ = false;
         hover_ = hit_test(x, y);
         platform_.save_settings(current_settings());  // persist the column width once on release
+        invalidate();
+        return;
+    }
+    if (pane_resize_active_ && !right) {
+        pane_resize_active_ = false;
+        hover_ = hit_test(x, y);
+        platform_.save_settings(current_settings());  // persist preview_pane_width / pane_width
         invalidate();
         return;
     }
@@ -1217,6 +1284,25 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         case VK_RIGHT: go_forward(); return true;
         case VK_UP: go_up(); return true;
         default: break;
+        }
+    }
+    // Preview pane focus: Left/Right switch the active preview item without changing the grid
+    // selection (carousel wraps; counter updates).
+    if (preview_pane_ && preview_focus_) {
+        if (vk == VK_LEFT) {
+            if (preview_count() > 1)
+                step_preview(-1);
+            return true;
+        }
+        if (vk == VK_RIGHT) {
+            if (preview_count() > 1)
+                step_preview(1);
+            return true;
+        }
+        if (vk == VK_ESCAPE) {
+            preview_focus_ = false;
+            invalidate();
+            return true;
         }
     }
     switch (vk) {
@@ -1541,13 +1627,28 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
     case Hit::Kind::StatusPreview:
         toggle_preview_pane();
         return;
+    case Hit::Kind::PreviewPrev:
+        step_preview(-1);
+        return;
+    case Hit::Kind::PreviewNext:
+        step_preview(1);
+        return;
+    case Hit::Kind::PreviewPane:
+        preview_focus_ = true;
+        invalidate();
+        return;
     case Hit::Kind::Item:
         if (h.index < 0 || static_cast<size_t>(h.index) >= t.arrangement.items.size())
             return;
-        if (double_click)
+        if (double_click) {
+            // "Find the one I want, double-click, open only that one": collapse the selection
+            // to the clicked item (unless Ctrl-additive) and open only it.
+            if (!ctrl)
+                select_arrangement_item(h.index, false, false);
             open_item(h.index);
-        else
+        } else {
             select_arrangement_item(h.index, ctrl, shift);
+        }
         return;
     default:
         return;

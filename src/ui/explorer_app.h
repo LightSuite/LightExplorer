@@ -186,6 +186,7 @@ struct TabState {
     std::vector<core::DriveInfo> drives;  // This PC snapshot used for drive cards
     std::wstring preview_text;
     std::wstring preview_text_path;
+    size_t preview_index = 0;  // active item inside the current multi-selection (preview pane)
 };
 
 struct Crumb {
@@ -261,6 +262,9 @@ struct Layout {
     int nav_w = 0;          // current physical navigation pane width (0 when hidden)
     RECT nav_divider{};     // draggable hot zone around the nav/content divider
     RECT nav_pane{}, content{}, pane{}, status{};
+    RECT pane_divider{};    // draggable hot zone around the content/right-pane divider
+    // Preview pane header controls (multi-selection arrows + counter) and decode box.
+    RECT preview_header{}, preview_prev{}, preview_next{}, preview_counter{}, preview_area{};
     std::vector<NavRow> nav_rows;
     int nav_sep_y = 0;
     bool has_nav_sep = false;
@@ -375,7 +379,8 @@ struct Hit {
         CmdNew, CmdCut, CmdCopy, CmdPaste, CmdRename, CmdShare, CmdDelete,
         CmdSetBg, CmdRotateLeft, CmdRotateRight, CmdExtractAll,
         CmdSort, CmdView, CmdMore, CmdPreview,
-        NavChevron, NavRow, NavDivider, DetailHeader, DetailDivider, DetailSelectAll, DetailHScroll, Item,
+        NavChevron, NavRow, NavDivider, PaneDivider, PreviewPrev, PreviewNext, PreviewPane,
+        DetailHeader, DetailDivider, DetailSelectAll, DetailHScroll, Item,
         StatusDetails, StatusPreview,
         MenuItem, SubMenuItem,
         ColumnDialogRow, ColumnDialogOk, ColumnDialogCancel,
@@ -535,14 +540,37 @@ public:
     bool search_focused() const { return search_focus_; }
     bool preview_pane() const { return preview_pane_; }
     bool details_pane() const { return details_pane_; }
+    int preview_width() const { return preview_width_; }
+    int pane_width() const { return preview_pane_ ? preview_width_ : pane_width_; }
+    int preview_index() const { return tabs_.empty() ? 0 : static_cast<int>(tab().preview_index); }
+    int preview_count() const { return static_cast<int>(selected_entries().size()); }
+    const core::FileEntry* active_preview_entry() const;
+    bool preview_pane_focused() const { return preview_focus_; }
+    bool preview_resizing() const { return pane_resize_active_ && pane_resize_preview_; }
+    bool pane_resizing() const { return pane_resize_active_; }
+    bool preview_cache_bounded() const { return preview_cache_size() <= 16 && preview_cache_bytes() <= 32u * 1024u * 1024u; }
+    size_t preview_cache_size() const { return preview_cache_.size(); }
+    size_t preview_pending_count() const { return preview_pending_.size(); }
+    size_t preview_cache_bytes() const { return preview_cache_bytes_; }
+    void step_preview(int delta);
+    // Preview cache lookup/request for tests (same path the paint code uses).
+    const core::PreviewResult* preview_for(const core::FileEntry& entry, int max_w, int max_h);
+    // Debounced vector re-render (PDF/AI/Office) driven by the host timer; headless tests set
+    // a deterministic clock + call preview_tick().
+    void set_preview_clock(std::function<uint64_t()> cb) { preview_clock_ = std::move(cb); }
+    bool preview_refresh_pending() const { return !preview_settle_key_.empty(); }
+    uint64_t preview_settle_remaining_ms() const;
+    bool preview_tick();
+    int preview_render_count() const { return preview_render_count_; }
+    bool preview_settle_pending() const { return !preview_settle_key_.empty(); }
     bool marquee_active() const { return marquee_active_; }
     // True while the active marquee was started by holding the right mouse button.
     bool marquee_from_right() const { return marquee_active_ && marquee_right_; }
     // True while a mouse press owns capture (rubber band, caption button press, nav resize).
     bool mouse_captured() const
     {
-        return marquee_active_ || nav_resize_active_ || column_resize_active_ || hscroll_drag_active_ ||
-               header_press_active_ || pressed_.kind != Hit::Kind::None;
+        return marquee_active_ || nav_resize_active_ || pane_resize_active_ || column_resize_active_ ||
+               hscroll_drag_active_ || header_press_active_ || pressed_.kind != Hit::Kind::None;
     }
     bool nav_resizing() const { return nav_resize_active_; }
     int nav_width() const { return nav_width_; }
@@ -660,6 +688,17 @@ private:
     void on_drives_done(int tab_index, uint64_t generation, std::vector<core::DriveInfo> drives);
     void rebuild_items(int tab_index, bool keep_selection, bool partial = false);
     void update_preview_text();
+    void step_preview_internal(int delta);
+    void clear_preview_cache();
+    void trim_preview_cache();
+    void cancel_pending_previews();
+    void disable_preview_state();
+    void clear_preview_settle();
+    void schedule_preview_settle(const core::FileEntry& entry, int max_w, int max_h);
+    void start_preview_request(const core::FileEntry& entry, int max_w, int max_h);
+    uint64_t preview_now() const;
+    void on_preview_done(const std::wstring& key, uint64_t request_id, core::PreviewResult result);
+    int pane_max_width_logical() const;
     void refresh_with_selection();
     std::vector<std::wstring> selected_paths() const;
     std::vector<const core::FileEntry*> selected_entries() const;
@@ -709,6 +748,9 @@ private:
     void cmd_edit_notepad();
     void cmd_send_to(core::KnownFolder folder);
     void refresh_shell_context_menu();
+    void release_shell_context();
+    void clear_menu_ui();
+    void activate_menu_item(const MenuItem& item);
     void settings_start_check();
     void settings_start_download();
     void settings_start_install();
@@ -756,7 +798,7 @@ private:
     void clear_thumb_cache();
     void trim_thumb_cache();
     const core::ThumbResult* thumb_for(const core::FileEntry& entry, int px);
-    void on_thumb_done(const std::wstring& key, core::ThumbResult result);
+    void on_thumb_done(const std::wstring& key, uint64_t request_id, core::ThumbResult result);
     void cancel_pending_thumbs();
 
     core::Platform& platform_;
@@ -784,6 +826,12 @@ private:
     bool show_in_taskbar_ = true;
     int nav_width_ = 222;
     int pane_width_ = 275;
+    int preview_width_ = 320;
+    bool preview_focus_ = false;
+    bool pane_resize_active_ = false;
+    bool pane_resize_preview_ = false;
+    int pane_resize_start_x_ = 0;
+    int pane_resize_start_w_ = 0;
     int theme_mode_ = 0;
     int window_x_ = -1;
     int window_y_ = -1;
@@ -907,10 +955,34 @@ private:
     std::unordered_map<std::wstring, ThumbCacheSlot> thumb_cache_;
     std::list<std::wstring> thumb_order_;
     size_t thumb_cache_bytes_ = 0;
-    std::set<std::wstring> thumb_pending_;
+    std::map<std::wstring, uint64_t> thumb_pending_;
+    uint64_t thumb_request_seq_ = 0;
     std::map<std::wstring, std::shared_ptr<core::CancelToken>> thumb_tokens_;
     std::set<std::wstring> icon_requested_;  // keys already asked from the icon provider
     std::vector<std::wstring> pending_select_;
+
+    // Preview pane decode cache: bounded LRU keyed path|mtime|size|max_w x max_h.
+    struct PreviewCacheSlot {
+        core::PreviewResult value;
+        std::list<std::wstring>::iterator order_it;
+        size_t bytes = 0;
+    };
+    std::unordered_map<std::wstring, PreviewCacheSlot> preview_cache_;
+    std::list<std::wstring> preview_order_;
+    size_t preview_cache_bytes_ = 0;
+    std::map<std::wstring, uint64_t> preview_pending_;
+    uint64_t preview_request_seq_ = 0;
+    std::map<std::wstring, std::shared_ptr<core::CancelToken>> preview_tokens_;
+    std::function<uint64_t()> preview_clock_;
+    std::wstring preview_settle_key_;
+    std::wstring preview_settle_path_;
+    uint64_t preview_settle_mtime_ = 0;
+    uint64_t preview_settle_size_ = 0;
+    int preview_settle_w_ = 0;
+    int preview_settle_h_ = 0;
+    uint64_t preview_settle_deadline_ = 0;
+    uint64_t preview_settle_duration_ms_ = 180;
+    int preview_render_count_ = 0;
 
     bool settings_active_ = false;
     bool settings_focus_visible_ = false;

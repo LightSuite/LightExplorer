@@ -56,6 +56,10 @@ void ExplorerApp::initialize(bool fresh_window)
     show_in_taskbar_ = s.show_in_taskbar;
     nav_width_ = std::clamp(s.nav_pane_width, kNavMinW, kNavMaxW);
     pane_width_ = std::clamp(s.pane_width, 220, 640);
+    preview_width_ = std::clamp(s.preview_pane_width, 220, 640);
+    preview_focus_ = false;
+    pane_resize_active_ = false;
+    disable_preview_state();
     columns_ = s.columns;
     columns_dialog_active_ = false;
     columns_pending_.clear();
@@ -64,8 +68,7 @@ void ExplorerApp::initialize(bool fresh_window)
     header_drag_active_ = false;
     detail_h_scroll_ = 0;
     hscroll_drag_active_ = false;
-    shell_menu_active_ = false;
-    shell_entries_.clear();
+    release_shell_context();
 
     pinned_.clear();
     if (!s.pinned.empty()) {
@@ -259,6 +262,7 @@ core::Settings ExplorerApp::current_settings() const
     s.show_in_taskbar = show_in_taskbar_;
     s.nav_pane_width = nav_width_;
     s.pane_width = pane_width_;
+    s.preview_pane_width = preview_width_;
     s.theme_mode = theme_mode_;
     s.pinned = pinned_;
     s.active_tab = active_;
@@ -278,13 +282,23 @@ core::Settings ExplorerApp::current_settings() const
 
 void ExplorerApp::shutdown()
 {
+    release_shell_context();
     for (auto& t : tabs_) {
         if (t.enum_token) {
             platform_.cancel_enum(t.enum_token);
             t.enum_token.reset();
         }
+        if (t.search_token) {
+            platform_.cancel_search(t.search_token);
+            t.search_token.reset();
+        }
+        std::vector<core::FileEntry>().swap(t.search_results);
+        t.search_preserve.clear();
     }
     cancel_pending_thumbs();
+    clear_thumb_cache();
+    disable_preview_state();
+    platform_.invalidate_search_cache(std::wstring());
     if (picker_mode_ == 0)
         platform_.save_settings(current_settings());
     // Do not leave a live-looking LightLink snapshot behind (DEV never wrote one).
@@ -360,6 +374,7 @@ void ExplorerApp::load_tab(int tab_index)
     if (tab_index < 0 || static_cast<size_t>(tab_index) >= tabs_.size())
         return;
     TabState& t = tabs_[static_cast<size_t>(tab_index)];
+    release_shell_context();
     marquee_active_ = false;
     marquee_right_ = false;
     marquee_base_.clear();
@@ -371,6 +386,12 @@ void ExplorerApp::load_tab(int tab_index)
     }
     cancel_pending_thumbs();
     cancel_tab_search(t);
+    // Drop the recursive search index for the folder we are leaving so large trees are not
+    // retained after navigating away; result/cache buffers release their capacity too.
+    if (!t.search_folder.empty())
+        platform_.invalidate_search_cache(t.search_folder);
+    std::vector<core::FileEntry>().swap(t.search_results);
+    std::vector<std::wstring>().swap(t.search_preserve);
     clear_typeahead();
     ++t.search_generation;
     t.search_active = false;
@@ -382,15 +403,21 @@ void ExplorerApp::load_tab(int tab_index)
     t.loaded = false;
     t.entries_dirty = false;
     t.enum_error.clear();
-    t.all_entries.clear();
-    t.entries.clear();
+    std::vector<core::FileEntry>().swap(t.all_entries);
+    std::vector<core::FileEntry>().swap(t.entries);
     t.arrangement = {};
     t.selected.clear();
     t.anchor = -1;
     t.hover_item = -1;
     t.scroll_y = 0;
-    t.preview_text.clear();
+    std::wstring().swap(t.preview_text);
     t.preview_text_path.clear();
+    t.preview_index = 0;
+    preview_focus_ = false;
+    if (preview_pane_)
+        cancel_pending_previews();
+    else
+        clear_preview_settle();
     t.drives.clear();
     icon_requested_.clear();
 
@@ -598,18 +625,281 @@ std::vector<std::wstring> ExplorerApp::current_names() const
     return names;
 }
 
+uint64_t ExplorerApp::preview_now() const
+{
+    return preview_clock_ ? preview_clock_() : GetTickCount64();
+}
+
+void ExplorerApp::clear_preview_settle()
+{
+    std::wstring().swap(preview_settle_key_);
+    std::wstring().swap(preview_settle_path_);
+    preview_settle_mtime_ = 0;
+    preview_settle_size_ = 0;
+    preview_settle_w_ = 0;
+    preview_settle_h_ = 0;
+    preview_settle_deadline_ = 0;
+}
+
+uint64_t ExplorerApp::preview_settle_remaining_ms() const
+{
+    if (preview_settle_key_.empty())
+        return 0;
+    const uint64_t now = preview_now();
+    return now >= preview_settle_deadline_ ? 0 : preview_settle_deadline_ - now;
+}
+
+void ExplorerApp::disable_preview_state()
+{
+    cancel_pending_previews();
+    clear_preview_cache();
+    clear_preview_settle();
+    preview_focus_ = false;
+    for (TabState& t : tabs_) {
+        std::wstring().swap(t.preview_text);
+        t.preview_text_path.clear();
+        t.preview_index = 0;
+    }
+}
+
 void ExplorerApp::update_preview_text()
 {
     if (tabs_.empty())
         return;
     TabState& t = tab();
-    t.preview_text.clear();
+    t.preview_index = 0;
+    preview_focus_ = false;
+    if (!preview_pane_)
+        return;  // preview disabled: no preview work/cancels/cache touches
+    if (!t.preview_text.empty())
+        std::wstring().swap(t.preview_text);
     t.preview_text_path.clear();
+    // Selection changed: any in-flight decode/settle for the previous selection is cancelled
+    // (stale completions ignored; cached assets stay keyed by source path+mtime+size).
+    cancel_pending_previews();
+}
+
+const core::FileEntry* ExplorerApp::active_preview_entry() const
+{
+    if (tabs_.empty())
+        return nullptr;
     const auto entries = selected_entries();
-    if (entries.size() == 1 && entries[0]->is_text && !entries[0]->is_dir) {
-        t.preview_text = platform_.load_text_preview(entries[0]->path, 8192);
-        t.preview_text_path = entries[0]->path;
+    if (entries.empty())
+        return nullptr;
+    const size_t idx = std::min(tab().preview_index, entries.size() - 1);
+    return entries[idx];
+}
+
+void ExplorerApp::step_preview(int delta)
+{
+    if (!preview_pane_ || tabs_.empty())
+        return;
+    const int count = preview_count();
+    if (count <= 1 || delta == 0)
+        return;
+    TabState& t = tab();
+    const int cur = std::clamp(static_cast<int>(t.preview_index), 0, count - 1);
+    int next = (cur + delta) % count;
+    if (next < 0)
+        next += count;
+    t.preview_index = static_cast<size_t>(next);
+    preview_focus_ = true;
+    cancel_pending_previews();
+    if (!t.preview_text.empty())
+        std::wstring().swap(t.preview_text);
+    t.preview_text_path.clear();
+    invalidate();
+}
+
+void ExplorerApp::step_preview_internal(int delta)
+{
+    step_preview(delta);
+}
+
+void ExplorerApp::cancel_pending_previews()
+{
+    for (auto& kv : preview_tokens_) {
+        if (kv.second)
+            platform_.cancel_preview(kv.second);
     }
+    std::map<std::wstring, std::shared_ptr<core::CancelToken>>().swap(preview_tokens_);
+    std::map<std::wstring, uint64_t>().swap(preview_pending_);
+    clear_preview_settle();
+}
+
+void ExplorerApp::clear_preview_cache()
+{
+    // Free all retained preview pixels/text/archive listings and bucket allocations.
+    std::unordered_map<std::wstring, PreviewCacheSlot>().swap(preview_cache_);
+    std::list<std::wstring>().swap(preview_order_);
+    preview_cache_bytes_ = 0;
+}
+
+void ExplorerApp::trim_preview_cache()
+{
+    constexpr size_t kMaxEntries = 16;
+    constexpr size_t kMaxBytes = 32u * 1024u * 1024u;
+    while (!preview_cache_.empty() && (preview_cache_.size() > kMaxEntries || preview_cache_bytes_ > kMaxBytes)) {
+        const std::wstring oldest = preview_order_.back();
+        preview_order_.pop_back();
+        auto it = preview_cache_.find(oldest);
+        if (it == preview_cache_.end())
+            continue;
+        preview_cache_bytes_ = preview_cache_bytes_ > it->second.bytes ? preview_cache_bytes_ - it->second.bytes : 0;
+        preview_cache_.erase(it);
+    }
+}
+
+void ExplorerApp::schedule_preview_settle(const core::FileEntry& entry, int max_w, int max_h)
+{
+    const std::wstring key = core::preview_cache_key(entry.path, entry.mtime, entry.size);
+    // Cancel any superseded in-flight vector render; keep showing the cached lower-res image.
+    auto pit = preview_pending_.find(key);
+    if (pit != preview_pending_.end()) {
+        auto tit = preview_tokens_.find(key);
+        if (tit != preview_tokens_.end() && tit->second)
+            platform_.cancel_preview(tit->second);
+        preview_tokens_.erase(key);
+        preview_pending_.erase(pit);
+    }
+    if (preview_settle_key_ == key && preview_settle_w_ == max_w && preview_settle_h_ == max_h)
+        return;  // same target already debouncing; keep original deadline
+    preview_settle_key_ = key;
+    preview_settle_path_ = entry.path;
+    preview_settle_mtime_ = entry.mtime;
+    preview_settle_size_ = entry.size;
+    preview_settle_w_ = max_w;
+    preview_settle_h_ = max_h;
+    preview_settle_deadline_ = preview_now() + preview_settle_duration_ms_;
+}
+
+void ExplorerApp::start_preview_request(const core::FileEntry& entry, int max_w, int max_h)
+{
+    const std::wstring key = core::preview_cache_key(entry.path, entry.mtime, entry.size);
+    auto pit = preview_pending_.find(key);
+    if (pit != preview_pending_.end()) {
+        auto tit = preview_tokens_.find(key);
+        if (tit != preview_tokens_.end() && tit->second)
+            platform_.cancel_preview(tit->second);
+        preview_tokens_.erase(key);
+        preview_pending_.erase(pit);
+    }
+    const uint64_t request_id = ++preview_request_seq_;
+    preview_pending_[key] = request_id;
+    ++preview_render_count_;
+    auto token = platform_.request_preview(entry.path, max_w, max_h,
+                                           [this, key, request_id](core::PreviewResult r) {
+                                               on_preview_done(key, request_id, std::move(r));
+                                           });
+    auto pending_it = preview_pending_.find(key);
+    if (pending_it != preview_pending_.end() && pending_it->second == request_id && token)
+        preview_tokens_[key] = std::move(token);
+}
+
+bool ExplorerApp::preview_tick()
+{
+    if (!preview_pane_) {
+        clear_preview_settle();
+        return false;
+    }
+    if (preview_settle_key_.empty())
+        return false;
+    if (preview_now() < preview_settle_deadline_)
+        return false;
+    const std::wstring path = preview_settle_path_;
+    const uint64_t mtime = preview_settle_mtime_;
+    const uint64_t size = preview_settle_size_;
+    const int w = preview_settle_w_;
+    const int h = preview_settle_h_;
+    clear_preview_settle();
+    core::FileEntry e;
+    e.path = path;
+    e.name = core::file_name(path);
+    e.mtime = mtime;
+    e.size = size;
+    start_preview_request(e, w, h);
+    return true;
+}
+
+const core::PreviewResult* ExplorerApp::preview_for(const core::FileEntry& entry, int max_w, int max_h)
+{
+    if (!preview_pane_ || max_w <= 0 || max_h <= 0 || entry.path.empty() || entry.is_dir)
+        return nullptr;
+    const std::wstring key = core::preview_cache_key(entry.path, entry.mtime, entry.size);
+    auto it = preview_cache_.find(key);
+    if (it != preview_cache_.end()) {
+        preview_order_.splice(preview_order_.begin(), preview_order_, it->second.order_it);
+        if (!it->second.value.ok)
+            return nullptr;
+        const core::PreviewResult& cached = it->second.value;
+        if (cached.vector_source && cached.w > 0 && cached.h > 0) {
+            const double scale = std::min(static_cast<double>(max_w) / cached.w,
+                                          static_cast<double>(max_h) / cached.h);
+            if (scale > 1.02) {
+                // Cached render is now smaller than the display fit target: keep painting it
+                // scaled and debounce one higher-res re-render after the resize settles.
+                schedule_preview_settle(entry, max_w, max_h);
+            } else {
+                if (preview_settle_key_ == key)
+                    clear_preview_settle();
+                auto pit = preview_pending_.find(key);
+                if (pit != preview_pending_.end()) {
+                    auto tit = preview_tokens_.find(key);
+                    if (tit != preview_tokens_.end() && tit->second)
+                        platform_.cancel_preview(tit->second);
+                    preview_tokens_.erase(key);
+                    preview_pending_.erase(pit);
+                }
+            }
+        }
+        return &cached;
+    }
+    if (preview_pending_.count(key))
+        return nullptr;
+    start_preview_request(entry, max_w, max_h);
+    it = preview_cache_.find(key);
+    if (it != preview_cache_.end() && it->second.value.ok)
+        return &it->second.value;
+    return nullptr;
+}
+
+void ExplorerApp::on_preview_done(const std::wstring& key, uint64_t request_id, core::PreviewResult result)
+{
+    auto pending_it = preview_pending_.find(key);
+    if (pending_it == preview_pending_.end() || pending_it->second != request_id)
+        return;  // superseded/cancelled request: ignore stale completion
+    preview_pending_.erase(pending_it);
+    preview_tokens_.erase(key);
+    if (result.cancelled || !preview_pane_)
+        return;
+    const bool needs_image = result.kind != core::PreviewKind::Text && result.kind != core::PreviewKind::Archive;
+    if (result.kind == core::PreviewKind::Text) {
+        result.ok = true;
+    } else if (result.ok && needs_image && (result.bgra.empty() || result.w <= 0 || result.h <= 0)) {
+        result.ok = false;
+        result.w = result.h = 0;
+        result.bgra.clear();
+    }
+    auto existing = preview_cache_.find(key);
+    if (existing != preview_cache_.end() && existing->second.value.ok && !result.ok) {
+        // Keep a previously good cached preview if a debounced vector refresh fails.
+        return;
+    }
+    if (existing != preview_cache_.end()) {
+        preview_cache_bytes_ =
+            preview_cache_bytes_ > existing->second.bytes ? preview_cache_bytes_ - existing->second.bytes : 0;
+        preview_order_.erase(existing->second.order_it);
+        preview_cache_.erase(existing);
+    }
+    size_t bytes = result.bgra.size() * sizeof(uint32_t) + result.text.size() * sizeof(wchar_t) +
+                   result.message.size() * sizeof(wchar_t) + key.size() * sizeof(wchar_t) + 256;
+    for (const core::ArchiveEntry& ae : result.archive_entries)
+        bytes += ae.name.size() * sizeof(wchar_t) + 64;
+    preview_order_.push_front(key);
+    preview_cache_.emplace(key, PreviewCacheSlot{ std::move(result), preview_order_.begin(), bytes });
+    preview_cache_bytes_ += bytes;
+    trim_preview_cache();
+    invalidate_async();
 }
 
 void ExplorerApp::refresh_with_selection()
@@ -941,6 +1231,7 @@ void ExplorerApp::activate_tab(int index)
     path_edit_active_ = false;
     search_focus_ = false;
     active_ = index;
+    preview_focus_ = false;
     TabState& t = tab();
     if (!t.loaded && !t.loading)
         load_tab(active_);
@@ -1052,8 +1343,9 @@ void ExplorerApp::apply_search_change()
         return;
     const int tab_index = active_;
     TabState& t = tab();
+    const std::wstring prev_search_folder = t.search_folder;
     cancel_tab_search(t);
-    t.search_results.clear();
+    std::vector<core::FileEntry>().swap(t.search_results);
     t.search_active = false;
     t.search_loading = false;
     t.search_folder.clear();
@@ -1063,6 +1355,8 @@ void ExplorerApp::apply_search_change()
     t.search_generation = gen;
     if (t.search.empty() || core::is_this_pc(t.path)) {
         t.search_preserve.clear();
+        if (!prev_search_folder.empty())
+            platform_.invalidate_search_cache(prev_search_folder);
         rebuild_items(tab_index, false);
         return;
     }
@@ -1691,12 +1985,18 @@ void ExplorerApp::cmd_send_to(core::KnownFolder folder)
     }
 }
 
-void ExplorerApp::refresh_shell_context_menu()
+void ExplorerApp::release_shell_context()
 {
     shell_menu_active_ = false;
-    shell_entries_.clear();
     shell_menu_paths_.clear();
     shell_menu_folder_.clear();
+    std::vector<core::ShellMenuEntry>().swap(shell_entries_);
+    platform_.release_shell_context_menu();
+}
+
+void ExplorerApp::refresh_shell_context_menu()
+{
+    release_shell_context();
     if (tabs_.empty())
         return;
     for (const auto* e : selected_entries()) {
@@ -1937,8 +2237,10 @@ void ExplorerApp::set_group(core::GroupField group)
 void ExplorerApp::toggle_details_pane()
 {
     details_pane_ = !details_pane_;
-    if (details_pane_)
+    if (details_pane_ && preview_pane_) {
         preview_pane_ = false;
+        disable_preview_state();
+    }
     relayout();
     invalidate();
 }
@@ -1948,6 +2250,8 @@ void ExplorerApp::toggle_preview_pane()
     preview_pane_ = !preview_pane_;
     if (preview_pane_)
         details_pane_ = false;
+    else
+        disable_preview_state();
     relayout();
     invalidate();
 }
@@ -2057,6 +2361,7 @@ void ExplorerApp::set_picker_request(const core::PickerRequest& raw)
     menus_.clear();
     hover_ = Hit{};
     pressed_ = Hit{};
+    release_shell_context();
     settings_active_ = false;
     columns_dialog_active_ = false;
     rename_active_ = false;
@@ -2072,6 +2377,7 @@ void ExplorerApp::set_picker_request(const core::PickerRequest& raw)
     compact_view_ = false;
     item_check_boxes_ = false;
     preview_pane_ = false;
+    disable_preview_state();
     details_pane_ = false;
     pinned_.clear();
     columns_ = core::default_column_prefs();
@@ -2368,7 +2674,7 @@ bool ExplorerApp::picker_confirm()
     return true;
 }
 
-void ExplorerApp::close_menus()
+void ExplorerApp::clear_menu_ui()
 {
     pending_submenu_kind_ = MenuKind::None;
     if (menus_.empty())
@@ -2377,6 +2683,26 @@ void ExplorerApp::close_menus()
     hover_ = Hit{};
     relayout();
     invalidate();
+}
+
+void ExplorerApp::close_menus()
+{
+    clear_menu_ui();
+    release_shell_context();
+}
+
+void ExplorerApp::activate_menu_item(const MenuItem& item)
+{
+    if (item.command == Command::CtxShellCommand) {
+        // The live shell IContextMenu session must stay alive through InvokeCommand; clear only
+        // the UI menu stack, invoke, then drop the COM session and icon buffers immediately.
+        clear_menu_ui();
+        execute_command(item.command, item.data);
+        release_shell_context();
+        return;
+    }
+    close_menus();
+    execute_command(item.command, item.data);
 }
 
 void ExplorerApp::open_anchored_menu(MenuKind kind)
@@ -2408,6 +2734,7 @@ void ExplorerApp::open_menu(MenuKind kind, POINT anchor, bool from_context)
 {
     pending_submenu_kind_ = MenuKind::None;
     clear_typeahead();
+    release_shell_context();
     menus_.clear();
     Menu m;
     m.kind = kind;
@@ -2600,8 +2927,7 @@ bool ExplorerApp::menu_activate_hover()
         open_submenu(item.submenu, true, idx, level);
         return true;
     }
-    close_menus();
-    execute_command(item.command, item.data);
+    activate_menu_item(item);
     return true;
 }
 
@@ -3534,8 +3860,8 @@ void ExplorerApp::apply_columns_dialog()
 // ---- thumbnails ----
 
 namespace {
-constexpr size_t kThumbCacheMaxEntries = 512;
-constexpr size_t kThumbCacheByteBudget = 24u * 1024u * 1024u;
+constexpr size_t kThumbCacheMaxEntries = 256;
+constexpr size_t kThumbCacheByteBudget = 8u * 1024u * 1024u;
 constexpr size_t kThumbCacheNewEntryOverhead = 96;  // key string + map/list node
 }  // namespace
 
@@ -3581,11 +3907,13 @@ const core::ThumbResult* ExplorerApp::thumb_for(const core::FileEntry& entry, in
     }
     if (thumb_pending_.count(key))
         return nullptr;
-    thumb_pending_.insert(key);
-    auto token = platform_.request_thumb(entry.path, px, [this, key](core::ThumbResult r) {
-        on_thumb_done(key, std::move(r));
+    const uint64_t request_id = ++thumb_request_seq_;
+    thumb_pending_[key] = request_id;
+    auto token = platform_.request_thumb(entry.path, px, [this, key, request_id](core::ThumbResult r) {
+        on_thumb_done(key, request_id, std::move(r));
     });
-    if (thumb_pending_.count(key))
+    auto pending_it = thumb_pending_.find(key);
+    if (pending_it != thumb_pending_.end() && pending_it->second == request_id)
         thumb_tokens_[key] = std::move(token);
     it = thumb_cache_.find(key);
     if (it != thumb_cache_.end() && it->second.value.ok)
@@ -3600,11 +3928,17 @@ void ExplorerApp::cancel_pending_thumbs()
             platform_.cancel_thumb(kv.second);
     }
     thumb_tokens_.clear();
+    // Forget in-flight request ids now so stale cancelled completions are ignored and the same
+    // key can be requested immediately if the user navigates back before the worker settles.
+    thumb_pending_.clear();
 }
 
-void ExplorerApp::on_thumb_done(const std::wstring& key, core::ThumbResult result)
+void ExplorerApp::on_thumb_done(const std::wstring& key, uint64_t request_id, core::ThumbResult result)
 {
-    thumb_pending_.erase(key);
+    auto pending_it = thumb_pending_.find(key);
+    if (pending_it == thumb_pending_.end() || pending_it->second != request_id)
+        return;
+    thumb_pending_.erase(pending_it);
     thumb_tokens_.erase(key);
     if (result.cancelled)
         return;

@@ -326,7 +326,7 @@ std::wstring display_name(const std::wstring& name, bool is_dir, bool show_exten
 bool is_image_file(const std::wstring& name)
 {
     static const std::unordered_set<std::wstring> kExt = {
-        L".jpg", L".jpeg", L".png", L".bmp", L".gif", L".tif", L".tiff", L".webp", L".ico"
+        L".jpg", L".jpeg", L".png", L".bmp", L".gif", L".tif", L".tiff", L".webp", L".ico", L".tga"
     };
     return kExt.count(extension_lower(name)) != 0;
 }
@@ -360,6 +360,12 @@ std::wstring thumb_cache_key(const std::wstring& path, uint64_t mtime, int px)
            std::to_wstring(px);
 }
 
+std::wstring preview_cache_key(const std::wstring& path, uint64_t mtime, uint64_t size)
+{
+    return L"prev|" + to_lower(normalize_path_lexical(path)) + L"|" + std::to_wstring(mtime) + L"|" +
+           std::to_wstring(size);
+}
+
 bool is_archive_file(const std::wstring& name)
 {
     static const std::unordered_set<std::wstring> kExt = {
@@ -379,9 +385,11 @@ bool is_audio_file(const std::wstring& name)
 bool is_text_file(const std::wstring& name)
 {
     static const std::unordered_set<std::wstring> kExt = {
-        L".txt", L".md", L".log", L".ini", L".cfg", L".conf", L".json", L".xml", L".csv",
-        L".yml", L".yaml", L".toml", L".c", L".h", L".hpp", L".cpp", L".cc", L".py", L".js",
-        L".ts", L".html", L".htm", L".css", L".bat", L".cmd", L".ps1", L".sh", L".rc", L".sql"
+        L".txt", L".md", L".markdown", L".log", L".ini", L".cfg", L".conf", L".json", L".xml", L".csv",
+        L".yml", L".yaml", L".toml", L".c", L".h", L".hpp", L".cpp", L".cc", L".cxx", L".py", L".js",
+        L".jsx", L".ts", L".tsx", L".html", L".htm", L".css", L".scss", L".less", L".bat", L".cmd",
+        L".ps1", L".sh", L".rc", L".sql", L".java", L".cs", L".go", L".rs", L".rb", L".php", L".lua",
+        L".r", L".swift", L".kt", L".vue", L".svelte", L".rst", L".tex", L".gradle", L".cmake"
     };
     return kExt.count(extension_lower(name)) != 0;
 }
@@ -1044,6 +1052,8 @@ void settings_clamp(Settings& s)
     if (s.nav_pane_width > 420) s.nav_pane_width = 420;
     if (s.pane_width < 220) s.pane_width = 220;
     if (s.pane_width > 640) s.pane_width = 640;
+    if (s.preview_pane_width < 220) s.preview_pane_width = 220;
+    if (s.preview_pane_width > 640) s.preview_pane_width = 640;
     if (s.theme_mode < 0 || s.theme_mode > 2) s.theme_mode = 0;
     if (s.tabs.size() > 24) s.tabs.resize(24);
     if (s.pinned.size() > 24) s.pinned.resize(24);
@@ -1111,6 +1121,7 @@ std::wstring settings_serialize(const Settings& input)
     line(L"show_in_taskbar", std::to_wstring(b(s.show_in_taskbar)));
     line(L"nav_pane_width", std::to_wstring(s.nav_pane_width));
     line(L"pane_width", std::to_wstring(s.pane_width));
+    line(L"preview_pane_width", std::to_wstring(s.preview_pane_width));
     line(L"theme_mode", std::to_wstring(s.theme_mode));
     line(L"active_tab", std::to_wstring(s.active_tab));
     for (size_t i = 0; i < s.columns.size(); ++i) {
@@ -1213,6 +1224,7 @@ Settings settings_parse(const std::wstring& text)
         else if (key == L"nav_pane_width") s.nav_pane_width = to_int(value, s.nav_pane_width);
         else if (key == L"nav_width") s.nav_pane_width = to_int(value, s.nav_pane_width);  // legacy key
         else if (key == L"pane_width") s.pane_width = to_int(value, s.pane_width);
+        else if (key == L"preview_pane_width") s.preview_pane_width = to_int(value, s.preview_pane_width);
         else if (key == L"theme_mode") s.theme_mode = to_int(value, s.theme_mode);
         else if (key == L"active_tab") s.active_tab = to_int(value, s.active_tab);
     }
