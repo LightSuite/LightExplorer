@@ -645,7 +645,10 @@ void ExplorerApp::paint_nav_pane(Canvas& c)
             draw_glyph(c, fonts_.glyph_small, code,
                        RECT{ S(10), cy - gs / 2, S(10) + gs, cy + gs / 2 }, theme_.nav_chevron);
         }
-        int text_x = S(55);
+        const bool compact = compact_view_;
+        const int base_icon_x = S(compact ? 18 : 34);
+        const int base_text_x = S(compact ? 38 : 55);
+        int text_x = base_text_x;
         int text_r = pane_r - S(8);
         const int isz = S(16);
         const int iy = cy - isz / 2;
@@ -653,39 +656,42 @@ void ExplorerApp::paint_nav_pane(Canvas& c)
         // draws while the shell icon is pending or when the shell lookup fails/harness fake.
         switch (row.kind) {
         case NavRow::Kind::Quick:
-            if (!draw_shell_folder_icon(c, row.icon_path, row.label, S(34), iy, isz, false))
-                draw_quick_access_icon(c, row.folder_kind, S(34), iy, isz);
-            text_r = pane_r - S(28);
-            draw_icon(c, IconId::PinIcon, pane_r - S(26), cy - S(5), S(11), theme_.nav_pin, theme_.nav_pin,
-                      &fonts_);
+            if (!draw_shell_folder_icon(c, row.icon_path, row.label, base_icon_x, iy, isz, false))
+                draw_quick_access_icon(c, row.folder_kind, base_icon_x, iy, isz);
+            if (!compact) {
+                text_r = pane_r - S(28);
+                draw_icon(c, IconId::PinIcon, pane_r - S(26), cy - S(5), S(11), theme_.nav_pin, theme_.nav_pin,
+                          &fonts_);
+            }
             break;
         case NavRow::Kind::Home:
-            if (!draw_shell_folder_icon(c, row.icon_path, row.label, S(34), iy, isz, false))
-                draw_user_icon(c, S(34), iy, isz, theme_.nav_text, theme_.accent);
+            if (!draw_shell_folder_icon(c, row.icon_path, row.label, base_icon_x, iy, isz, false))
+                draw_user_icon(c, base_icon_x, iy, isz, theme_.nav_text, theme_.accent);
             break;
         case NavRow::Kind::ThisPc:
-            if (!draw_shell_folder_icon(c, row.icon_path, row.label, S(34), iy, isz, false))
-                draw_pc_icon(c, S(34), iy, isz);
+            if (!draw_shell_folder_icon(c, row.icon_path, row.label, base_icon_x, iy, isz, false))
+                draw_pc_icon(c, base_icon_x, iy, isz);
             break;
         case NavRow::Kind::Drive: {
             const bool is_c = !row.path.empty() && (row.path[0] == L'C' || row.path[0] == L'c');
-            if (!draw_shell_folder_icon(c, row.icon_path, row.label, S(42), iy, isz, true)) {
+            const int drive_icon_x = S(compact ? 28 : 42);
+            if (!draw_shell_folder_icon(c, row.icon_path, row.label, drive_icon_x, iy, isz, true)) {
                 const int dw = S(15), dh = S(10);
-                draw_drive_icon(c, S(42), cy - dh / 2 + S(1), dw, dh, is_c, theme_.drive_led);
+                draw_drive_icon(c, drive_icon_x, cy - dh / 2 + S(1), dw, dh, is_c, theme_.drive_led);
             }
-            text_x = S(63);
+            text_x = S(compact ? 48 : 63);
             break;
         }
         case NavRow::Kind::Network:
-            if (!draw_shell_folder_icon(c, row.icon_path, row.label, S(34), iy, isz, false)) {
-                draw_pc_icon(c, S(34), iy, isz);
-                c.fill_circle(S(36), cy - S(1), S(5), theme_.accent);
-                c.fill_circle(S(36), cy - S(1), S(2), theme_.chrome);
+            if (!draw_shell_folder_icon(c, row.icon_path, row.label, base_icon_x, iy, isz, false)) {
+                draw_pc_icon(c, base_icon_x, iy, isz);
+                c.fill_circle(base_icon_x + S(2), cy - S(1), S(5), theme_.accent);
+                c.fill_circle(base_icon_x + S(2), cy - S(1), S(2), theme_.chrome);
             }
             break;
         case NavRow::Kind::Recycle:
-            if (!draw_shell_folder_icon(c, row.icon_path, row.label, S(34), iy, isz, false))
-                draw_icon(c, IconId::CmdDelete, S(34), iy, isz, theme_.nav_text, theme_.accent, &fonts_);
+            if (!draw_shell_folder_icon(c, row.icon_path, row.label, base_icon_x, iy, isz, false))
+                draw_icon(c, IconId::CmdDelete, base_icon_x, iy, isz, theme_.nav_text, theme_.accent, &fonts_);
             break;
         }
         if (text_r > text_x)

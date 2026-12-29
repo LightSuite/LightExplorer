@@ -15,9 +15,9 @@ constexpr COLORREF kBadgeGreen = RGB(43, 93, 68);
 constexpr COLORREF kBadgeOrange = RGB(196, 62, 28);
 constexpr COLORREF kZipTop = RGB(74, 58, 146);
 constexpr COLORREF kZipBottom = RGB(109, 82, 169);
-constexpr COLORREF kManilaTab = RGB(196, 174, 115);
-constexpr COLORREF kManila = RGB(208, 187, 129);
-constexpr COLORREF kManilaLight = RGB(212, 193, 138);
+constexpr COLORREF kManilaTab = RGB(223, 181, 73);
+constexpr COLORREF kManila = RGB(244, 204, 102);
+constexpr COLORREF kManilaLight = RGB(252, 220, 124);
 constexpr COLORREF kPageEdge = RGB(174, 180, 186);
 constexpr float kPi = 3.14159265f;
 

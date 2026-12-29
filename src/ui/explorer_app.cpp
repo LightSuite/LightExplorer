@@ -169,7 +169,7 @@ double ExplorerApp::menu_open_progress(const Menu& menu) const
         return 1.0;
     const double t = static_cast<double>(elapsed) / static_cast<double>(menu.anim_duration_ms);
     const double inv = 1.0 - t;
-    return 1.0 - inv * inv * inv;  // ease-out cubic
+    return 1.0 - inv * inv;  // gentle ease-out (crisp, no rubbery cubic snap)
 }
 
 bool ExplorerApp::menu_animating() const
@@ -1791,11 +1791,11 @@ void ExplorerApp::open_menu(MenuKind kind, POINT anchor, bool from_context)
     m.anim_origin = anchor;
     if (from_context) {
         m.anim_dx = 0;
-        m.anim_dy = 4;
-        m.anim_scale = true;
+        m.anim_dy = 2;
+        m.anim_scale = false;
     } else {
         m.anim_dx = 0;
-        m.anim_dy = 6;
+        m.anim_dy = 2;
         m.anim_scale = false;
     }
     menus_.push_back(std::move(m));
@@ -1859,7 +1859,7 @@ void ExplorerApp::open_submenu(MenuKind kind, bool focus_first, int parent_row, 
     sub.animating = true;
     sub.anim_start_ms = menu_clock_now();
     sub.anim_duration_ms = kMenuOpenMs;
-    sub.anim_dx = -6;
+    sub.anim_dx = -2;
     sub.anim_dy = 0;
     sub.anim_scale = false;
     sub.anim_origin = { sub.anchor.x, sub.anchor.y };
@@ -1871,7 +1871,7 @@ void ExplorerApp::open_submenu(MenuKind kind, bool focus_first, int parent_row, 
         const Menu& p = menus_[level];
         Menu& sm = menus_[level + 1];
         const bool flipped_left = static_cast<int>(sm.rect.right) <= static_cast<int>(p.rect.left) + S(4);
-        sm.anim_dx = flipped_left ? 6 : -6;
+        sm.anim_dx = flipped_left ? 2 : -2;
         sm.anim_origin = { flipped_left ? static_cast<int>(sm.rect.right) : static_cast<int>(sm.rect.left),
                            static_cast<int>(sm.rect.top) };
         if (focus_first) {

@@ -2178,6 +2178,7 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         r.error = L"Could not update the Explorer integration.";
         return r;
     }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     r.ok = true;
     return r;
 }

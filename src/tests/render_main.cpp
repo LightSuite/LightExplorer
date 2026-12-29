@@ -2242,7 +2242,7 @@ void flow_context(FlowReport& r)
                     m.items[2].submenu == MenuKind::GroupSub &&
                     (m.rect.right - m.rect.left) == 238 && (m.rect.bottom - m.rect.top) == 224 &&
                     (m.items[0].rect.bottom - m.items[0].rect.top) == 24 &&
-                    m.anim_scale && m.anim_dy > 0 && app.menu_animating();
+                    !m.anim_scale && m.anim_dy > 0 && app.menu_animating();
         }
         r.check("background_context_win11_layout", bg_ok);
         app.key_down(VK_ESCAPE, false, false, false);
@@ -2305,7 +2305,7 @@ void flow_context(FlowReport& r)
                  m.items[2].submenu == MenuKind::OpenWithSub &&
                  m.items[7].submenu == MenuKind::SendToSub &&
                  menu_item_by_label(m, L"Show more options") == nullptr &&
-                 (m.rect.right - m.rect.left) == 238 && m.anim_scale;
+                 (m.rect.right - m.rect.left) == 238 && !m.anim_scale && m.anim_dy > 0;
         }
         r.check("file_context_win11_structure", ok);
         bool ow_ok = false, st_ok = false;

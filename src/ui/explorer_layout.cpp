@@ -529,7 +529,8 @@ void ExplorerApp::relayout_nav_pane()
     if (tabs_.empty() || !show_nav_pane_)
         return;
     const TabState& t = tab();
-    const int row_h = S(kNavRowItemH);
+    const bool compact = compact_view_;
+    const int row_h = S(compact ? 24 : kNavRowItemH);
     const int x0 = S(2);
     const int x1 = std::max(x0 + S(60), static_cast<int>(layout_.nav_pane.right) - S(2));
     int y = layout_.content_top + S(kNavTop);
@@ -549,9 +550,9 @@ void ExplorerApp::relayout_nav_pane()
         }
         row.rect = { x0, y, x1, y + row_h };
         row.selected = (!path.empty() && core::iequals(t.path, path));
-        row.show_chevron = show_chevron;
-        row.has_chevron = interactive_chevron;
-        row.chevron = { S(4), y + S(4), S(28), y + S(28) };
+        row.show_chevron = show_chevron && !compact;
+        row.has_chevron = interactive_chevron && !compact;
+        row.chevron = row.has_chevron ? RECT{ S(4), y + S(4), S(28), y + S(28) } : RECT{};
         row.folder_kind = folder_kind;
         layout_.nav_rows.push_back(row);
         y += row_h;
@@ -569,8 +570,8 @@ void ExplorerApp::relayout_nav_pane()
     }
     if (!pinned_.empty()) {
         layout_.has_nav_sep = true;
-        layout_.nav_sep_y = y + S(kNavQuickGapTop);
-        y = layout_.nav_sep_y + S(kNavQuickGapBottom);
+        layout_.nav_sep_y = y + S(compact ? 8 : kNavQuickGapTop);
+        y = layout_.nav_sep_y + S(compact ? 8 : kNavQuickGapBottom);
     }
     const std::wstring home = platform_.home_dir();
     add_row(NavRow::Kind::Home, core::file_name(home), home, true, false, -1);
