@@ -2,6 +2,8 @@
 
 Format: `date | intent | summary | commit`
 
+- 2026-12-29 | README overhaul + new cold-start comparison GIF/screenshots | Rewrote README product-first (lean, technical section short); replaced docs/screenshots with fresh current-build renders (thispc, folder-large-icons, pictures-preview, details-pane, context-menu, more-options, folder-dark, home, picker, settings); new docs/screenshots/demo.gif records independent cold starts on this PC's HDD: first window 1.70 vs 0.23 s, 304-item heavy folder 2.39 vs 0.30 s, search "evanescence" in F:\SoulseekQt 4.98 vs 1.75 s; real Explorer vs LightExplorer 0.1.21 sidebars visible, Explorer index warning hidden; PrintWindow frames, no desktop recording. | pending
+
 - 2026-12-29 | v0.1.21 non-aggressive search + privacy audit + release | Search commits only on Enter or magnifier click (typing edits query locally; clear restores folder; Enter/magnifier commit; search_go hit rect and clear moved left; tests updated; tests 253, flows 16/436); privacy audit of tracked code found no PC-specific paths/usernames/machine names/secrets (only neutral fixtures and public publisher/docs text; F:\ example genericized earlier). Release v0.1.21 packaged/pushed. | pending
 
 - 2026-12-29 | v0.1.20 taskbar visibility option + native Open in Windows Explorer | Options submenu toggle "Show LightExplorer in taskbar" (persisted settings.show_in_taskbar default true; ITaskbarList DeleteTab/AddTab live, applied at startup; picker unaffected); "Open in Windows Explorer" now launches real %WINDIR%\explorer.exe via CreateProcessW with path or /select, bypassing App Paths/HKCU default manager overrides. | pending
