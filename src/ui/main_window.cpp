@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include <oleacc.h>
+#include <shobjidl.h>
 #include <windowsx.h>
 
 #include "app_version.h"
@@ -412,6 +413,7 @@ bool MainWindow::create()
         sync_animation_timer();
         sync_caret_timer();
     });
+    app_->set_taskbar_visibility_callback([this](bool visible) { apply_taskbar_visibility(visible); });
     app_->set_async_invalidate_callback([this]() {
         if (!hwnd_ || closing_)
             return;
@@ -507,6 +509,8 @@ bool MainWindow::create()
         apply_window_cloak(hwnd_, false);
     if (picker)
         SetForegroundWindow(hwnd_);
+    else
+        apply_taskbar_visibility(app_->show_in_taskbar());
     if (animate_open) {
         open_fade_start_ = GetTickCount64();
         open_timer_ = SetTimer(hwnd_, kOpenFadeTimerId, kCloseFadeFrameMs, nullptr);
@@ -532,6 +536,24 @@ void MainWindow::apply_theme()
 {
     if (hwnd_ && app_)
         apply_window_theme(hwnd_, app_->theme());
+}
+
+void MainWindow::apply_taskbar_visibility(bool visible)
+{
+    if (!hwnd_ || picker_mode_ != 0)
+        return;
+    ITaskbarList* tb = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER, IID_ITaskbarList,
+                                reinterpret_cast<void**>(&tb))) ||
+        !tb)
+        return;
+    if (SUCCEEDED(tb->HrInit())) {
+        if (visible)
+            tb->AddTab(hwnd_);
+        else
+            tb->DeleteTab(hwnd_);
+    }
+    tb->Release();
 }
 
 void MainWindow::sync_accessible(bool force)

@@ -46,6 +46,7 @@ private:
     void sync_caret_timer();
     void paint(HDC hdc);
     void apply_theme();
+    void apply_taskbar_visibility(bool visible);
     void sync_accessible(bool force = false);
 
     HINSTANCE instance_ = nullptr;

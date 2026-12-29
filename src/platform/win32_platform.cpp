@@ -1697,6 +1697,8 @@ void Win32Platform::show_properties(const std::wstring& path)
 
 void Win32Platform::show_in_explorer(const std::wstring& path)
 {
+    // Launch the real Windows Explorer by absolute path with CreateProcessW so neither App Paths
+    // nor our HKCU folder/drive defaults can loop back into LightExplorer.
     std::wstring params;
     if (core::is_this_pc(path) || path.empty())
         params = L"shell:MyComputerFolder";
@@ -1704,14 +1706,26 @@ void Win32Platform::show_in_explorer(const std::wstring& path)
         params = L"\"" + core::normalize_path_lexical(path) + L"\"";
     else
         params = L"/select,\"" + core::normalize_path_lexical(path) + L"\"";
-    SHELLEXECUTEINFOW sei{};
-    sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_FLAG_NO_UI;
-    sei.lpVerb = L"open";
-    sei.lpFile = L"explorer.exe";
-    sei.lpParameters = params.c_str();
-    sei.nShow = SW_SHOWNORMAL;
-    ShellExecuteExW(&sei);
+    wchar_t windir[MAX_PATH]{};
+    const UINT n = GetWindowsDirectoryW(windir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH)
+        return;
+    const std::wstring exe = std::wstring(windir, n) + L"\\explorer.exe";
+    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return;
+    std::wstring cmd = L"\"" + exe + L"\" " + params;
+    std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
+    mutable_cmd.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_SHOWNORMAL;
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                       &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
 }
 
 void Win32Platform::open_shell_folder(const std::wstring& shell_uri)

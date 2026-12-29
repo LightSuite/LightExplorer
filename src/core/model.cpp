@@ -1108,6 +1108,7 @@ std::wstring settings_serialize(const Settings& input)
     line(L"item_check_boxes", std::to_wstring(b(s.item_check_boxes)));
     line(L"details_pane", std::to_wstring(b(s.details_pane)));
     line(L"preview_pane", std::to_wstring(b(s.preview_pane)));
+    line(L"show_in_taskbar", std::to_wstring(b(s.show_in_taskbar)));
     line(L"nav_pane_width", std::to_wstring(s.nav_pane_width));
     line(L"pane_width", std::to_wstring(s.pane_width));
     line(L"theme_mode", std::to_wstring(s.theme_mode));
@@ -1208,6 +1209,7 @@ Settings settings_parse(const std::wstring& text)
         else if (key == L"item_check_boxes") s.item_check_boxes = to_int(value, 0) != 0;
         else if (key == L"details_pane") s.details_pane = to_int(value, 0) != 0;
         else if (key == L"preview_pane") s.preview_pane = to_int(value, 0) != 0;
+        else if (key == L"show_in_taskbar") s.show_in_taskbar = to_int(value, 1) != 0;
         else if (key == L"nav_pane_width") s.nav_pane_width = to_int(value, s.nav_pane_width);
         else if (key == L"nav_width") s.nav_pane_width = to_int(value, s.nav_pane_width);  // legacy key
         else if (key == L"pane_width") s.pane_width = to_int(value, s.pane_width);

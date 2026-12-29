@@ -1255,7 +1255,9 @@ void flow_menus(FlowReport& r)
     clock_ms += 501;
     app.animation_tick();
     r.check("more_options_submenu", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::MoreOptions &&
-                                        app.menus()[1].items.size() == 5);
+                                        app.menus()[1].items.size() == 6 &&
+                                        app.menus()[1].items[5].label == L"Show LightExplorer in taskbar" &&
+                                        app.menus()[1].items[5].checked && app.menus()[1].items[5].toggle);
     app.key_down(VK_ESCAPE, false, false, false);
     app.key_down(VK_ESCAPE, false, false, false);
     f.fake.dev_flag = true;

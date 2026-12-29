@@ -142,6 +142,7 @@ struct Settings {
     bool item_check_boxes = false;
     bool details_pane = false;
     bool preview_pane = false;
+    bool show_in_taskbar = true;
     int nav_pane_width = 197;  // resizable navigation pane (160..420 logical px)
     int pane_width = 275;
     int theme_mode = 0;  // 0 system, 1 light, 2 dark

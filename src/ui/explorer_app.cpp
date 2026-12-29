@@ -53,6 +53,7 @@ void ExplorerApp::initialize(bool fresh_window)
     item_check_boxes_ = s.item_check_boxes;
     preview_pane_ = s.preview_pane;
     details_pane_ = s.details_pane && !preview_pane_;
+    show_in_taskbar_ = s.show_in_taskbar;
     nav_width_ = std::clamp(s.nav_pane_width, kNavMinW, kNavMaxW);
     pane_width_ = std::clamp(s.pane_width, 220, 640);
     columns_ = s.columns;
@@ -246,6 +247,7 @@ core::Settings ExplorerApp::current_settings() const
     s.item_check_boxes = item_check_boxes_;
     s.details_pane = details_pane_;
     s.preview_pane = preview_pane_;
+    s.show_in_taskbar = show_in_taskbar_;
     s.nav_pane_width = nav_width_;
     s.pane_width = pane_width_;
     s.theme_mode = theme_mode_;
@@ -2774,6 +2776,9 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         add(L"Use LightExplorer as default file manager", Command::MoreDefaultManager,
             IconId::None, platform_.shell_default_manager(), false, walls_ok);
         items.back().toggle = true;
+        add(L"Show LightExplorer in taskbar", Command::MoreShowInTaskbar,
+            IconId::None, show_in_taskbar_, false, true);
+        items.back().toggle = true;
         break;
     }
     case MenuKind::Context: {
@@ -3121,6 +3126,13 @@ void ExplorerApp::execute_command(Command command, int data)
                                    r.error.empty() ? L"Could not update the default file manager." : r.error);
         break;
     }
+    case Command::MoreShowInTaskbar:
+        show_in_taskbar_ = !show_in_taskbar_;
+        if (on_taskbar_visibility_)
+            on_taskbar_visibility_(show_in_taskbar_);
+        set_notice(show_in_taskbar_ ? L"LightExplorer is shown in the taskbar."
+                                    : L"LightExplorer is hidden from the taskbar.");
+        break;
     case Command::CmdExtractAll:
     case Command::CtxExtractAll: cmd_extract_selected(); break;
     case Command::CmdStatusDetails: cmd_status_details(); break;

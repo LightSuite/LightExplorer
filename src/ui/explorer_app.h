@@ -87,6 +87,7 @@ enum class Command {
     MoreOpenInExplorer,
     MoreFolderVerb,
     MoreDefaultManager,
+    MoreShowInTaskbar,
     CmdExtractAll,
     CmdStatusDetails,
     CmdStatusPreview,
@@ -409,6 +410,8 @@ public:
     // Optional coalesced invalidation for async worker completions (icons/thumbnails). When set,
     // the host may batch them into one frame instead of repainting per completed item.
     void set_async_invalidate_callback(std::function<void()> cb) { on_invalidate_async_ = std::move(cb); }
+    void set_taskbar_visibility_callback(std::function<void(bool)> cb) { on_taskbar_visibility_ = std::move(cb); }
+    bool show_in_taskbar() const { return show_in_taskbar_; }
     void set_close_callback(std::function<void()> cb) { on_close_ = std::move(cb); }
     void set_picker_mode(int mode, const std::wstring& out_path);
     void set_picker_request(const core::PickerRequest& request);
@@ -774,6 +777,7 @@ private:
     bool item_check_boxes_ = false;
     bool preview_pane_ = false;
     bool details_pane_ = false;
+    bool show_in_taskbar_ = true;
     int nav_width_ = 222;
     int pane_width_ = 275;
     int theme_mode_ = 0;
@@ -915,6 +919,7 @@ private:
 
     std::function<void()> on_invalidate_;
     std::function<void()> on_invalidate_async_;
+    std::function<void(bool)> on_taskbar_visibility_;
     std::function<void()> on_close_;
     std::function<POINT(POINT)> client_to_screen_;
     std::function<void()> on_show_window_;
