@@ -25,6 +25,8 @@ constexpr UINT kCloseFadeFrameMs = 15;
 constexpr int kCloseFadeMs = 140;       // short Win11-style close fade (120-150 ms)
 constexpr UINT_PTR kLightLinkTimerId = 3;
 constexpr UINT kLightLinkIntervalMs = 1000;  // LightLink publish tick (dirty-checked + 2 s heartbeat)
+constexpr UINT_PTR kCoalesceInvalidateTimerId = 4;
+constexpr UINT kCoalesceInvalidateMs = 15;  // batch async icon/thumbnail completions into one frame
 
 bool system_animations_enabled()
 {
@@ -169,9 +171,31 @@ bool MainWindow::create()
     GetClientRect(hwnd_, &client);
     app_->set_size(std::max<int>(320, client.right - client.left), std::max<int>(240, client.bottom - client.top));
     app_->set_invalidate_callback([this]() {
+        if (coalesce_timer_) {
+            KillTimer(hwnd_, kCoalesceInvalidateTimerId);
+            coalesce_timer_ = 0;
+        }
         if (hwnd_)
             InvalidateRect(hwnd_, nullptr, FALSE);
         sync_animation_timer();
+    });
+    app_->set_async_invalidate_callback([this]() {
+        if (!hwnd_ || closing_)
+            return;
+        const uint64_t now = GetTickCount64();
+        if (now - last_async_paint_ms_ >= kCoalesceInvalidateMs) {
+            // Leading edge: first completion after a quiet period paints immediately.
+            last_async_paint_ms_ = now;
+            if (coalesce_timer_) {
+                KillTimer(hwnd_, kCoalesceInvalidateTimerId);
+                coalesce_timer_ = 0;
+            }
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else if (!coalesce_timer_) {
+            const UINT delay = static_cast<UINT>(
+                std::max<uint64_t>(1, last_async_paint_ms_ + kCoalesceInvalidateMs - now));
+            coalesce_timer_ = SetTimer(hwnd_, kCoalesceInvalidateTimerId, delay, nullptr);
+        }
     });
     app_->set_close_callback([this]() {
         if (hwnd_)
@@ -517,6 +541,14 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
                 app_->lightlink_tick();
             return 0;
         }
+        if (wparam == kCoalesceInvalidateTimerId) {
+            KillTimer(hwnd_, kCoalesceInvalidateTimerId);
+            coalesce_timer_ = 0;
+            last_async_paint_ms_ = GetTickCount64();
+            if (hwnd_ && !closing_)
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
         if (wparam == kCloseFadeTimerId) {
             const uint64_t elapsed = GetTickCount64() - close_fade_start_;
             if (elapsed >= static_cast<uint64_t>(kCloseFadeMs)) {
@@ -687,6 +719,10 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (close_timer_) {
             KillTimer(hwnd_, kCloseFadeTimerId);
             close_timer_ = 0;
+        }
+        if (coalesce_timer_) {
+            KillTimer(hwnd_, kCoalesceInvalidateTimerId);
+            coalesce_timer_ = 0;
         }
         KillTimer(hwnd_, kLightLinkTimerId);
         if (channel_)

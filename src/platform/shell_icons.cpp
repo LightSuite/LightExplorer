@@ -78,6 +78,15 @@ bool load_path_icon_worker(const std::wstring& path, int px, bool link_overlay, 
     return ok;
 }
 
+bool load_ext_icon_worker(const std::wstring& name, int px, core::IconImage& out)
+{
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool ok = shell_image::shell_icon_from_extension(name, px, out);
+    if (SUCCEEDED(com))
+        CoUninitialize();
+    return ok;
+}
+
 class ShellIconProvider : public core::IconProvider {
 public:
     explicit ShellIconProvider(std::function<void(std::function<void()>)> dispatch)
@@ -86,48 +95,46 @@ public:
         state_->dispatch = std::move(dispatch);
     }
 
+    // Paint-safe: cache lookup only for both path-based and extension-keyed icons.
     const core::IconImage* file_icon(const core::FileEntry& entry, int px) override
     {
         if (px <= 0)
             return nullptr;
-        if (core::icon_path_based(entry)) {
-            const std::wstring key = core::path_icon_cache_key(entry.path, entry.mtime, px);
-            return state_->path_cache.find(key);
-        }
-        const std::wstring key = core::ext_icon_cache_key(entry.name, px);
-        if (const core::IconImage* cached = state_->ext_cache.find(key))
-            return cached;
-        if (state_->failed.count(key))
-            return nullptr;
-        core::IconImage image;
-        if (!shell_image::shell_icon_from_extension(entry.name, px, image)) {
-            if (state_->failed.size() >= kFailedCap)
-                state_->failed.clear();
-            state_->failed.insert(key);
-            return nullptr;
-        }
-        return state_->ext_cache.insert(key, std::move(image));
+        if (core::icon_path_based(entry))
+            return state_->path_cache.find(core::path_icon_cache_key(entry.path, entry.mtime, px));
+        return state_->ext_cache.find(core::ext_icon_cache_key(entry.name, px));
     }
 
     bool request_icon(const core::FileEntry& entry, int px, std::function<void()> done) override
     {
-        if (px <= 0 || !core::icon_path_based(entry) || !state_->dispatch)
+        if (px <= 0 || !state_->dispatch)
             return false;
-        const std::wstring key = core::path_icon_cache_key(entry.path, entry.mtime, px);
-        if (state_->path_cache.contains(key) || state_->pending.count(key) || state_->failed.count(key))
+        const bool path_based = core::icon_path_based(entry);
+        const std::wstring key = path_based ? core::path_icon_cache_key(entry.path, entry.mtime, px)
+                                            : core::ext_icon_cache_key(entry.name, px);
+        const bool cached = path_based ? state_->path_cache.contains(key) : state_->ext_cache.contains(key);
+        if (cached || state_->pending.count(key) || state_->failed.count(key))
             return false;
         state_->pending.insert(key);
         std::shared_ptr<ProviderState> state = state_;
-        const std::wstring path = entry.path;
+        std::wstring path = entry.path;
+        std::wstring name = entry.name;
         const std::wstring ext = core::extension_lower(entry.name);
-        const bool link_overlay = !entry.is_dir && (ext == L".lnk" || ext == L".url");
-        std::thread([state, key, path, px, link_overlay, done = std::move(done)]() {
+        const bool link_overlay = path_based && !entry.is_dir && (ext == L".lnk" || ext == L".url");
+        // Resolve shell extension/path icons on a worker (system image list / shell lookups can
+        // take tens of ms on first use); paint keeps drawing the vector fallback until cached.
+        std::thread([state, key, path_based, path = std::move(path), name = std::move(name), px, link_overlay,
+                     done = std::move(done)]() {
             core::IconImage image;
-            const bool ok = load_path_icon_worker(path, px, link_overlay, image);
-            auto deliver = [state, key, ok, image = std::move(image), done = std::move(done)]() mutable {
+            const bool ok = path_based ? load_path_icon_worker(path, px, link_overlay, image)
+                                       : load_ext_icon_worker(name, px, image);
+            auto deliver = [state, key, path_based, ok, image = std::move(image), done = std::move(done)]() mutable {
                 state->pending.erase(key);
                 if (ok && image.w > 0 && image.h > 0 && !image.bgra.empty()) {
-                    state->path_cache.insert(key, std::move(image));
+                    if (path_based)
+                        state->path_cache.insert(key, std::move(image));
+                    else
+                        state->ext_cache.insert(key, std::move(image));
                 } else {
                     if (state->failed.size() >= kFailedCap)
                         state->failed.clear();

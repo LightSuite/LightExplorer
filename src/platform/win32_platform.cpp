@@ -99,20 +99,20 @@ std::wstring shell_type_name_cached(const std::wstring& path, const std::wstring
             return it->second;
     }
     std::wstring type;
+    // Association probe first (no per-file disk access): a real-path SHGetFileInfo call costs
+    // ~3-4x more on cold shell association init and enumeration runs before the folder paints.
+    const std::wstring ext = core::extension_lower(name);
+    const std::wstring probe = is_dir ? std::wstring(L"folder")
+                                      : (ext.empty() ? std::wstring(L"file") : (L"x" + ext));
+    const DWORD attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
     SHFILEINFOW sfi{};
-    // Existing paths first (no forced attributes) so per-file shell types are honored.
-    if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_TYPENAME) && sfi.szTypeName[0]) {
+    if (SHGetFileInfoW(probe.c_str(), attrs, &sfi, sizeof(sfi),
+                       SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) &&
+        sfi.szTypeName[0]) {
         type = sfi.szTypeName;
-    } else {
-        // Virtual/unknown paths fall back to extension-based shell association.
-        const std::wstring probe = is_dir ? std::wstring(L"folder")
-                                          : (name.empty() ? std::wstring(L"file") : name);
-        const DWORD attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
-        SHFILEINFOW virt{};
-        if (SHGetFileInfoW(probe.c_str(), attrs, &virt, sizeof(virt),
-                           SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) &&
-            virt.szTypeName[0])
-            type = virt.szTypeName;
+    } else if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_TYPENAME) && sfi.szTypeName[0]) {
+        // Existing path fallback (no forced attributes) for shell types without an association.
+        type = sfi.szTypeName;
     }
     if (type.empty())
         type = core::type_name_for(name, is_dir);
@@ -262,12 +262,17 @@ bool write_text_atomic(const std::wstring& path, const std::wstring& text)
     return true;
 }
 
-std::vector<core::FileEntry> enumerate_impl(const std::wstring& path, bool show_hidden,
-                                            core::CancelToken* cancel, std::wstring& error, bool& cancelled)
+std::vector<core::FileEntry> enumerate_impl(
+    const std::wstring& path, bool show_hidden, core::CancelToken* cancel, std::wstring& error,
+    bool& cancelled, const std::function<void(std::vector<core::FileEntry>)>& progress = {})
 {
     cancelled = false;
     error.clear();
     std::vector<core::FileEntry> entries;
+    if (cancel && cancel->cancelled.load()) {
+        cancelled = true;
+        return entries;
+    }
     const std::wstring pattern = core::join_path(path, L"*");
     WIN32_FIND_DATAW fd{};
     HANDLE handle = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
@@ -285,9 +290,16 @@ std::vector<core::FileEntry> enumerate_impl(const std::wstring& path, bool show_
             return entries;
         }
     }
+    // Progressive enumeration: deliver a small first batch quickly so slow/HDD folders start
+    // painting items (and their async icons/thumbnails) while the rest of the directory loads.
+    constexpr size_t kFirstBatch = 12;
+    constexpr size_t kBatch = 64;
+    constexpr uint64_t kBatchMs = 50;
+    size_t batch_limit = kFirstBatch;
+    uint64_t last_flush = GetTickCount64();
     size_t scanned = 0;
     do {
-        if (cancel && ((++scanned & 255u) == 0) && cancel->cancelled.load()) {
+        if (cancel && ((++scanned & 63u) == 0) && cancel->cancelled.load()) {
             cancelled = true;
             break;
         }
@@ -310,6 +322,17 @@ std::vector<core::FileEntry> enumerate_impl(const std::wstring& path, bool show_
         e.is_text = !e.is_dir && core::is_text_file(e.name);
         e.type_name = shell_type_name_cached(e.path, e.name, e.is_dir);
         entries.push_back(std::move(e));
+        if (progress) {
+            const uint64_t now = GetTickCount64();
+            if (entries.size() >= batch_limit ||
+                (entries.size() >= kFirstBatch && now - last_flush >= kBatchMs)) {
+                progress(std::move(entries));
+                entries.clear();
+                entries.reserve(kBatch);
+                batch_limit = kBatch;
+                last_flush = GetTickCount64();
+            }
+        }
     } while (FindNextFileW(handle, &fd));
     FindClose(handle);
     return entries;
@@ -439,7 +462,8 @@ bool decode_thumbnail(const std::wstring& path, int px, core::CancelToken* cance
     bool ok = false;
     if (!cancel || !cancel->cancelled.load()) {
         core::IconImage shell_thumb;
-        if (platform::shell_image::shell_thumbnail_from_path(path, px, shell_thumb) &&
+        if (platform::shell_image::shell_thumbnail_from_path(path, px, shell_thumb,
+                                                             cancel ? &cancel->cancelled : nullptr) &&
             shell_thumb.w > 0 && shell_thumb.h > 0 && !shell_thumb.bgra.empty()) {
             result.w = shell_thumb.w;
             result.h = shell_thumb.h;
@@ -763,18 +787,32 @@ std::shared_ptr<core::CancelToken> Win32Platform::request_enum(uint64_t generati
     auto token = std::make_shared<core::CancelToken>();
     auto shared = shared_;
     std::thread([token, shared, generation, path, show_hidden, done = std::move(done)]() {
+        auto done_fn = std::make_shared<std::function<void(core::EnumResult)>>(std::move(done));
+        auto post = [shared, done_fn](core::EnumResult result) {
+            auto deliver = [done_fn, result = std::move(result)]() mutable {
+                if (done_fn && *done_fn)
+                    (*done_fn)(std::move(result));
+            };
+            if (shared && shared->dispatch)
+                shared->dispatch(std::move(deliver));
+        };
+        auto progress = [&](std::vector<core::FileEntry> batch) {
+            if (token->cancelled.load())
+                return;
+            core::EnumResult partial;
+            partial.generation = generation;
+            partial.path = path;
+            partial.entries = std::move(batch);
+            partial.partial = true;
+            post(std::move(partial));
+        };
         core::EnumResult result;
         result.generation = generation;
         result.path = path;
-        result.entries = enumerate_impl(path, show_hidden, token.get(), result.error, result.cancelled);
+        result.entries = enumerate_impl(path, show_hidden, token.get(), result.error, result.cancelled, progress);
         if (token->cancelled.load())
             result.cancelled = true;
-        auto deliver = [done = std::move(done), result = std::move(result)]() mutable {
-            if (done)
-                done(std::move(result));
-        };
-        if (shared && shared->dispatch)
-            shared->dispatch(std::move(deliver));
+        post(std::move(result));
     }).detach();
     return token;
 }

@@ -344,11 +344,14 @@ bool shell_icon_from_extension(const std::wstring& name, int px, core::IconImage
     return false;
 }
 
-bool shell_thumbnail_from_path(const std::wstring& path, int px, core::IconImage& out)
+bool shell_thumbnail_from_path(const std::wstring& path, int px, core::IconImage& out,
+                               const std::atomic<bool>* cancel)
 {
     if (path.empty() || px <= 0)
         return false;
     std::lock_guard<std::mutex> lock(shell_call_mutex());
+    if (cancel && cancel->load())
+        return false;
     IShellItem* item = nullptr;
     if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_IShellItem,
                                            reinterpret_cast<void**>(&item))) ||

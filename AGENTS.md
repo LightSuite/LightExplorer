@@ -58,9 +58,9 @@ verbatim for this repo. Summary of non-negotiables:
   thumbnails + folder previews, GDI+ rotation, HKCU shell integration), `shell_image.*`
   (serialized IShellItemImageFactory / SHGetFileInfoW / system image list -> premultiplied
   BGRA; shared mutex because concurrent first shell calls drop shortcut overlays/fail) and
-  real `IconProvider` (`shell_icons.*`: extension-keyed in-memory system image list cache +
-  async path|mtime|size LRU cache for shell-resolved folder/app/shortcut/archive icons;
-  `.lnk`/`.url` use `SHGFI_LINKOVERLAY`).
+  real `IconProvider` (`shell_icons.*`: cache-only paint lookup + async worker resolution for
+  extension-keyed system image list icons and path|mtime|size LRU shell icons; `.lnk`/`.url`
+  use `SHGFI_LINKOVERLAY`; vector fallback draws while pending).
 - `src/ui/`: `theme.*`, `fonts.h`, `icons.*`, `text.*`, `gfx.*`, `metrics.h` plus
   `explorer_app.h` / `explorer_app.cpp` (state, actions, menus, thumbnails) /
   `explorer_layout.cpp` (single-source geometry + visuals) / `explorer_input.cpp`
@@ -87,6 +87,14 @@ verbatim for this repo. Summary of non-negotiables:
 - Real-file DEV fixtures: `python scripts\make-fixtures.py [--out <dir>]` (default
   `build\qa\fixtures`; dev-only, never packaged). Use it + `LightExplorer-DEV.exe --dev
   --path <folder>` for PrintWindow smoke of real icons/thumbnails/previews/toggles.
+- Micro benchmark (DEV-only): `python scripts\bench_fixtures.py`
+  (synthetic tree under `build\qa\bench\fixtures`), then
+  `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench.ps1 [-Focus]
+  [-FixturesDir F:\LightExplorerBench\<tree>] [-Runs N]` -> `build\LightExplorerBench.exe`
+  prints per-scenario p50/p95 + counters (items, first items/content ready, paints, icon/thumb
+  requests, UI stalls, bytes) using the real platform workers; never user folders/settings.
+  Optional process-level DEV open/close/reopen timing backs up/restores DEV settings and skips
+  if another DEV window exists; HDD runs use a fresh safe `F:\LightExplorerBench\<tree>`.
 - `scripts\release-local.ps1` builds/tests once and packages `dist\LightExplorer-v<ver>-win64.zip`,
   `-win64-setup.exe` and `.sha256`. Installing/relaunching is left to the parent delivery flow.
 
@@ -131,10 +139,15 @@ verbatim for this repo. Summary of non-negotiables:
 - Every interactive element updates paint/hover, hit-test, mouse move/down/up/leave and
   keyboard focus in the same edit. Hover/press resets on menu close and navigation.
 - Async work: enum, drives and thumbnail requests carry a generation/cancel token; stale
-  results are ignored. Worker threads capture only `shared_ptr` state/values, never the
-  window or platform `this`. Paint never blocks on disk/network/shell: path icons and
-  thumbnails resolve on workers (LRU caches keyed by path + mtime + px), extension icons use
-  the in-memory system image list, and the vector fallback draws while requests are pending.
+  results are ignored and pending thumbnails are cancelled on navigation/DPI change/shutdown
+  (queued shell thumbnail calls check cancellation after acquiring the serialized shell slot).
+  Enumeration streams progressive partial batches (`EnumResult::partial`, first 12 then 64
+  entries or 50 ms) arranged once per paint; `entries_dirty` coalesces queued batches into a
+  single rebuild. Worker threads capture only `shared_ptr` state/values, never the window or
+  platform `this`. Paint never blocks on disk/network/shell: path and extension icons plus
+  thumbnails resolve on workers (LRU caches keyed by path + mtime + px / ext + px), and the
+  vector fallback draws while requests are pending. Async completions use `invalidate_async`
+  (host coalesces into ~15 ms leading-edge frames) instead of repainting per item.
 - Marquee: `marquee_rect()` and `update_marquee_selection()` are the single source for paint
   and hit consistency; the Win32 host captures/releases the mouse around it and cancels on
   `WM_CAPTURECHANGED`; navigation resets it in `load_tab()`. Left-drag selects; right-button

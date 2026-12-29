@@ -134,7 +134,7 @@ bool ExplorerApp::draw_shell_folder_icon(Canvas& c, const std::wstring& path, co
         }
     }
     // Cache lookup only on the paint path; shell icons resolve on a worker (vector fallback).
-    icons_->request_icon(e, px, [this]() { invalidate(); });
+    request_icon_async(e, px);
     return false;
 }
 
@@ -147,8 +147,8 @@ void ExplorerApp::draw_item_icon(Canvas& c, const core::FileEntry& e, int x, int
                 return;
             }
         }
-        // Cache lookup only on the paint path; path-based shell icons resolve on a worker.
-        icons_->request_icon(e, px, [this]() { invalidate(); });
+        // Cache lookup only on the paint path; shell icons resolve on a worker.
+        request_icon_async(e, px);
     }
     draw_file_icon_fallback(c, e, x, y, px, &fonts_);
 }
@@ -187,6 +187,13 @@ void ExplorerApp::draw_thumb_or_icon(Canvas& c, const core::FileEntry& e, const 
 
 void ExplorerApp::paint(Canvas& c)
 {
+    if (!tabs_.empty()) {
+        TabState& t = tab();
+        if (t.loading && t.entries_dirty) {
+            t.entries_dirty = false;
+            rebuild_items(active_, true, true);
+        }
+    }
     relayout();
     // Window base / content area (#FFFFFF in light, #202020 in dark).
     c.fill_rect(0, 0, client_w_, client_h_, theme_.base);
@@ -1083,8 +1090,9 @@ void ExplorerApp::paint_content(Canvas& c)
     if (details)
         paint_details_header(c);
 
-    const bool empty = !t.loading && t.arrangement.items.empty();
-    if (empty || t.loading) {
+    // While a slow folder loads progressively, show the items already delivered (no loading
+    // overlay over them); the overlay only appears while the list is still empty.
+    if (t.arrangement.items.empty()) {
         std::wstring msg;
         if (t.loading) {
             msg = L"Loading\u2026";
