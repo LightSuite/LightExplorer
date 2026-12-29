@@ -1,0 +1,142 @@
+#pragma once
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include "core/platform.h"
+
+namespace tests {
+
+// In-memory Platform seam used by unit tests and the windowless render harness. It never
+// touches real files, the registry, the clipboard or the shell.
+class FakePlatform : public core::Platform {
+public:
+    FakePlatform();
+
+    // Neutral fixture matching the Win11 Explorer reference screens.
+    void seed_standard();
+
+    // ---- Platform ----
+    bool is_dev() const override { return dev_flag; }
+    core::AppIdentity identity() const override { return core::app_identity(dev_flag); }
+    std::wstring home_dir() const override { return L"C:\\Users\\Alex"; }
+    std::wstring known_folder(core::KnownFolder folder) const override;
+    std::wstring local_app_data() const override { return L"C:\\Users\\Alex\\AppData\\Local"; }
+    std::vector<core::DriveInfo> list_drives() const override { return drives_; }
+    std::vector<core::FileEntry> enumerate_dir(const std::wstring& path, bool show_hidden,
+                                               std::wstring& error) const override;
+    std::shared_ptr<core::CancelToken> request_enum(uint64_t generation, const std::wstring& path,
+                                                    bool show_hidden,
+                                                    std::function<void(core::EnumResult)> done) override;
+    void cancel_enum(const std::shared_ptr<core::CancelToken>& token) override;
+    void request_drives(std::function<void(std::vector<core::DriveInfo>)> done) override;
+    std::shared_ptr<core::CancelToken> request_thumb(const std::wstring& path, int px,
+                                                     std::function<void(core::ThumbResult)> done) override;
+    void cancel_thumb(const std::shared_ptr<core::CancelToken>& token) override;
+    std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) override;
+    bool dir_exists(const std::wstring& path) const override;
+
+    core::OpResult create_folder(const std::wstring& dir, const std::wstring& name) override;
+    core::OpResult create_text_file(const std::wstring& dir, const std::wstring& name) override;
+    core::OpResult create_bitmap_file(const std::wstring& dir, const std::wstring& name) override;
+    core::OpResult create_shortcut(const std::wstring& dir, const std::wstring& target,
+                                   const std::wstring& name) override;
+    core::OpResult create_zip_file(const std::wstring& dir, const std::wstring& name) override;
+    core::OpResult compress_to_zip(const std::vector<std::wstring>& paths, const std::wstring& dir,
+                                   const std::wstring& zip_name) override;
+    core::OpResult extract_archive(const std::wstring& zip_path, const std::wstring& dest_dir) override;
+    core::OpResult rename_item(const std::wstring& path, const std::wstring& new_name) override;
+    core::OpResult delete_items(const std::vector<std::wstring>& paths, bool permanent) override;
+    bool can_undo_delete() const override { return undo_available; }
+    core::OpResult undo_delete() override;
+    core::OpResult copy_items(const std::vector<std::wstring>& paths, const std::wstring& dest_dir,
+                              bool move) override;
+
+    bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) override;
+    bool get_clipboard_files(std::vector<std::wstring>& paths, bool& cut) override;
+    bool set_clipboard_text(const std::wstring& text) override;
+
+    void open_path(const std::wstring& path) override;
+    void open_with(const std::wstring& path) override;
+    void show_properties(const std::wstring& path) override;
+    void show_in_explorer(const std::wstring& path) override;
+    void open_shell_folder(const std::wstring& shell_uri) override;
+    void open_new_window(const std::wstring& path) override;
+    void open_folder_options() override;
+    void add_network_location() override;
+
+    core::OpResult set_as_background(const std::wstring& image_path) override;
+    core::OpResult run_as_admin(const std::wstring& path) override;
+    bool light_compressor_available() const override { return light_compressor; }
+    core::OpResult rotate_image(const std::wstring& image_path, bool left) override;
+    bool shell_folder_verb_registered() const override { return folder_verb; }
+    bool shell_default_manager() const override { return default_manager; }
+    core::OpResult set_shell_integration(bool folder_verb, bool default_manager) override;
+
+    core::Settings load_settings() override { return settings; }
+    void save_settings(const core::Settings& value) override;
+    void set_settings(const core::Settings& value) { settings = value; have_settings = true; }
+
+    // ---- test hooks ----
+    void put_dir(const std::wstring& full_path, uint64_t mtime, bool hidden = false);
+    void put_file(const std::wstring& full_path, uint64_t size, uint64_t mtime, bool hidden = false,
+                  const std::wstring& preview_text = std::wstring());
+    const std::vector<core::FileEntry>* table(const std::wstring& dir) const;
+    static core::ThumbResult make_photo(const std::wstring& name, int px);
+
+    bool dev_flag = false;
+    bool light_compressor = false;
+    bool folder_verb = false;
+    bool default_manager = false;
+    bool fail_integration = false;
+    bool have_settings = false;
+    core::Settings settings;
+    int save_count = 0;
+    mutable int thumb_requests = 0;
+    std::vector<std::wstring> ops_log;
+    std::vector<core::DriveInfo> drives_;
+    std::vector<std::wstring> clipboard;
+    bool clipboard_cut = false;
+    std::wstring clipboard_text;
+
+private:
+    struct UndoEntry {
+        std::wstring parent_key;
+        core::FileEntry entry;
+        std::wstring text;
+        bool has_text = false;
+    };
+    std::map<std::wstring, std::vector<core::FileEntry>> tables_;
+    std::map<std::wstring, std::wstring> text_files_;
+    std::vector<UndoEntry> undo_entries_;
+    bool undo_available = false;
+    static std::wstring key(const std::wstring& path);
+    std::vector<std::wstring> names_in(const std::wstring& dir) const;
+    core::ThumbResult make_folder_preview(const std::wstring& path, int px) const;
+    core::FileEntry* find_entry(const std::wstring& path, std::wstring* parent_key);
+};
+
+// In-memory async icon provider for harness tests: path-based entries queue a synthetic icon
+// keyed by path + mtime + size (deduplicated while pending) and complete via
+// complete_pending(), mirroring the real shell provider contract without touching the shell.
+class FakeIconProvider : public core::IconProvider {
+public:
+    const core::IconImage* file_icon(const core::FileEntry& entry, int px) override;
+    bool request_icon(const core::FileEntry& entry, int px, std::function<void()> done) override;
+    void complete_pending();
+    int request_count = 0;
+    int pending_count() const { return static_cast<int>(pending_.size()); }
+    int cache_count() const { return static_cast<int>(cache_.size()); }
+
+private:
+    struct Pending {
+        std::wstring path;
+        int px = 0;
+        std::function<void()> done;
+    };
+    std::map<std::wstring, core::IconImage> cache_;
+    std::map<std::wstring, Pending> pending_;
+};
+
+}  // namespace tests

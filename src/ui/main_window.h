@@ -1,0 +1,63 @@
+#pragma once
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <string>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "core/platform.h"
+
+namespace platform {
+class Win32Platform;
+}
+
+namespace ui {
+class ExplorerApp;
+}
+
+// Win32 custom-frame host: forwards messages to the headless ExplorerApp, blits its Canvas
+// and applies DWM Mica/dark/rounded attributes.
+class MainWindow {
+public:
+    MainWindow(HINSTANCE instance, bool dev, std::wstring start_path);
+    ~MainWindow();
+
+    bool create();
+    int run();
+
+private:
+    static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+    LRESULT handle(UINT msg, WPARAM wparam, LPARAM lparam);
+    void handle_window_command(int command);
+    void sync_window_state();
+    void sync_animation_timer();
+    void paint(HDC hdc);
+    void apply_theme();
+
+    HINSTANCE instance_ = nullptr;
+    HWND hwnd_ = nullptr;
+    bool dev_ = false;
+    std::wstring start_path_;
+    std::unique_ptr<platform::Win32Platform> platform_;
+    std::unique_ptr<core::IconProvider> icons_;
+    std::unique_ptr<ui::ExplorerApp> app_;
+    // Shared with worker threads: the window handle tasks are posted to (null once destroyed).
+    std::shared_ptr<std::atomic<HWND>> channel_;
+    int dpi_ = 96;
+    UINT_PTR animation_timer_ = 0;
+    UINT_PTR close_timer_ = 0;
+    uint64_t close_fade_start_ = 0;
+    bool closing_ = false;
+    bool mouse_tracking_ = false;
+    bool destroyed_ = false;
+    bool shutdown_done_ = false;
+    int exit_code_ = 0;
+};

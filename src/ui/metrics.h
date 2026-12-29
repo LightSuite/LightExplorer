@@ -1,0 +1,129 @@
+#pragma once
+
+#include "core/model.h"
+
+// Shared logical (96 DPI) geometry for the Explorer shell, matched to the measured
+// reference capture (EXPLORER_UI_SPEC.md). Paint, hit-test and layout all read these
+// through ExplorerApp::S(); never duplicate them in view code.
+namespace ui::metrics {
+
+constexpr int kTabStripH = 40;
+constexpr int kTabTop = 8;
+constexpr int kTabH = 32;
+constexpr int kTabRadius = 8;
+constexpr int kTabSlotW = 240;
+constexpr int kTabGap = 0;
+constexpr int kTabMinW = 96;
+constexpr int kTabMaxW = 240;
+constexpr int kNewTabOffset = 23;  // "+" center is 23 px right of the last tab edge
+constexpr int kNewTabW = 32;
+constexpr int kCaptionW = 46;
+constexpr int kCaptionH = 32;  // Win11 caption button hit rect, centered in the 40 px strip
+
+constexpr int kNavRowH = 48;
+constexpr int kNavDividerH = 1;
+constexpr int kCmdY = kTabStripH + kNavRowH + kNavDividerH;  // 89
+constexpr int kCmdH = 47;
+constexpr int kTopH = kCmdY + kCmdH;  // 136
+constexpr int kNavBtn = 32;
+constexpr int kNavBtnPitch = 48;
+constexpr int kNavBtnFirstCx = 26;  // back center x (client coords)
+constexpr int kNavBtnY = 8;         // relative to tab strip bottom (40 + 8 = 48)
+constexpr int kAddrLeft = 201;
+constexpr int kAddrTop = 8;  // 40 + 8 = 48
+constexpr int kAddrH = 32;
+constexpr int kSearchMaxW = 334;
+constexpr int kSearchMinW = 150;
+constexpr int kSearchRightMargin = 12;
+
+constexpr int kCmdBtnH = 36;
+constexpr int kCmdTop = 6;  // 89 + 6 = 95
+constexpr int kCmdIconBtnW = 42;
+constexpr int kCmdGap = 4;
+constexpr int kCmdPadX = 8;
+constexpr int kPillPad = 8;
+constexpr int kCmdChevronGap = 4;   // gap between a split label and its dropdown chevron
+constexpr int kCmdChevronSize = 12; // chevron glyph box (glyph_small)
+constexpr int kMoreDotDia = 3;     // Win11 "..." dot diameter (logical px, ~2.5-3 px)
+constexpr int kMoreDotGap = 4;     // clear gap between dots (logical px)
+constexpr int kMoreDotPitch = kMoreDotDia + kMoreDotGap;  // center-to-center spacing (7)
+constexpr int kMenuOpenMs = 150;   // Win11-style popup fade/slide duration (120-180 ms)
+
+constexpr int kStatusH = 28;
+constexpr int kNavDefaultW = 222;
+constexpr int kNavMinW = 160;
+constexpr int kNavMaxW = 420;
+constexpr int kNavDividerHot = 4;  // draggable half-zone around the nav/content divider (logical px)
+constexpr int kPaneDefaultW = 275;
+constexpr int kPadLeft = 15;
+constexpr int kPadTop = 6;
+constexpr int kPadBottom = 8;
+constexpr int kScrollReserve = 12;
+constexpr int kScrollbarW = 6;
+
+constexpr int kRowH = 28;
+constexpr int kListRowH = 26;
+constexpr int kDetailsHeaderH = 32;
+constexpr int kGroupGridH = 34;
+constexpr int kGroupRowH = 32;
+
+constexpr int kNavRowItemH = 32;
+constexpr int kNavTop = 6;
+constexpr int kNavQuickGapTop = 16;
+constexpr int kNavQuickGapBottom = 16;
+
+constexpr int kMenuRowH = 32;
+constexpr int kMenuSepH = 8;
+constexpr int kMenuPadY = 4;
+constexpr int kMenuRadius = 6;  // native Win11 flyout corner (~5-6 px logical)
+
+constexpr int kDialogW = 420;
+constexpr int kDialogH = 192;
+constexpr int kDialogPad = 24;
+constexpr int kButtonH = 32;
+constexpr int kButtonPadX = 18;
+
+constexpr int kTileCellW = 250;
+constexpr int kTileH = 52;
+constexpr int kTileGap = 4;
+constexpr int kTileIcon = 48;
+constexpr int kTileTextX = 57;
+constexpr int kTileContentH = 64;
+constexpr int kThisPcHeaderH = 28;
+constexpr int kCardW = 250;
+constexpr int kCardH = 52;
+constexpr int kCardGap = 4;
+
+struct GridSpec {
+    int cell_w;
+    int cell_h;
+    int icon_px;
+    int icon_top;
+    int name_top;
+    int name_h;
+    int secondary_top;
+    int secondary_h;
+};
+
+inline GridSpec grid_spec(core::ViewMode mode)
+{
+    switch (mode) {
+    case core::ViewMode::ExtraLarge:
+        return { 236, 204, 128, 12, 148, 18, 168, 14 };
+    case core::ViewMode::Large:
+        return { 196, 126, 76, 10, 92, 18, 111, 14 };
+    case core::ViewMode::Medium:
+        return { 132, 88, 48, 8, 62, 18, 0, 0 };
+    case core::ViewMode::Small:
+    default:
+        return { 100, 78, 32, 8, 46, 18, 0, 0 };
+    }
+}
+
+inline bool is_grid_view(core::ViewMode mode)
+{
+    return mode == core::ViewMode::ExtraLarge || mode == core::ViewMode::Large ||
+           mode == core::ViewMode::Medium || mode == core::ViewMode::Small;
+}
+
+}  // namespace ui::metrics

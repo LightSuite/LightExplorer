@@ -1,0 +1,117 @@
+# LightExplorer — Repo Agent Rules
+
+Extends global (`~/.config/opencode/AGENTS.md`) and workspace (`windows_tools/AGENTS.md`).
+Read `docs/agents/memory.md` first and update it at task close.
+
+## Purpose and architecture
+
+- Native Win32 C++17 file manager with Windows 11 File Explorer look & feel (Mica Alt
+  backdrop, rounded custom chrome, Segoe UI Variable, tabs, nav/command bars, all views,
+  menus, preview/details panes, real file operations, HKCU-only Explorer integration).
+- `src/core/`: pure model and helpers (`model.*`: entries/drives/tabs/settings, sorting,
+  grouping, filtering, formatting, path helpers, icon/thumb cache keys, audio detection, INI,
+  selection math, DEV validation), `explorer_integration.h` + `platform.cpp` (Explorer CLI
+  flags, integration result/exit codes, Start Menu shortcut specs) and the UI-free seams
+  (`platform.h`: `Platform`, `IconProvider`). No Win32 UI; tested by `src/tests/test_main.cpp`.
+- `src/platform/`: real `Platform` (`win32_platform.*`: settings, enumeration, drives, file
+  operations, clipboard, shell launch, async enum/drives/thumbnail workers, shell/WIC
+  thumbnails + folder previews, GDI+ rotation, HKCU shell integration), `shell_image.*`
+  (serialized IShellItemImageFactory / SHGetFileInfoW / system image list -> premultiplied
+  BGRA; shared mutex because concurrent first shell calls drop shortcut overlays/fail) and
+  real `IconProvider` (`shell_icons.*`: extension-keyed in-memory system image list cache +
+  async path|mtime|size LRU cache for shell-resolved folder/app/shortcut/archive icons;
+  `.lnk`/`.url` use `SHGFI_LINKOVERLAY`).
+- `src/ui/`: `theme.*`, `fonts.h`, `icons.*`, `text.*`, `gfx.*`, `metrics.h` plus
+  `explorer_app.h` / `explorer_app.cpp` (state, actions, menus, thumbnails) /
+  `explorer_layout.cpp` (single-source geometry + visuals) / `explorer_input.cpp`
+  (hit-test, mouse/keyboard/char) / `explorer_paint.cpp` (all painting), and the Win32 host
+  `main_window.*` + `src/main.cpp`.
+- `src/tests/`: `test_main.cpp` (core + FakePlatform), `render_main.cpp` (windowless render
+  and flow harness), `fake_platform.*` (neutral in-memory fixture; vector fallback icons).
+- `src/setup/`: per-user installer/uninstaller embedding `LightExplorer.exe` as RCDATA 501.
+
+## Build, tests, and harness
+
+- Fast iteration: `scripts\build.bat skip-tests` (compile only; app + DEV copy + setup).
+- Full gate: `cmd /c scripts\build.bat` -> `TEST_OK 200 checks`, builds
+  `LightExplorer.exe`, `LightExplorer-DEV.exe`, `LightExplorerSetup.exe`,
+  `LightExplorerRender.exe`, prints `BUILD_OK`. MinGW-w64 UCRT64 required.
+- Harness: `build\LightExplorerRender.exe --render build\qa\renders [screen|all]` (default
+  light-96 primary screens; `all` = light/dark x 96/144 matrix; extras incl. `home`,
+  `marquee`, `caption_hover`); `--flows build\qa\flows [flow|all]` (nav, menus, tabs,
+  selection, marquee, icons, theme, fileops, context -> `ASSERT`, `FLOWS_DONE flows=9
+  checks=187`). No `--qa` flag.
+- Real-file DEV fixtures: `python scripts\make-fixtures.py [--out <dir>]` (default
+  `build\qa\fixtures`; dev-only, never packaged). Use it + `LightExplorer-DEV.exe --dev
+  --path <folder>` for PrintWindow smoke of real icons/thumbnails/previews/toggles.
+- `scripts\release-local.ps1` builds/tests once and packages `dist\LightExplorer-v<ver>-win64.zip`,
+  `-win64-setup.exe` and `.sha256`. Installing/relaunching is left to the parent delivery flow.
+
+## DEV sandbox and safety
+
+- DEV is detected once in `WinMain` (`*-DEV.*` exe name or `--dev`) before data/AUMID/mutex
+  setup. Identity (`LightExplorer-DEV`, AUMID `Light.LightExplorer.DEV`, class
+  `LightExplorerDevWindow`, data `%LOCALAPPDATA%\LightExplorer-DEV`) comes from
+  `core::app_identity(dev)`.
+- DEV fails closed: aborts if elevated, if the data dir is not an absolute
+  `...\LightExplorer-DEV` leaf under `%LOCALAPPDATA%`, or if the DEV mutex cannot be created.
+  Never falls back to productive settings.
+- DEV walls live in the platform layer (`is_dev()` checks, not only UI): desktop wallpaper
+  changes (`set_as_background`) and shell integration changes (`set_shell_integration`) are
+  rejected; More menu integration rows are disabled. Normal file operations stay available
+  because they are the product itself. The harness uses `FakePlatform` and never touches real
+  files, registry, clipboard or shell.
+- Delete always confirms in-app and uses the Recycle Bin by default (`IFileOperation`,
+  `FOF_ALLOWUNDO`); Shift+Delete is permanent with its own confirmation text.
+- Shell integration is HKCU-only and reversible: folder/background/drive verb keys and
+  `LightExplorer.Open` for the default manager; uninstall restores `none` defaults when
+  LightExplorer owned them, and never deletes user settings. Setup is per-user `asInvoker`.
+- No telemetry, no network, no updater. Never write another app's config.
+
+## Invariants
+
+- Geometry single source: `ExplorerApp::relayout()` fills `Layout` (physical pixels from logical
+  `S()` / `metrics.h`); paint, `hit_test()` and `visuals_` read the same rects, including
+  overlay menu rows. Selection/state changes that alter command-bar buttons call `relayout()`.
+- Theme tokens live in `src/ui/theme.*`; views use tokens and `blend_color` only (raw RGB
+  literals only in theme.cpp and vector icon artwork). Fonts come from `src/ui/fonts.h`.
+- Every interactive element updates paint/hover, hit-test, mouse move/down/up/leave and
+  keyboard focus in the same edit. Hover/press resets on menu close and navigation.
+- Async work: enum, drives and thumbnail requests carry a generation/cancel token; stale
+  results are ignored. Worker threads capture only `shared_ptr` state/values, never the
+  window or platform `this`. Paint never blocks on disk/network/shell: path icons and
+  thumbnails resolve on workers (LRU caches keyed by path + mtime + px), extension icons use
+  the in-memory system image list, and the vector fallback draws while requests are pending.
+- Marquee: `marquee_rect()` and `update_marquee_selection()` are the single source for paint
+  and hit consistency; the Win32 host captures/ releases the mouse around it and cancels on
+  `WM_CAPTURECHANGED`; navigation resets it in `load_tab()`.
+- Integration: default file manager uses HKCU `Directory\shell\LightExplorer.Open` and
+  `Drive\shell\LightExplorer.Open` verbs selected as the `Directory\shell`/`Drive\shell`
+  defaults; uninstall restores `none` when LightExplorer owned them (DEV rejects changes).
+  CLI `--explorer-on` / `--explorer-off` (optional `--silent`) run without a window via
+  `core::run_explorer_integration` (0 ok/idempotent, 2 conflict/error, 3 DEV blocked) and
+  setup creates Start Menu `LightExplorer (ON)` / `LightExplorer (OFF)` shortcuts from the
+  shared `core::explorer_start_menu_shortcuts` specs (same list drives uninstall cleanup).
+- Caption buttons: 46x32 logical hit rects centered in the 40 px strip (close rightmost),
+  Win11 glyphs (~10 px close/min/max at DPI-scaled ~1 px stroke), subtle min/max hover/pressed
+  tokens, `#C42B1C` close hover with white X; pressed caption state uses mouse capture and
+  activates on release over the same button.
+- Version: single source `src\app_version.h`; keep `resources\app.manifest` and
+  `src\setup\setup.manifest` synchronized (`X.Y.Z.0`).
+- Docs: one line per task in `docs/agents/memory.md`; reusable lessons only in
+  `docs/playbook.md`; update `docs/qa-coverage.md` only when checks/controls change.
+
+## Hot paths
+
+| Flow | Symbols | Files | Harness |
+|---|---|---|---|
+| Window layout / hit test | `ExplorerApp::relayout`, `layout_visuals`, `hit_test` | `explorer_layout.cpp`, `explorer_input.cpp` | `--flows selection` |
+| Paint chrome / views / overlays | `paint`, `paint_tab_strip`, `paint_nav_row`, `paint_command_bar`, `paint_content`, `paint_pane`, `paint_menus`, `paint_dialog` | `explorer_paint.cpp`, `icons.cpp` | `--render` screens |
+| Navigation / tabs / history | `navigate`, `go_back`, `go_forward`, `go_up`, `new_tab`, `close_tab`, `activate_tab` | `explorer_app.cpp` | `--flows nav`, `--flows tabs` |
+| Menus (View/Sort/New/More/context) | `open_anchored_menu`, `open_submenu`, `build_menu_items`, `execute_command`, `menu_choose` | `explorer_app.cpp`, `explorer_input.cpp` | `--render view_menu ...`, `--flows menus` |
+| Selection / sorting / grouping / search | `select_arrangement_item`, `move_selection`, `rebuild_items`, `core::arrange_entries`, `update_marquee_selection` | `explorer_app.cpp`, `explorer_input.cpp`, `core/model.cpp` | `--flows selection`, `--flows marquee`, `test_main` |
+| Icons / thumbnails / theme | `ShellIconProvider`, `shell_image::*`, `decode_thumbnail`, `thumb_for`, `load_theme` | `platform/shell_icons.cpp`, `platform/shell_image.cpp`, `platform/win32_platform.cpp`, `ui/theme.*` | `--flows icons`, `--flows theme`, `test_main`, `--render` screens |
+| File operations | `cmd_new_*`, `begin_rename`, `commit_rename`, `request_delete`, `confirm_delete`, `copy_selection`, `paste_clipboard` | `explorer_app.cpp`, `platform/win32_platform.cpp` | `--flows fileops`, `--flows context` |
+| DEV identity / walls | `app_identity`, `dev_data_dir_is_isolated`, `Win32Platform::set_as_background`, `set_shell_integration` | `core/model.*`, `platform/win32_platform.cpp`, `main.cpp` | `test_main` |
+| Settings / session | `settings_serialize/parse`, `load_settings`, `save_settings`, `current_settings` | `core/model.*`, `platform/win32_platform.cpp` | `test_main`, `--flows tabs` |
+| Explorer CLI / ON-OFF shortcuts | `parse_explorer_cli_flag`, `run_explorer_integration`, `explorer_start_menu_shortcuts` | `core/explorer_integration.h`, `core/platform.cpp`, `main.cpp`, `setup/setup.cpp` | `test_main` (FakePlatform; never real HKCU) |

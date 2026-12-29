@@ -1,0 +1,75 @@
+#pragma once
+
+#include "core/model.h"
+#include "fonts.h"
+#include "gfx.h"
+#include "theme.h"
+
+namespace ui {
+
+// Segoe Fluent Icons / MDL2 Assets codepoints used for chrome fallbacks.
+namespace glyph {
+constexpr wchar_t Back = L'\uE72B';
+constexpr wchar_t Forward = L'\uE72A';
+constexpr wchar_t Up = L'\uE74A';
+constexpr wchar_t Refresh = L'\uE72C';
+constexpr wchar_t Search = L'\uE721';
+constexpr wchar_t Add = L'\uE710';
+constexpr wchar_t Cancel = L'\uE711';
+constexpr wchar_t ChevronDown = L'\uE70D';
+constexpr wchar_t ChevronUp = L'\uE70E';
+constexpr wchar_t ChevronRight = L'\uE76C';
+constexpr wchar_t More = L'\uE712';
+constexpr wchar_t Check = L'\uE73E';
+constexpr wchar_t Pin = L'\uE718';
+}  // namespace glyph
+
+// Reference icon set (EXPLORER_UI_SPEC.md §17) drawn as vector line art so it stays crisp
+// at 16 px in menus/command bar and deterministic in the windowless harness.
+enum class IconId {
+    None = 0,
+    // View menu
+    ViewExtraLarge, ViewLarge, ViewMedium, ViewSmall, ViewList, ViewDetails, ViewTiles, ViewContent,
+    PaneDetails, PanePreview,
+    // Show submenu
+    ShowNavPane, ShowCompact, ShowCheckBoxes, ShowExtensions, ShowHidden,
+    // New menu
+    NewFolder, NewShortcut, NewAccess, NewBitmap, NewWord, NewPowerPoint, NewExcel, NewZipFolder,
+    NewArchive, NewText,
+    // More menu
+    MoreZip, MoreFavorite, MoreCopyPath, MoreSelectAll, MoreSelectNone, MoreInvert, MoreProperties,
+    MoreOptions,
+    // Command bar
+    CmdNew, CmdSort, CmdView, CmdMore, CmdPreview, CmdSetBackground, CmdRotateLeft, CmdRotateRight,
+    CmdExtractAll, CmdCut, CmdCopy, CmdPaste, CmdRename, CmdShare, CmdDelete,
+    // Status bar / misc
+    StatusList, StatusPreview, ContextShare, ContextRunAsAdmin, ContextPin, ContextTerminal,
+    ContextOpenNew, ContextExtract, ContextPrint, ContextShield, ContextNewFolder, ChevronRight,
+    CheckMark, AddressChevron, Magnifier, CloseIcon, NewTabPlus, PinIcon,
+};
+
+// Draws a vector icon in a size×size box at (x, y). `color` is the primary stroke color,
+// `accent` the blue accent (#25689C light / light-blue dark).
+void draw_icon(Canvas& c, IconId id, int x, int y, int size, COLORREF color, COLORREF accent,
+               const Fonts* fonts = nullptr);
+
+// File/folder fallback artwork (when no shell icon is available, e.g. in the harness).
+void draw_file_icon_fallback(Canvas& c, const core::FileEntry& entry, int x, int y, int size,
+                             const Fonts* fonts = nullptr);
+
+// Chrome artwork.
+void draw_pc_icon(Canvas& c, int x, int y, int size);
+void draw_windows_badge(Canvas& c, int x, int y, int size, COLORREF square_color);
+void draw_drive_box(Canvas& c, int x, int y, int w, int h, COLORREF led);
+void draw_drive_icon(Canvas& c, int x, int y, int w, int h, bool windows_badge, COLORREF led);
+void draw_quick_access_icon(Canvas& c, int folder_kind, int x, int y, int size);
+void draw_user_icon(Canvas& c, int x, int y, int size, COLORREF primary, COLORREF accent);
+
+inline void draw_glyph(Canvas& c, const UiFont& font, wchar_t code, RECT rect, COLORREF color,
+                       UINT align = DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+{
+    const wchar_t text[2] = { code, 0 };
+    c.text(font, text, rect, align, color);
+}
+
+}  // namespace ui

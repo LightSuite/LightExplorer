@@ -1,0 +1,152 @@
+#pragma once
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/explorer_integration.h"
+#include "core/model.h"
+
+namespace core {
+
+// Request cancellation token shared between the UI and worker threads.
+struct CancelToken {
+    std::atomic<bool> cancelled{ false };
+};
+
+struct EnumResult {
+    uint64_t generation = 0;
+    std::wstring path;
+    std::vector<FileEntry> entries;
+    std::wstring error;
+    bool cancelled = false;
+};
+
+struct ThumbResult {
+    std::wstring path;
+    int size = 0;
+    int w = 0;
+    int h = 0;
+    std::vector<uint32_t> bgra;  // premultiplied BGRA, stride = w
+    bool ok = false;
+    bool cancelled = false;
+};
+
+struct OpResult {
+    bool ok = false;
+    std::wstring path;
+    std::wstring error;
+};
+
+// UI-free platform seam. The real implementation lives in src/platform/win32_platform.cpp;
+// tests and the windowless harness use FakePlatform. Async completion callbacks are always
+// delivered on the UI thread (the real platform posts through its dispatcher).
+class Platform {
+public:
+    virtual ~Platform() = default;
+
+    virtual bool is_dev() const = 0;
+    virtual AppIdentity identity() const = 0;
+    virtual std::wstring home_dir() const = 0;
+    virtual std::wstring known_folder(KnownFolder folder) const = 0;
+    virtual std::wstring local_app_data() const = 0;
+    virtual std::vector<DriveInfo> list_drives() const = 0;
+
+    // Worker-safe enumeration (no UI). Does not cancel mid-way; request_enum wraps it.
+    virtual std::vector<FileEntry> enumerate_dir(const std::wstring& path, bool show_hidden,
+                                                 std::wstring& error) const = 0;
+    virtual std::shared_ptr<CancelToken> request_enum(uint64_t generation,
+                                                      const std::wstring& path, bool show_hidden,
+                                                      std::function<void(EnumResult)> done) = 0;
+    virtual void cancel_enum(const std::shared_ptr<CancelToken>& token) = 0;
+    // Drives are enumerated off the UI thread (GetDiskFreeSpaceExW can block on slow media).
+    virtual void request_drives(std::function<void(std::vector<DriveInfo>)> done) = 0;
+
+    virtual std::shared_ptr<CancelToken> request_thumb(const std::wstring& path, int px,
+                                                       std::function<void(ThumbResult)> done) = 0;
+    virtual void cancel_thumb(const std::shared_ptr<CancelToken>& token) = 0;
+
+    virtual std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) = 0;
+    virtual bool dir_exists(const std::wstring& path) const = 0;
+
+    // File operations (all user-initiated; DEV walls apply to global side effects).
+    virtual OpResult create_folder(const std::wstring& dir, const std::wstring& name) = 0;
+    virtual OpResult create_text_file(const std::wstring& dir, const std::wstring& name) = 0;
+    virtual OpResult create_bitmap_file(const std::wstring& dir, const std::wstring& name) = 0;
+    virtual OpResult create_shortcut(const std::wstring& dir, const std::wstring& target,
+                                     const std::wstring& name) = 0;
+    virtual OpResult create_zip_file(const std::wstring& dir, const std::wstring& name) = 0;
+    virtual OpResult compress_to_zip(const std::vector<std::wstring>& paths, const std::wstring& dir,
+                                     const std::wstring& zip_name) = 0;
+    virtual OpResult extract_archive(const std::wstring& zip_path, const std::wstring& dest_dir) = 0;
+    virtual OpResult rename_item(const std::wstring& path, const std::wstring& new_name) = 0;
+    virtual OpResult delete_items(const std::vector<std::wstring>& paths, bool permanent) = 0;
+    // True while the last delete can still be restored (recycle-bin delete that has not been
+    // undone yet); drives the background context menu's "Undo Delete" (Ctrl+Z) row.
+    virtual bool can_undo_delete() const = 0;
+    virtual OpResult undo_delete() = 0;
+    virtual OpResult copy_items(const std::vector<std::wstring>& paths,
+                                const std::wstring& dest_dir, bool move) = 0;
+
+    virtual bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) = 0;
+    virtual bool get_clipboard_files(std::vector<std::wstring>& paths, bool& cut) = 0;
+    virtual bool set_clipboard_text(const std::wstring& text) = 0;
+
+    virtual void open_path(const std::wstring& path) = 0;
+    virtual void open_with(const std::wstring& path) = 0;
+    virtual void show_properties(const std::wstring& path) = 0;
+    virtual void show_in_explorer(const std::wstring& path) = 0;
+    virtual void open_shell_folder(const std::wstring& shell_uri) = 0;
+    virtual void open_new_window(const std::wstring& path) = 0;
+    virtual void open_folder_options() = 0;
+    // Opens the Windows "Add a network location" wizard (best-effort shell dialog).
+    virtual void add_network_location() = 0;
+
+    // Global side effects: blocked in DEV by the platform implementation.
+    virtual OpResult set_as_background(const std::wstring& image_path) = 0;
+    virtual OpResult run_as_admin(const std::wstring& path) = 0;
+    virtual bool light_compressor_available() const = 0;
+    virtual OpResult rotate_image(const std::wstring& image_path, bool left) = 0;
+
+    // HKCU-only Explorer integration (reversible, blocked in DEV).
+    virtual bool shell_folder_verb_registered() const = 0;
+    virtual bool shell_default_manager() const = 0;
+    virtual OpResult set_shell_integration(bool folder_verb, bool default_manager) = 0;
+
+    virtual Settings load_settings() = 0;
+    virtual void save_settings(const Settings& settings) = 0;
+};
+
+// Applies the CLI/menu Explorer integration toggle through the Platform seam. Enable registers
+// our verbs and selects LightExplorer as the default file manager; disable restores Windows
+// Explorer defaults and removes our verbs/default selection. DEV always returns exit code 3.
+IntegrationResult run_explorer_integration(Platform& platform, bool enable);
+
+// Real shell icon provider contract (implemented in src/platform/shell_icons.cpp; tests use
+// nullptr to fall back to vector icons).
+struct IconImage {
+    int w = 0;
+    int h = 0;
+    std::vector<uint32_t> bgra;  // premultiplied BGRA, stride = w
+};
+
+class IconProvider {
+public:
+    virtual ~IconProvider() = default;
+    // Returns a cached icon image for the entry at the given pixel size, or nullptr. Must never
+    // block: path-based shell icons are only read from cache here (paint path).
+    virtual const IconImage* file_icon(const FileEntry& entry, int px) = 0;
+    // Starts an async shell request for path-based entries on a cache miss (deduplicated by
+    // path + mtime + size). `done` runs on the UI thread when the cache has been updated.
+    virtual bool request_icon(const FileEntry& entry, int px, std::function<void()> done)
+    {
+        (void)entry;
+        (void)px;
+        (void)done;
+        return false;
+    }
+};
+
+}  // namespace core

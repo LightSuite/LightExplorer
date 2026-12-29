@@ -1,0 +1,105 @@
+#pragma once
+
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/platform.h"
+
+namespace platform {
+
+// Real Windows implementation of the core::Platform seam. All async completions are posted
+// through the dispatcher supplied by the window host, so the UI code only ever runs on the
+// window thread.
+class Win32Platform : public core::Platform {
+public:
+    using Dispatch = std::function<void(std::function<void()>)>;
+    Win32Platform(bool dev, Dispatch dispatch);
+
+    // False when DEV mode could not prove its isolated data directory; the host aborts.
+    bool paths_valid() const { return paths_valid_; }
+    const std::wstring& data_dir() const { return data_dir_; }
+
+    bool is_dev() const override { return dev_; }
+    core::AppIdentity identity() const override { return id_; }
+    std::wstring home_dir() const override { return home_; }
+    std::wstring known_folder(core::KnownFolder folder) const override;
+    std::wstring local_app_data() const override { return local_app_; }
+    std::vector<core::DriveInfo> list_drives() const override;
+
+    std::vector<core::FileEntry> enumerate_dir(const std::wstring& path, bool show_hidden,
+                                               std::wstring& error) const override;
+    std::shared_ptr<core::CancelToken> request_enum(uint64_t generation, const std::wstring& path,
+                                                    bool show_hidden,
+                                                    std::function<void(core::EnumResult)> done) override;
+    void cancel_enum(const std::shared_ptr<core::CancelToken>& token) override;
+    void request_drives(std::function<void(std::vector<core::DriveInfo>)> done) override;
+
+    std::shared_ptr<core::CancelToken> request_thumb(const std::wstring& path, int px,
+                                                     std::function<void(core::ThumbResult)> done) override;
+    void cancel_thumb(const std::shared_ptr<core::CancelToken>& token) override;
+
+    std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) override;
+    bool dir_exists(const std::wstring& path) const override;
+
+    core::OpResult create_folder(const std::wstring& dir, const std::wstring& name) override;
+    core::OpResult create_text_file(const std::wstring& dir, const std::wstring& name) override;
+    core::OpResult create_bitmap_file(const std::wstring& dir, const std::wstring& name) override;
+    core::OpResult create_shortcut(const std::wstring& dir, const std::wstring& target,
+                                   const std::wstring& name) override;
+    core::OpResult create_zip_file(const std::wstring& dir, const std::wstring& name) override;
+    core::OpResult compress_to_zip(const std::vector<std::wstring>& paths, const std::wstring& dir,
+                                   const std::wstring& zip_name) override;
+    core::OpResult extract_archive(const std::wstring& zip_path, const std::wstring& dest_dir) override;
+    core::OpResult rename_item(const std::wstring& path, const std::wstring& new_name) override;
+    core::OpResult delete_items(const std::vector<std::wstring>& paths, bool permanent) override;
+    bool can_undo_delete() const override { return last_delete_undoable_; }
+    core::OpResult undo_delete() override;
+    core::OpResult copy_items(const std::vector<std::wstring>& paths, const std::wstring& dest_dir,
+                              bool move) override;
+
+    bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) override;
+    bool get_clipboard_files(std::vector<std::wstring>& paths, bool& cut) override;
+    bool set_clipboard_text(const std::wstring& text) override;
+
+    void open_path(const std::wstring& path) override;
+    void open_with(const std::wstring& path) override;
+    void show_properties(const std::wstring& path) override;
+    void show_in_explorer(const std::wstring& path) override;
+    void open_shell_folder(const std::wstring& shell_uri) override;
+    void open_new_window(const std::wstring& path) override;
+    void open_folder_options() override;
+    void add_network_location() override;
+
+    core::OpResult set_as_background(const std::wstring& image_path) override;
+    core::OpResult run_as_admin(const std::wstring& path) override;
+    bool light_compressor_available() const override { return false; }
+    core::OpResult rotate_image(const std::wstring& image_path, bool left) override;
+
+    bool shell_folder_verb_registered() const override;
+    bool shell_default_manager() const override;
+    core::OpResult set_shell_integration(bool folder_verb, bool default_manager) override;
+
+    core::Settings load_settings() override;
+    void save_settings(const core::Settings& settings) override;
+
+private:
+    struct Shared;
+    std::wstring settings_path() const;
+    std::wstring exe_path() const;
+
+    bool dev_ = false;
+    core::AppIdentity id_;
+    std::wstring local_app_;
+    std::wstring data_dir_;
+    std::wstring home_;
+    std::wstring known_[static_cast<int>(core::KnownFolder::Count)];
+    bool paths_valid_ = true;
+    std::shared_ptr<Shared> shared_;
+    // Last recycle-bin delete performed through this app (undo restores those items).
+    std::vector<std::wstring> last_delete_paths_;
+    bool last_delete_undoable_ = false;
+};
+
+}  // namespace platform

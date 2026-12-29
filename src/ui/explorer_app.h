@@ -1,0 +1,606 @@
+#pragma once
+
+#include <functional>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "core/model.h"
+#include "core/platform.h"
+#include "fonts.h"
+#include "gfx.h"
+#include "icons.h"
+#include "theme.h"
+
+namespace ui {
+
+enum class MenuKind {
+    None = 0,
+    View,
+    Sort,
+    New,
+    More,
+    Context,
+    ShowSub,
+    MoreSort,
+    GroupSub,
+    MoreOptions,
+};
+
+enum class Command {
+    None = 0,
+    ViewExtraLarge,
+    ViewLarge,
+    ViewMedium,
+    ViewSmall,
+    ViewList,
+    ViewDetails,
+    ViewTiles,
+    ViewContent,
+    ToggleDetailsPane,
+    TogglePreviewPane,
+    ToggleShowNavPane,
+    ToggleCompactView,
+    ToggleItemCheckBoxes,
+    ToggleShowHidden,
+    ToggleShowExtensions,
+    SortName,
+    SortDateModified,
+    SortType,
+    SortSize,
+    SortDateCreated,
+    SortAscending,
+    SortDescending,
+    GroupNone,
+    GroupName,
+    GroupDateModified,
+    GroupType,
+    GroupSize,
+    GroupDateCreated,
+    NewFolder,
+    NewShortcut,
+    NewAccess,
+    NewBitmap,
+    NewWord,
+    NewPowerPoint,
+    NewExcel,
+    NewZipFolder,
+    NewText,
+    NewArchive,
+    MoreCompressZip,
+    MoreFavorite,
+    MoreCopyPath,
+    MoreSelectAll,
+    MoreSelectNone,
+    MoreInvert,
+    MoreProperties,
+    MoreRefresh,
+    MoreOpenInExplorer,
+    MoreFolderVerb,
+    MoreDefaultManager,
+    CmdExtractAll,
+    CmdStatusDetails,
+    CmdStatusPreview,
+    CtxOpen,
+    CtxOpenWith,
+    CtxOpenNewTab,
+    CtxOpenNewWindow,
+    CtxPinFavorite,
+    CtxExtractAll,
+    CtxCompressZip,
+    CtxCopyPath,
+    CtxCreateShortcut,
+    CtxShare,
+    CtxRunAsAdmin,
+    CtxCopy,
+    CtxCut,
+    CtxPaste,
+    CtxRename,
+    CtxDelete,
+    CtxShowInExplorer,
+    CtxProperties,
+    CtxSetBackground,
+    CtxRotateLeft,
+    CtxRotateRight,
+    CtxUndoDelete,
+    CtxAddNetworkLocation,
+};
+
+struct TabState {
+    std::wstring path = core::kThisPcPath;
+    std::vector<std::wstring> back;
+    std::vector<std::wstring> forward;
+    core::ViewMode view = core::ViewMode::Tiles;
+    core::SortField sort = core::SortField::Name;
+    core::SortDirection dir = core::SortDirection::Ascending;
+    core::GroupField group = core::GroupField::None;
+    std::wstring search;
+    int scroll_y = 0;
+
+    // Runtime state (rebuilt from the enumeration + view/sort/filter rules).
+    std::vector<core::FileEntry> all_entries;  // raw enumeration result
+    std::vector<core::FileEntry> entries;      // filtered by hidden/search
+    core::Arrangement arrangement;
+    std::vector<char> selected;  // indexed by arrangement.items position
+    int anchor = -1;
+    int hover_item = -1;
+    bool loading = false;
+    bool loaded = false;
+    uint64_t generation = 0;
+    std::wstring enum_error;
+    std::shared_ptr<core::CancelToken> enum_token;
+    std::vector<core::DriveInfo> drives;  // This PC snapshot used for drive cards
+    std::wstring preview_text;
+    std::wstring preview_text_path;
+};
+
+struct Crumb {
+    std::wstring label;
+    std::wstring path;
+    RECT rect{};
+    bool chevron_before = false;
+    bool is_ellipsis = false;
+};
+
+struct NavRow {
+    enum class Kind { Quick, Home, ThisPc, Drive, Network, Recycle };
+    Kind kind = Kind::Quick;
+    std::wstring label;
+    std::wstring path;
+    RECT rect{};
+    RECT chevron{};
+    bool selected = false;
+    bool has_chevron = false;  // interactive expand/collapse (This PC)
+    bool show_chevron = false; // decorative disclosure chevron
+    int folder_kind = -1;      // KnownFolder index for quick rows
+};
+
+struct DetailCol {
+    core::SortField field = core::SortField::Name;
+    RECT rect{};  // absolute client rect of the header cell
+    std::wstring label;
+    bool right_align = false;
+};
+
+struct Visual {
+    bool header = false;
+    int item = -1;  // arrangement.items index for item cells
+    RECT rect{};    // relative to the content viewport top-left, unscrolled
+    std::wstring label;
+};
+
+struct Layout {
+    int dpi = 96;
+    int width = 0;
+    int height = 0;
+
+    RECT tab_strip{};
+    RECT new_tab{};
+    RECT caption_min{}, caption_max{}, caption_close{};
+    std::vector<RECT> tab_rects;
+    std::vector<RECT> tab_close_rects;
+
+    RECT nav_row{}, back{}, forward{}, up{}, refresh{};
+    RECT address{}, search{}, search_clear{}, address_icon{};
+    std::vector<Crumb> crumbs;
+
+    RECT command_bar{}, btn_new{}, btn_cut{}, btn_copy{}, btn_paste{}, btn_rename{}, btn_share{},
+        btn_delete{};
+    bool show_image_actions = false;
+    bool show_zip_actions = false;
+    bool cmd_compact_pills = false;  // narrow window: Sort/View are icon-only
+    RECT btn_set_bg{}, btn_rotate_left{}, btn_rotate_right{}, btn_extract_all{};
+    RECT btn_sort{}, btn_view{}, btn_more{}, btn_preview{};
+
+    int content_top = 0;
+    int nav_w = 0;          // current physical navigation pane width (0 when hidden)
+    RECT nav_divider{};     // draggable hot zone around the nav/content divider
+    RECT nav_pane{}, content{}, pane{}, status{};
+    std::vector<NavRow> nav_rows;
+    int nav_sep_y = 0;
+    bool has_nav_sep = false;
+
+    RECT content_viewport{};
+    RECT details_header{};
+    std::vector<DetailCol> detail_cols;
+    RECT scrollbar_track{}, scrollbar_thumb{};
+
+    RECT status_details_toggle{}, status_preview_toggle{};
+
+    RECT dialog_rect{}, dialog_delete{}, dialog_cancel{};
+};
+
+struct MenuItem {
+    enum class Kind { Item, Separator };
+    Kind kind = Kind::Item;
+    std::wstring label;
+    Command command = Command::None;
+    MenuKind submenu = MenuKind::None;
+    IconId icon = IconId::None;
+    bool checked = false;
+    bool radio = false;
+    bool enabled = true;
+    bool bold = false;
+    std::wstring shortcut;
+    RECT rect{};
+};
+
+struct Menu {
+    MenuKind kind = MenuKind::None;
+    RECT rect{};
+    POINT anchor{};
+    std::vector<MenuItem> items;
+    bool from_context = false;
+    // Win11-style open animation (fade + slight slide; context menus also scale from cursor).
+    bool animating = false;
+    uint64_t anim_start_ms = 0;
+    int anim_duration_ms = 150;
+    int anim_dx = 0;  // starting offset in logical px (slides toward 0)
+    int anim_dy = 0;
+    bool anim_scale = false;
+    POINT anim_origin{};
+};
+
+// Per-menu metrics derived from EXPLORER_UI_SPEC.md §11 (logical px).
+struct MenuStyle {
+    int width = 180;
+    int row_h = 32;
+    int sep_h = 8;
+    int pad_y = 4;      // submenu anchor offset
+    int pad_top = 4;    // space above the first row
+    int pad_bottom = 4; // space below the last row
+    int mark_x = 0;     // center of bullet/check column, relative to panel left (0 = none)
+    int icon_x = 0;     // center of icon column, relative to panel left (0 = none)
+    int icon_size = 16;
+    int text_x = 12;    // text column, relative to panel left
+    int chevron_right = 12;  // chevron center distance from panel right
+    int sep_inset = 8;  // separator left/right inset (when not full_sep)
+    bool full_sep = false;
+    bool bullet_marks = false;
+    bool check_marks = false;
+    bool bullet_style = false;
+    bool icons = false;
+    bool accent_chevron = false;  // Win11 modern flyouts: thin accent-colored submenu chevrons
+};
+
+struct Hit {
+    enum class Kind {
+        None,
+        Back, Forward, Up, Refresh, Address, Crumb, Search, SearchClear,
+        Tab, TabClose, NewTab, CaptionMin, CaptionMax, CaptionClose,
+        CmdNew, CmdCut, CmdCopy, CmdPaste, CmdRename, CmdShare, CmdDelete,
+        CmdSetBg, CmdRotateLeft, CmdRotateRight, CmdExtractAll,
+        CmdSort, CmdView, CmdMore, CmdPreview,
+        NavChevron, NavRow, NavDivider, DetailHeader, Item,
+        StatusDetails, StatusPreview,
+        MenuItem, SubMenuItem, DialogDelete, DialogCancel,
+    };
+    Kind kind = Kind::None;
+    int index = -1;
+};
+
+// All shell state, layout, painting and input handling. Headless: the Win32 host only forwards
+// messages and blits the Canvas; the render harness drives the exact same handlers.
+class ExplorerApp {
+public:
+    ExplorerApp(core::Platform& platform, core::IconProvider* icons = nullptr);
+
+    void initialize();
+    void set_dpi(int dpi);
+    void set_size(int width, int height);
+    int dpi() const { return dpi_; }
+    const Layout& layout() const { return layout_; }
+    const Theme& theme() const { return theme_; }
+    const Fonts& fonts() const { return fonts_; }
+
+    void paint(Canvas& canvas);
+    void relayout();
+
+    void set_invalidate_callback(std::function<void()> cb) { on_invalidate_ = std::move(cb); }
+    void set_close_callback(std::function<void()> cb) { on_close_ = std::move(cb); }
+    // 0 = minimize, 1 = toggle maximize, 2 = close (wired by the Win32 host).
+    void set_window_command_callback(std::function<void(int)> cb) { on_window_cmd_ = std::move(cb); }
+
+    // ---- input ----
+    Hit hit_test(int x, int y) const;
+    void mouse_move(int x, int y);
+    void mouse_leave();
+    void mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click);
+    void mouse_up(int x, int y);
+    void mouse_wheel(int delta);
+    bool key_down(int vk, bool ctrl, bool shift, bool alt);
+    void char_input(wchar_t ch);
+
+    // ---- user actions ----
+    void navigate(const std::wstring& path);
+    void go_back();
+    void go_forward();
+    void go_up();
+    void refresh();
+    void new_tab();
+    bool close_tab(int index);
+    void activate_tab(int index);
+    void open_item(int arrangement_index);
+    void system_theme_changed();
+    // Popup animation clock/tick (host timer drives animation_tick while menu_animating()).
+    void set_animation_clock(std::function<uint64_t()> clock) { animation_clock_ = std::move(clock); }
+    bool menu_animating() const;
+    void animation_tick();
+    void finish_menu_animations();
+    void clear_notice();
+    void shutdown();
+    void set_window_state(int x, int y, int w, int h, bool maximized);
+    core::Settings current_settings() const;
+
+    // ---- accessors (tests / harness) ----
+    size_t tab_count() const { return tabs_.size(); }
+    int active_tab_index() const { return active_; }
+    TabState& tab() { return tabs_[static_cast<size_t>(active_)]; }
+    const TabState& tab() const { return tabs_[static_cast<size_t>(active_)]; }
+    const TabState& tab_at(size_t i) const { return tabs_[i]; }
+    const std::vector<Visual>& visuals() const { return visuals_; }
+    int content_height() const { return content_height_; }
+    int scroll_max() const { return scroll_max_; }
+    const std::vector<Menu>& menus() const { return menus_; }
+    const std::wstring& notice() const { return notice_; }
+    bool notice_is_error() const { return notice_error_; }
+    bool dialog_active() const { return confirm_active_; }
+    bool rename_active() const { return rename_active_; }
+    bool path_edit_active() const { return path_edit_active_; }
+    bool search_focused() const { return search_focus_; }
+    bool preview_pane() const { return preview_pane_; }
+    bool details_pane() const { return details_pane_; }
+    bool marquee_active() const { return marquee_active_; }
+    // True while a mouse press owns capture (rubber band, caption button press, nav resize).
+    bool mouse_captured() const
+    {
+        return marquee_active_ || nav_resize_active_ || pressed_.kind != Hit::Kind::None;
+    }
+    bool nav_resizing() const { return nav_resize_active_; }
+    int nav_width() const { return nav_width_; }
+    void mouse_capture_lost();
+    // Current rubber-band rectangle in client coordinates (clamped to the content viewport;
+    // empty when no marquee is active).
+    RECT marquee_rect() const;
+    // Ends the rubber band without applying further changes; restores the pre-drag selection
+    // when `restore` is true (Esc / capture loss).
+    void cancel_marquee();
+    size_t thumb_cache_size() const { return thumb_cache_.size(); }
+    size_t thumb_pending_count() const { return thumb_pending_.size(); }
+    bool show_hidden() const { return show_hidden_; }
+    bool show_extensions() const { return show_extensions_; }
+    bool show_nav_pane() const { return show_nav_pane_; }
+    bool compact_view() const { return compact_view_; }
+    bool item_check_boxes() const { return item_check_boxes_; }
+    const std::vector<std::wstring>& pinned_folders() const { return pinned_; }
+    const std::vector<std::wstring>& clipboard_paths() const { return clipboard_paths_; }
+    bool clipboard_cut() const { return clipboard_cut_; }
+    bool has_clipboard() const { return has_clipboard_; }
+    bool take_close_request()
+    {
+        const bool value = close_requested_;
+        close_requested_ = false;
+        return value;
+    }
+    std::wstring folder_title() const;
+
+private:
+    // layout
+    int S(int logical) const;
+    static MenuStyle menu_style(MenuKind kind);
+    void relayout_tabs();
+    void relayout_nav_row();
+    void relayout_command_bar();
+    void relayout_content_frame();
+    void relayout_nav_pane();
+    void layout_visuals();
+    void layout_dialog();
+    void compute_crumbs();
+    std::vector<Crumb> build_crumbs(const std::wstring& path) const;
+    std::wstring drive_display_for(const std::wstring& root) const;
+
+    // painting
+    void paint_tab_strip(Canvas& c);
+    void paint_nav_row(Canvas& c);
+    void paint_command_bar(Canvas& c);
+    void paint_nav_pane(Canvas& c);
+    void paint_content(Canvas& c);
+    void paint_this_pc(Canvas& c, const TabState& t, const Visual& v, const core::FileEntry& entry,
+                       bool selected, bool hovered);
+    void paint_grid_item(Canvas& c, const TabState& t, const Visual& v, const core::FileEntry& entry,
+                         bool selected, bool hovered);
+    void paint_row_item(Canvas& c, const TabState& t, const Visual& v, const core::FileEntry& entry,
+                        bool selected, bool hovered, bool list_mode);
+    void paint_tile_item(Canvas& c, const TabState& t, const Visual& v, const core::FileEntry& entry,
+                         bool selected, bool hovered, bool content_mode);
+    void paint_group_header(Canvas& c, const Visual& v, bool row_based, bool grid_based, bool tiles_based);
+    void paint_details_header(Canvas& c);
+    void paint_pane(Canvas& c);
+    void paint_preview(Canvas& c, const RECT& area);
+    void paint_details_pane(Canvas& c, const RECT& area);
+    void paint_status(Canvas& c);
+    void paint_rename_overlay(Canvas& c);
+    void paint_menus(Canvas& c);
+    void paint_dialog(Canvas& c);
+    uint64_t menu_clock_now() const;
+    double menu_open_progress(const Menu& menu) const;
+    void draw_menu(Canvas& c, const Menu& menu, bool submenu);
+    void draw_menu_content(Canvas& c, const Menu& menu, bool submenu);
+    void draw_item_icon(Canvas& c, const core::FileEntry& e, int x, int y, int px);
+    void draw_thumb_or_icon(Canvas& c, const core::FileEntry& e, const RECT& box, int icon_px,
+                            bool allow_thumb);
+    void draw_field(Canvas& c, const RECT& r, bool focused);
+    void draw_separator_v(Canvas& c, int x, int y0, int y1);
+    std::vector<std::wstring> wrap_text(Canvas& c, const UiFont& font, const std::wstring& text,
+                                        int max_width, int max_lines);
+    bool selection_inactive() const;
+
+    // data / state helpers
+    TabState* active_tab();
+    const TabState* active_tab() const;
+    void load_tab(int tab_index);
+    void on_enum_done(int tab_index, uint64_t generation, core::EnumResult result);
+    void on_drives_done(int tab_index, uint64_t generation, std::vector<core::DriveInfo> drives);
+    void rebuild_items(int tab_index, bool keep_selection);
+    void update_preview_text();
+    void refresh_with_selection();
+    std::vector<std::wstring> selected_paths() const;
+    std::vector<const core::FileEntry*> selected_entries() const;
+    std::vector<std::wstring> current_names() const;
+    const Visual* visual_for(int arrangement_item) const;
+    RECT rename_edit_rect() const;
+    int item_at(int x, int y) const;
+    bool item_checkbox_contains(const RECT& abs_item, int x, int y) const;
+    void ensure_visible(int arrangement_item);
+    void select_arrangement_item(int index, bool ctrl, bool shift);
+    void move_selection(int dx, int dy, bool extend);
+    void update_marquee_selection();
+    void clamp_scroll(TabState& t);
+
+    // actions
+    void begin_path_edit();
+    void commit_path_edit();
+    void cancel_path_edit();
+    void begin_search();
+    void end_search_focus(bool clear_query);
+    void begin_rename();
+    void commit_rename();
+    void cancel_rename();
+    void request_delete(bool permanent);
+    void confirm_delete();
+    void cancel_dialog();
+    void copy_selection(bool cut);
+    void paste_clipboard();
+    void open_selected();
+    void open_with_selected();
+    void properties_selected();
+    void show_in_explorer_selected();
+    void set_background_selected();
+    void rotate_selected(bool left);
+    void cmd_new_folder();
+    void cmd_new_text();
+    void cmd_new_bitmap();
+    void cmd_new_shortcut();
+    void cmd_new_zip_folder();
+    void cmd_new_archive();
+    void cmd_compress_selected();
+    void cmd_extract_selected();
+    void cmd_add_favorite();
+    void cmd_copy_path();
+    void cmd_select_none();
+    void cmd_invert_selection();
+    void cmd_status_details();
+    void cmd_pin_selected();
+    void cmd_create_shortcut_selected();
+    void cmd_run_as_admin_selected();
+    void set_view(core::ViewMode mode);
+    void set_sort(core::SortField field);
+    void set_sort_dir(core::SortDirection dir);
+    void set_group(core::GroupField group);
+    void toggle_details_pane();
+    void toggle_preview_pane();
+    void toggle_hidden();
+    void toggle_extensions();
+    void toggle_nav_pane();
+    void toggle_compact_view();
+    void toggle_item_check_boxes();
+    void add_pinned_path(const std::wstring& path);
+    void activate_hit(const Hit& hit, bool ctrl, bool shift, bool double_click);
+    void open_menu(MenuKind kind, POINT anchor, bool from_context);
+    void open_anchored_menu(MenuKind kind);
+    void open_submenu(MenuKind kind);
+    void close_menus();
+    std::vector<MenuItem> build_menu_items(MenuKind kind) const;
+    void position_menus();
+    void execute_command(Command command);
+    void invalidate();
+    void set_notice(const std::wstring& text, bool error = false);
+    const core::ThumbResult* thumb_for(const core::FileEntry& entry, int px);
+    void on_thumb_done(const std::wstring& key, core::ThumbResult result);
+
+    core::Platform& platform_;
+    core::IconProvider* icons_ = nullptr;
+    Theme theme_;
+    Fonts fonts_;
+    int dpi_ = 96;
+    int client_w_ = 1200;
+    int client_h_ = 760;
+    Layout layout_;
+
+    std::vector<TabState> tabs_;
+    int active_ = 0;
+    std::vector<std::wstring> pinned_;
+    std::vector<core::DriveInfo> drives_;
+    bool this_pc_expanded_ = true;
+    bool show_hidden_ = false;
+    bool show_extensions_ = false;
+    bool show_nav_pane_ = true;
+    bool compact_view_ = false;
+    bool item_check_boxes_ = false;
+    bool preview_pane_ = false;
+    bool details_pane_ = false;
+    int nav_width_ = 222;
+    int pane_width_ = 275;
+    int theme_mode_ = 0;
+    int window_x_ = -1;
+    int window_y_ = -1;
+    int window_w_ = 1220;
+    int window_h_ = 780;
+    bool window_maximized_ = false;
+    uint64_t next_generation_ = 1;
+
+    std::vector<Visual> visuals_;
+    int content_height_ = 0;
+    int scroll_max_ = 0;
+
+    Hit hover_;
+    Hit pressed_;
+    POINT mouse_{ -1, -1 };
+    std::vector<Menu> menus_;
+
+    bool path_edit_active_ = false;
+    std::wstring path_edit_text_;
+    bool path_edit_replace_ = false;
+    bool search_focus_ = false;
+
+    bool rename_active_ = false;
+    int rename_item_ = -1;
+    std::wstring rename_original_;
+    std::wstring rename_text_;
+    bool rename_replace_ = false;
+
+    bool nav_resize_active_ = false;
+    int nav_resize_start_x_ = 0;
+    int nav_resize_start_w_ = 222;
+
+    bool marquee_active_ = false;
+    POINT marquee_start_{};
+    POINT marquee_end_{};
+    bool marquee_additive_ = false;
+    std::vector<char> marquee_base_;
+
+    bool confirm_active_ = false;
+    std::vector<std::wstring> confirm_paths_;
+    bool confirm_permanent_ = false;
+
+    std::vector<std::wstring> clipboard_paths_;
+    bool clipboard_cut_ = false;
+    bool has_clipboard_ = false;
+
+    std::wstring notice_;
+    bool notice_error_ = false;
+
+    std::map<std::wstring, core::ThumbResult> thumb_cache_;
+    std::set<std::wstring> thumb_pending_;
+    std::vector<std::wstring> pending_select_;
+
+    std::function<void()> on_invalidate_;
+    std::function<void()> on_close_;
+    std::function<void(int)> on_window_cmd_;
+    std::function<uint64_t()> animation_clock_;
+    bool close_requested_ = false;
+};
+
+}  // namespace ui

@@ -1,0 +1,214 @@
+#include <string>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <shobjidl.h>
+
+#include "app_version.h"
+#include "core/explorer_integration.h"
+#include "core/model.h"
+#include "platform/win32_platform.h"
+#include "ui/main_window.h"
+#include "ui/text.h"
+
+namespace {
+
+void enable_per_monitor_dpi()
+{
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32)
+        return;
+    using SetProcessDpiAwarenessContextFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    auto set_context = reinterpret_cast<SetProcessDpiAwarenessContextFn>(
+        reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDpiAwarenessContext")));
+    if (set_context) {
+        if (set_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+            return;
+        if (GetLastError() == ERROR_ACCESS_DENIED)
+            return;
+    }
+    using SetProcessDpiAwareFn = BOOL(WINAPI*)();
+    auto set_aware = reinterpret_cast<SetProcessDpiAwareFn>(
+        reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDPIAware")));
+    if (set_aware)
+        set_aware();
+}
+
+bool is_process_elevated()
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return false;
+    TOKEN_ELEVATION elevation{};
+    DWORD size = 0;
+    const bool elevated = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) &&
+                          elevation.TokenIsElevated != 0;
+    CloseHandle(token);
+    return elevated;
+}
+
+bool exe_name_is_dev()
+{
+    wchar_t buf[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0)
+        return false;
+    return core::exe_name_is_dev(std::wstring(buf, len));
+}
+
+void write_console_line(const std::wstring& text)
+{
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (out && out != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            const std::wstring line = text + L"\r\n";
+            WriteConsoleW(out, line.c_str(), static_cast<DWORD>(line.size()), &written, nullptr);
+        }
+        FreeConsole();
+    }
+}
+
+// CLI result: print to the parent console when launched from a terminal; otherwise (Start Menu
+// shortcut) show a brief message box. --silent suppresses both and only leaves the exit code.
+void notify_cli_result(const std::wstring& text, bool is_error, bool silent)
+{
+    if (silent)
+        return;
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        HANDLE out = GetStdHandle(is_error ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
+        if (out && out != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            const std::wstring line = text + L"\r\n";
+            WriteConsoleW(out, line.c_str(), static_cast<DWORD>(line.size()), &written, nullptr);
+        }
+        FreeConsole();
+        return;
+    }
+    MessageBoxW(nullptr, text.c_str(), L"LightExplorer",
+                (is_error ? MB_ICONERROR : MB_ICONINFORMATION) | MB_OK);
+}
+
+}  // namespace
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
+{
+    enable_per_monitor_dpi();
+
+    bool dev_mode = exe_name_is_dev();
+    bool version_flag = false;
+    bool new_window = false;
+    core::ExplorerCliFlags integration_flags;
+    std::wstring start_path;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        for (int i = 1; i < argc; ++i) {
+            const std::wstring arg = argv[i];
+            if (core::parse_explorer_cli_flag(arg, integration_flags)) {
+                continue;
+            } else if (arg == L"--dev") {
+                dev_mode = true;
+            } else if (arg == L"--version") {
+                version_flag = true;
+            } else if (arg == L"--new-window") {
+                new_window = true;
+            } else if (arg == L"--path" && i + 1 < argc) {
+                start_path = argv[++i];
+            } else if (arg.rfind(L"--path=", 0) == 0) {
+                start_path = arg.substr(7);
+            } else if (!arg.empty() && arg[0] != L'-' && start_path.empty()) {
+                start_path = arg;
+            }
+        }
+        LocalFree(argv);
+    }
+
+    const core::AppIdentity identity = core::app_identity(dev_mode);
+
+    if (dev_mode) {
+        // DEV stays unelevated and fails closed before any data/mutex/window setup.
+        if (is_process_elevated()) {
+            MessageBoxW(nullptr,
+                        L"LightExplorer DEV must not run elevated. Launch it from a normal (non-admin) "
+                        L"session; the installed build keeps its own identity.",
+                        L"LightExplorer DEV", MB_ICONERROR | MB_OK);
+            return 1;
+        }
+    }
+
+    if (version_flag) {
+        write_console_line(std::wstring(L"LightExplorer ") + LIGHTEXPLORER_VERSION_WIDE +
+                           (dev_mode ? L" (DEV)" : L""));
+        return 0;
+    }
+
+    if (integration_flags.on || integration_flags.off) {
+        if (integration_flags.on && integration_flags.off) {
+            notify_cli_result(L"Choose either --explorer-on or --explorer-off, not both.", true,
+                              integration_flags.silent);
+            return core::kExplorerCliError;
+        }
+        const HRESULT cli_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        core::IntegrationResult result;
+        {
+            platform::Win32Platform integration_platform(dev_mode, {});
+            result = core::run_explorer_integration(integration_platform, integration_flags.on);
+        }
+        if (SUCCEEDED(cli_com))
+            CoUninitialize();
+        notify_cli_result(result.message, result.error, integration_flags.silent);
+        return result.exit_code;
+    }
+
+    SetCurrentProcessExplicitAppUserModelID(identity.aumid);
+
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, identity.mutex_name);
+    if (dev_mode && !mutex) {
+        MessageBoxW(nullptr,
+                    L"LightExplorer DEV could not create its single-instance mutex. Aborting instead of "
+                    L"falling back to the installed app's instance.",
+                    L"LightExplorer DEV", MB_ICONERROR | MB_OK);
+        return 1;
+    }
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS && !new_window) {
+        if (HWND existing = FindWindowW(identity.window_class, nullptr)) {
+            ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
+            SetForegroundWindow(existing);
+        }
+        CloseHandle(mutex);
+        return 0;
+    }
+
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (!text_init()) {
+        if (SUCCEEDED(com))
+            CoUninitialize();
+        if (mutex)
+            CloseHandle(mutex);
+        return 1;
+    }
+
+    int exit_code = 0;
+    {
+        MainWindow window(instance, dev_mode, start_path);
+        if (window.create())
+            exit_code = window.run();
+        else
+            exit_code = 1;
+    }
+
+    text_shutdown();
+    if (SUCCEEDED(com))
+        CoUninitialize();
+    if (mutex)
+        CloseHandle(mutex);
+    return exit_code;
+}

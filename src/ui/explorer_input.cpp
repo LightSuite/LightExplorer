@@ -1,0 +1,897 @@
+#include "explorer_app.h"
+
+#include <algorithm>
+
+#include "metrics.h"
+
+namespace ui {
+
+using namespace metrics;
+
+namespace {
+
+bool pt_in(const RECT& r, int x, int y)
+{
+    return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+}
+
+bool rect_has_area(const RECT& r)
+{
+    return r.right > r.left && r.bottom > r.top;
+}
+
+}  // namespace
+
+RECT ExplorerApp::rename_edit_rect() const
+{
+    const Visual* v = visual_for(rename_item_);
+    if (!v || tabs_.empty())
+        return RECT{};
+    const TabState& t = tab();
+    const RECT vp = layout_.content_viewport;
+    RECT abs{ static_cast<int>(vp.left + v->rect.left), static_cast<int>(vp.top + v->rect.top) - t.scroll_y,
+              static_cast<int>(vp.left + v->rect.right), static_cast<int>(vp.top + v->rect.bottom) - t.scroll_y };
+    const bool this_pc = core::is_this_pc(t.path);
+    if (this_pc || t.view == core::ViewMode::Details || t.view == core::ViewMode::List) {
+        const int l = abs.left + S(30);
+        const int r = std::min(static_cast<int>(abs.right) - S(6), l + S(340));
+        const int mid = (abs.top + abs.bottom) / 2;
+        const int h = S(24);
+        return RECT{ l, mid - h / 2, std::max(l + S(80), r), mid + (h - h / 2) };
+    }
+    if (t.view == core::ViewMode::Tiles) {
+        const int l = abs.left + S(kTileTextX);
+        const int r = std::max(l + S(80), static_cast<int>(abs.right) - S(4));
+        return RECT{ l, abs.top + S(2), r, abs.top + S(24) };
+    }
+    if (is_grid_view(t.view)) {
+        const GridSpec spec = grid_spec(t.view);
+        const int l = abs.left + S(4);
+        const int r = static_cast<int>(abs.right) - S(4);
+        const int top = abs.top + S(spec.name_top) - S(2);
+        return RECT{ l, top, std::max(l + S(60), r), top + S(24) };
+    }
+    const int l = abs.left + S(64);
+    const int r = std::max(l + S(80), static_cast<int>(abs.right) - S(8));
+    const int mid = abs.top + S(28);
+    return RECT{ l, mid - S(13), r, mid + S(13) };
+}
+
+Hit ExplorerApp::hit_test(int x, int y) const
+{
+    if (confirm_active_) {
+        if (pt_in(layout_.dialog_delete, x, y))
+            return Hit{ Hit::Kind::DialogDelete, -1 };
+        if (pt_in(layout_.dialog_cancel, x, y))
+            return Hit{ Hit::Kind::DialogCancel, -1 };
+        return Hit{};
+    }
+    if (!menus_.empty()) {
+        if (menus_.size() > 1) {
+            for (size_t i = 0; i < menus_[1].items.size(); ++i) {
+                const MenuItem& it = menus_[1].items[i];
+                if (it.kind == MenuItem::Kind::Item && pt_in(it.rect, x, y))
+                    return Hit{ Hit::Kind::SubMenuItem, static_cast<int>(i) };
+            }
+        }
+        for (size_t i = 0; i < menus_[0].items.size(); ++i) {
+            const MenuItem& it = menus_[0].items[i];
+            if (it.kind == MenuItem::Kind::Item && pt_in(it.rect, x, y))
+                return Hit{ Hit::Kind::MenuItem, static_cast<int>(i) };
+        }
+        return Hit{};
+    }
+    if (tabs_.empty() || x < 0 || y < 0 || x >= client_w_ || y >= client_h_)
+        return Hit{};
+
+    // Window chrome.
+    if (pt_in(layout_.caption_close, x, y)) return Hit{ Hit::Kind::CaptionClose, -1 };
+    if (pt_in(layout_.caption_max, x, y)) return Hit{ Hit::Kind::CaptionMax, -1 };
+    if (pt_in(layout_.caption_min, x, y)) return Hit{ Hit::Kind::CaptionMin, -1 };
+    if (pt_in(layout_.new_tab, x, y)) return Hit{ Hit::Kind::NewTab, -1 };
+    for (size_t i = 0; i < layout_.tab_rects.size(); ++i) {
+        if (pt_in(layout_.tab_close_rects[i], x, y))
+            return Hit{ Hit::Kind::TabClose, static_cast<int>(i) };
+        if (pt_in(layout_.tab_rects[i], x, y))
+            return Hit{ Hit::Kind::Tab, static_cast<int>(i) };
+    }
+
+    // Navigation row.
+    if (pt_in(layout_.back, x, y)) return Hit{ Hit::Kind::Back, -1 };
+    if (pt_in(layout_.forward, x, y)) return Hit{ Hit::Kind::Forward, -1 };
+    if (pt_in(layout_.up, x, y)) return Hit{ Hit::Kind::Up, -1 };
+    if (pt_in(layout_.refresh, x, y)) return Hit{ Hit::Kind::Refresh, -1 };
+    if (!path_edit_active_ && !tab().search.empty() && pt_in(layout_.search_clear, x, y))
+        return Hit{ Hit::Kind::SearchClear, -1 };
+    if (pt_in(layout_.search, x, y)) return Hit{ Hit::Kind::Search, -1 };
+    if (!path_edit_active_ && pt_in(layout_.address_icon, x, y))
+        return Hit{ Hit::Kind::Crumb, -1 };
+    for (size_t i = 0; i < layout_.crumbs.size(); ++i) {
+        const Crumb& c = layout_.crumbs[i];
+        if (!c.is_ellipsis && !c.path.empty() && pt_in(c.rect, x, y))
+            return Hit{ Hit::Kind::Crumb, static_cast<int>(i) };
+    }
+    if (pt_in(layout_.address, x, y)) return Hit{ Hit::Kind::Address, -1 };
+
+    // Command bar.
+    if (pt_in(layout_.btn_new, x, y)) return Hit{ Hit::Kind::CmdNew, -1 };
+    if (pt_in(layout_.btn_cut, x, y)) return Hit{ Hit::Kind::CmdCut, -1 };
+    if (pt_in(layout_.btn_copy, x, y)) return Hit{ Hit::Kind::CmdCopy, -1 };
+    if (pt_in(layout_.btn_paste, x, y)) return Hit{ Hit::Kind::CmdPaste, -1 };
+    if (pt_in(layout_.btn_rename, x, y)) return Hit{ Hit::Kind::CmdRename, -1 };
+    if (pt_in(layout_.btn_share, x, y)) return Hit{ Hit::Kind::CmdShare, -1 };
+    if (pt_in(layout_.btn_delete, x, y)) return Hit{ Hit::Kind::CmdDelete, -1 };
+    if (layout_.show_image_actions) {
+        if (pt_in(layout_.btn_set_bg, x, y)) return Hit{ Hit::Kind::CmdSetBg, -1 };
+        if (pt_in(layout_.btn_rotate_left, x, y)) return Hit{ Hit::Kind::CmdRotateLeft, -1 };
+        if (pt_in(layout_.btn_rotate_right, x, y)) return Hit{ Hit::Kind::CmdRotateRight, -1 };
+    }
+    if (layout_.show_zip_actions && pt_in(layout_.btn_extract_all, x, y))
+        return Hit{ Hit::Kind::CmdExtractAll, -1 };
+    if (rect_has_area(layout_.btn_sort) && pt_in(layout_.btn_sort, x, y))
+        return Hit{ Hit::Kind::CmdSort, -1 };
+    if (rect_has_area(layout_.btn_view) && pt_in(layout_.btn_view, x, y))
+        return Hit{ Hit::Kind::CmdView, -1 };
+    if (pt_in(layout_.btn_more, x, y)) return Hit{ Hit::Kind::CmdMore, -1 };
+    if (pt_in(layout_.btn_preview, x, y)) return Hit{ Hit::Kind::CmdPreview, -1 };
+
+    // Navigation pane (divider hot zone wins over the row edge/content beside it).
+    if (show_nav_pane_ && pt_in(layout_.nav_divider, x, y))
+        return Hit{ Hit::Kind::NavDivider, -1 };
+    for (size_t i = 0; i < layout_.nav_rows.size(); ++i) {
+        const NavRow& row = layout_.nav_rows[i];
+        if (row.has_chevron && pt_in(row.chevron, x, y))
+            return Hit{ Hit::Kind::NavChevron, static_cast<int>(i) };
+        if (pt_in(row.rect, x, y))
+            return Hit{ Hit::Kind::NavRow, static_cast<int>(i) };
+    }
+
+    // Content items (virtualized layout rects, local coordinates).
+    const RECT vp = layout_.content_viewport;
+    if (pt_in(vp, x, y)) {
+        const TabState& t = tab();
+        if (t.view == core::ViewMode::Details && pt_in(layout_.details_header, x, y)) {
+            for (size_t i = 0; i < layout_.detail_cols.size(); ++i) {
+                if (pt_in(layout_.detail_cols[i].rect, x, y))
+                    return Hit{ Hit::Kind::DetailHeader, static_cast<int>(i) };
+            }
+            return Hit{};
+        }
+        const int lx = x - vp.left;
+        const int ly = y - vp.top + t.scroll_y;
+        for (const auto& v : visuals_) {
+            if (v.header || v.item < 0)
+                continue;
+            if (lx >= v.rect.left && lx < v.rect.right && ly >= v.rect.top && ly < v.rect.bottom)
+                return Hit{ Hit::Kind::Item, v.item };
+        }
+        return Hit{};
+    }
+
+    // Status bar view toggles (right side).
+    if (pt_in(layout_.status_preview_toggle, x, y)) return Hit{ Hit::Kind::StatusPreview, -1 };
+    if (pt_in(layout_.status_details_toggle, x, y)) return Hit{ Hit::Kind::StatusDetails, -1 };
+    return Hit{};
+}
+
+RECT ExplorerApp::marquee_rect() const
+{
+    if (!marquee_active_ || tabs_.empty())
+        return RECT{};
+    const RECT vp = layout_.content_viewport;
+    int x0 = std::min(marquee_start_.x, marquee_end_.x);
+    int x1 = std::max(marquee_start_.x, marquee_end_.x);
+    int y0 = std::min(marquee_start_.y, marquee_end_.y);
+    int y1 = std::max(marquee_start_.y, marquee_end_.y);
+    x0 = std::clamp(x0, static_cast<int>(vp.left), static_cast<int>(vp.right));
+    x1 = std::clamp(x1, static_cast<int>(vp.left), static_cast<int>(vp.right));
+    y0 = std::clamp(y0, static_cast<int>(vp.top), static_cast<int>(vp.bottom));
+    y1 = std::clamp(y1, static_cast<int>(vp.top), static_cast<int>(vp.bottom));
+    // Ignore click jitter below the drag threshold (2 logical px on both axes).
+    const int min_drag = S(2);
+    if (x1 - x0 < min_drag || y1 - y0 < min_drag)
+        return RECT{};
+    return RECT{ x0, y0, x1, y1 };
+}
+
+void ExplorerApp::cancel_marquee()
+{
+    if (!marquee_active_)
+        return;
+    marquee_active_ = false;
+    if (!tabs_.empty()) {
+        TabState& t = tab();
+        t.selected = marquee_base_;
+        t.selected.resize(t.arrangement.items.size(), 0);
+        t.anchor = core::first_selected(t.selected);
+        update_preview_text();
+        relayout();
+    }
+    marquee_base_.clear();
+    marquee_additive_ = false;
+    invalidate();
+}
+
+void ExplorerApp::mouse_capture_lost()
+{
+    if (nav_resize_active_) {
+        nav_resize_active_ = false;
+        hover_ = Hit{};
+        invalidate();
+        return;
+    }
+    if (marquee_active_) {
+        cancel_marquee();
+        return;
+    }
+    if (pressed_.kind != Hit::Kind::None) {
+        pressed_ = Hit{};
+        invalidate();
+    }
+}
+
+void ExplorerApp::update_marquee_selection()
+{
+    if (!marquee_active_ || tabs_.empty())
+        return;
+    TabState& t = tab();
+    const size_t count = t.arrangement.items.size();
+    std::vector<char> sel = marquee_base_;
+    sel.resize(count, 0);
+    const RECT mr = marquee_rect();
+    if (mr.right > mr.left && mr.bottom > mr.top) {
+        const RECT vp = layout_.content_viewport;
+        for (const auto& v : visuals_) {
+            if (v.header || v.item < 0 || static_cast<size_t>(v.item) >= count)
+                continue;
+            const RECT abs{ static_cast<int>(vp.left + v.rect.left),
+                            static_cast<int>(vp.top + v.rect.top) - t.scroll_y,
+                            static_cast<int>(vp.left + v.rect.right),
+                            static_cast<int>(vp.top + v.rect.bottom) - t.scroll_y };
+            if (abs.left < mr.right && abs.right > mr.left && abs.top < mr.bottom && abs.bottom > mr.top)
+                sel[static_cast<size_t>(v.item)] = 1;
+        }
+    }
+    if (sel != t.selected) {
+        t.selected = std::move(sel);
+        const int first = core::first_selected(t.selected);
+        if (first >= 0)
+            t.anchor = first;
+        else if (!marquee_additive_)
+            t.anchor = -1;
+        update_preview_text();
+        relayout();
+    }
+}
+
+void ExplorerApp::mouse_move(int x, int y)
+{
+    mouse_ = { x, y };
+    if (nav_resize_active_) {
+        const int delta = MulDiv(x - nav_resize_start_x_, 96, dpi_);
+        const int max_logic = std::max(kNavMinW, std::min(kNavMaxW, MulDiv(client_w_ / 2, 96, dpi_)));
+        const int want = std::clamp(nav_resize_start_w_ + delta, kNavMinW, max_logic);
+        if (want != nav_width_) {
+            nav_width_ = want;
+            relayout();
+            invalidate();
+        }
+        return;
+    }
+    if (marquee_active_) {
+        marquee_end_ = { x, y };
+        update_marquee_selection();
+        invalidate();
+        return;
+    }
+    Hit h = hit_test(x, y);
+    if (!menus_.empty()) {
+        if (h.kind == Hit::Kind::MenuItem && h.index >= 0) {
+            const MenuItem& it = menus_[0].items[static_cast<size_t>(h.index)];
+            if (it.submenu != MenuKind::None && it.enabled) {
+                if (menus_.size() < 2 || menus_[1].kind != it.submenu)
+                    open_submenu(it.submenu);
+            } else if (menus_.size() > 1) {
+                menus_.pop_back();
+                position_menus();
+                relayout();
+            }
+        } else if (h.kind != Hit::Kind::SubMenuItem && menus_.size() > 1) {
+            menus_.pop_back();
+            position_menus();
+            relayout();
+        }
+        h = hit_test(x, y);
+    }
+    if (!tabs_.empty()) {
+        TabState& t = tab();
+        t.hover_item = (h.kind == Hit::Kind::Item) ? h.index : -1;
+    }
+    if (h.kind != hover_.kind || h.index != hover_.index) {
+        hover_ = h;
+        invalidate();
+    } else if (!menus_.empty()) {
+        invalidate();
+    }
+}
+
+void ExplorerApp::mouse_leave()
+{
+    mouse_ = { -1, -1 };
+    Hit empty;
+    bool changed = hover_.kind != empty.kind || hover_.index != empty.index;
+    hover_ = empty;
+    if (!tabs_.empty() && tab().hover_item != -1) {
+        tab().hover_item = -1;
+        changed = true;
+    }
+    if (changed)
+        invalidate();
+}
+
+void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click)
+{
+    mouse_ = { x, y };
+    pressed_ = Hit{};
+    if (confirm_active_) {
+        const Hit h = hit_test(x, y);
+        if (h.kind == Hit::Kind::DialogDelete)
+            confirm_delete();
+        else if (h.kind == Hit::Kind::DialogCancel)
+            cancel_dialog();
+        return;
+    }
+    if (rename_active_) {
+        const RECT edit = rename_edit_rect();
+        if (pt_in(edit, x, y))
+            return;
+        commit_rename();
+        return;
+    }
+    if (!menus_.empty()) {
+        if (right) {
+            close_menus();
+            return;
+        }
+        const Hit h = hit_test(x, y);
+        if (h.kind == Hit::Kind::MenuItem && h.index >= 0 &&
+            static_cast<size_t>(h.index) < menus_[0].items.size()) {
+            const MenuItem item = menus_[0].items[static_cast<size_t>(h.index)];
+            if (!item.enabled)
+                return;
+            if (item.submenu != MenuKind::None) {
+                // Hover may already have opened this submenu; a click keeps it open.
+                if (menus_.size() < 2 || menus_[1].kind != item.submenu)
+                    open_submenu(item.submenu);
+                return;
+            }
+            close_menus();
+            execute_command(item.command);
+            return;
+        }
+        if (h.kind == Hit::Kind::SubMenuItem && h.index >= 0 && menus_.size() > 1 &&
+            static_cast<size_t>(h.index) < menus_[1].items.size()) {
+            const MenuItem item = menus_[1].items[static_cast<size_t>(h.index)];
+            if (!item.enabled)
+                return;
+            close_menus();
+            execute_command(item.command);
+            return;
+        }
+        close_menus();
+        return;
+    }
+
+    if (right) {
+        if (tabs_.empty())
+            return;
+        if (path_edit_active_)
+            cancel_path_edit();
+        if (search_focus_) {
+            search_focus_ = false;
+            relayout();
+        }
+        const Hit h = hit_test(x, y);
+        if (h.kind == Hit::Kind::Item && h.index >= 0) {
+            if (tab().selected[static_cast<size_t>(h.index)] == 0 || ctrl)
+                select_arrangement_item(h.index, ctrl, false);
+            hover_ = hit_test(x, y);
+            open_menu(MenuKind::Context, POINT{ x, y }, true);
+            return;
+        }
+        if (pt_in(layout_.content_viewport, x, y) && !pt_in(layout_.details_header, x, y)) {
+            if (!ctrl) {
+                TabState& t = tab();
+                std::fill(t.selected.begin(), t.selected.end(), 0);
+                t.anchor = -1;
+                update_preview_text();
+            }
+            relayout();
+            hover_ = hit_test(x, y);
+            open_menu(MenuKind::Context, POINT{ x, y }, true);
+            return;
+        }
+        return;
+    }
+
+    if (tabs_.empty())
+        return;
+    Hit h = hit_test(x, y);
+    if (path_edit_active_ && h.kind != Hit::Kind::Address) {
+        cancel_path_edit();
+        h = hit_test(x, y);
+    }
+    if (search_focus_ && h.kind != Hit::Kind::Search && h.kind != Hit::Kind::SearchClear) {
+        search_focus_ = false;
+        relayout();
+        h = hit_test(x, y);
+    }
+    hover_ = h;
+
+    // Navigation pane divider: drag resizes live; double-click resets to the 222 px default.
+    if (h.kind == Hit::Kind::NavDivider) {
+        pressed_ = Hit{};
+        if (double_click) {
+            nav_resize_active_ = false;
+            nav_width_ = kNavDefaultW;
+            relayout();
+            invalidate();
+            return;
+        }
+        nav_resize_active_ = true;
+        nav_resize_start_x_ = x;
+        nav_resize_start_w_ = nav_width_;
+        invalidate();
+        return;
+    }
+
+    // Caption buttons stay pressed while held and activate on release over the same button.
+    if (h.kind == Hit::Kind::CaptionMin || h.kind == Hit::Kind::CaptionMax ||
+        h.kind == Hit::Kind::CaptionClose) {
+        pressed_ = h;
+        invalidate();
+        return;
+    }
+
+    // Item check boxes: clicking the box toggles selection.
+    if (h.kind == Hit::Kind::Item && item_check_boxes_) {
+        if (const Visual* v = visual_for(h.index)) {
+            const RECT vp = layout_.content_viewport;
+            RECT abs{ static_cast<int>(vp.left + v->rect.left), static_cast<int>(vp.top + v->rect.top) - tab().scroll_y,
+                      static_cast<int>(vp.left + v->rect.right), static_cast<int>(vp.top + v->rect.bottom) - tab().scroll_y };
+            if (item_checkbox_contains(abs, x, y)) {
+                select_arrangement_item(h.index, true, false);
+                return;
+            }
+        }
+    }
+
+    if (h.kind == Hit::Kind::None && pt_in(layout_.content_viewport, x, y) &&
+        !pt_in(layout_.details_header, x, y)) {
+        TabState& t = tab();
+        marquee_active_ = true;
+        marquee_start_ = { x, y };
+        marquee_end_ = { x, y };
+        marquee_additive_ = ctrl || shift;
+        if (!marquee_additive_) {
+            std::fill(t.selected.begin(), t.selected.end(), 0);
+            t.anchor = -1;
+            update_preview_text();
+            relayout();
+        }
+        marquee_base_ = t.selected;
+        hover_ = Hit{};
+        t.hover_item = -1;
+        invalidate();
+        return;
+    }
+    activate_hit(h, ctrl, shift, double_click);
+}
+
+void ExplorerApp::mouse_up(int x, int y)
+{
+    if (nav_resize_active_) {
+        nav_resize_active_ = false;
+        hover_ = hit_test(x, y);
+        platform_.save_settings(current_settings());  // persist the new nav_pane_width
+        invalidate();
+        return;
+    }
+    if (pressed_.kind != Hit::Kind::None) {
+        const Hit p = pressed_;
+        pressed_ = Hit{};
+        if (hit_test(x, y).kind == p.kind)
+            activate_hit(p, false, false, false);
+        invalidate();
+        return;
+    }
+    if (!marquee_active_)
+        return;
+    mouse_ = { x, y };
+    marquee_end_ = { x, y };
+    update_marquee_selection();
+    marquee_active_ = false;
+    marquee_base_.clear();
+    marquee_additive_ = false;
+    invalidate();
+}
+
+void ExplorerApp::mouse_wheel(int delta)
+{
+    if (tabs_.empty() || confirm_active_ || !menus_.empty() || delta == 0)
+        return;
+    TabState& t = tab();
+    int step = S(kRowH) * 3;
+    if (core::is_this_pc(t.path))
+        step = S(kCardH) + S(kCardGap);
+    else if (is_grid_view(t.view))
+        step = S(grid_spec(t.view).cell_h) * 2;
+    else if (t.view == core::ViewMode::Tiles)
+        step = (S(kTileH) + S(kTileGap)) * 2;
+    else if (t.view == core::ViewMode::List)
+        step = S(kListRowH) * 3;
+    else if (t.view == core::ViewMode::Content)
+        step = S(kTileContentH) * 2;
+    const int before = t.scroll_y;
+    t.scroll_y += delta < 0 ? step : -step;
+    clamp_scroll(t);
+    if (t.scroll_y != before) {
+        relayout();
+        invalidate();
+    }
+}
+
+bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
+{
+    if (confirm_active_) {
+        if (vk == VK_ESCAPE)
+            cancel_dialog();
+        else if (vk == VK_RETURN)
+            confirm_delete();
+        return true;
+    }
+    if (rename_active_) {
+        if (vk == VK_RETURN)
+            commit_rename();
+        else if (vk == VK_ESCAPE)
+            cancel_rename();
+        return true;
+    }
+    if (marquee_active_) {
+        if (vk == VK_ESCAPE) {
+            cancel_marquee();
+            return true;
+        }
+    }
+    if (!menus_.empty()) {
+        if (vk == VK_ESCAPE) {
+            if (menus_.size() > 1) {
+                menus_.pop_back();
+                position_menus();
+                relayout();
+                invalidate();
+            } else {
+                close_menus();
+            }
+            return true;
+        }
+        return true;
+    }
+    if (path_edit_active_) {
+        if (vk == VK_RETURN)
+            commit_path_edit();
+        else if (vk == VK_ESCAPE)
+            cancel_path_edit();
+        return true;
+    }
+    if (search_focus_ && vk == VK_ESCAPE) {
+        end_search_focus(true);
+        return true;
+    }
+    if (tabs_.empty())
+        return false;
+
+    if (ctrl && !alt) {
+        switch (vk) {
+        case 'A': {
+            TabState& t = tab();
+            core::select_all_items(t.selected, static_cast<int>(t.arrangement.items.size()));
+            t.anchor = t.arrangement.items.empty() ? -1 : 0;
+            update_preview_text();
+            relayout();
+            invalidate();
+            return true;
+        }
+        case 'C': copy_selection(false); return true;
+        case 'X': copy_selection(true); return true;
+        case 'V': paste_clipboard(); return true;
+        case 'L': begin_path_edit(); return true;
+        case 'F': begin_search(); return true;
+        case 'T': new_tab(); return true;
+        case 'W': close_tab(active_); return true;
+        default: break;
+        }
+    }
+    if (alt && !ctrl) {
+        switch (vk) {
+        case VK_LEFT: go_back(); return true;
+        case VK_RIGHT: go_forward(); return true;
+        case VK_UP: go_up(); return true;
+        default: break;
+        }
+    }
+    switch (vk) {
+    case VK_F2: begin_rename(); return true;
+    case VK_F5: refresh(); return true;
+    case VK_DELETE: request_delete(shift); return true;
+    case VK_RETURN: open_selected(); return true;
+    case VK_ESCAPE:
+        if (!tab().search.empty() || search_focus_)
+            end_search_focus(true);
+        else if (!notice_.empty())
+            clear_notice();
+        return true;
+    case VK_LEFT: move_selection(-1, 0, shift); return true;
+    case VK_RIGHT: move_selection(1, 0, shift); return true;
+    case VK_UP: move_selection(0, -1, shift); return true;
+    case VK_DOWN: move_selection(0, 1, shift); return true;
+    case VK_HOME: move_selection(0, -100000, shift); return true;
+    case VK_END: move_selection(0, 100000, shift); return true;
+    case VK_PRIOR:
+    case VK_NEXT: {
+        const TabState& t = tab();
+        const RECT vp = layout_.content_viewport;
+        const int vp_h = std::max(1, static_cast<int>(vp.bottom - vp.top));
+        int row_h = compact_view_ ? 24 : kRowH;
+        if (core::is_this_pc(t.path)) row_h = kCardH + kCardGap;
+        else if (is_grid_view(t.view)) row_h = grid_spec(t.view).cell_h;
+        else if (t.view == core::ViewMode::Tiles) row_h = kTileH + kTileGap;
+        else if (t.view == core::ViewMode::List) row_h = kListRowH;
+        else if (t.view == core::ViewMode::Content) row_h = kTileContentH;
+        const int rows = std::max(1, vp_h / std::max(1, S(row_h)));
+        move_selection(0, vk == VK_NEXT ? rows : -rows, shift);
+        return true;
+    }
+    default:
+        break;
+    }
+    return false;
+}
+
+void ExplorerApp::char_input(wchar_t ch)
+{
+    if (confirm_active_ || !menus_.empty())
+        return;
+    if (rename_active_) {
+        if (ch == L'\b') {
+            if (rename_replace_) {
+                rename_text_.clear();
+                rename_replace_ = false;
+            } else if (!rename_text_.empty()) {
+                rename_text_.pop_back();
+            }
+        } else if (ch >= 32 && ch != 127) {
+            if (rename_replace_) {
+                rename_text_.clear();
+                rename_replace_ = false;
+            }
+            rename_text_.push_back(ch);
+        }
+        invalidate();
+        return;
+    }
+    if (path_edit_active_) {
+        if (ch == L'\b') {
+            if (path_edit_replace_) {
+                path_edit_text_.clear();
+                path_edit_replace_ = false;
+            } else if (!path_edit_text_.empty()) {
+                path_edit_text_.pop_back();
+            }
+        } else if (ch >= 32 && ch != 127) {
+            if (path_edit_replace_) {
+                path_edit_text_.clear();
+                path_edit_replace_ = false;
+            }
+            path_edit_text_.push_back(ch);
+        }
+        relayout();
+        invalidate();
+        return;
+    }
+    if (search_focus_ && !tabs_.empty()) {
+        TabState& t = tab();
+        if (ch == L'\b') {
+            if (t.search.empty())
+                return;
+            t.search.pop_back();
+            t.scroll_y = 0;
+            rebuild_items(active_, false);
+        } else if (ch >= 32 && ch != 127) {
+            t.search.push_back(ch);
+            t.scroll_y = 0;
+            rebuild_items(active_, false);
+        }
+        invalidate();
+    }
+}
+
+void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_click)
+{
+    if (tabs_.empty())
+        return;
+    TabState& t = tab();
+    const bool this_pc = core::is_this_pc(t.path);
+    const size_t sel = core::selected_count(t.selected);
+    const bool has_sel = sel > 0 && !this_pc;
+
+    switch (h.kind) {
+    case Hit::Kind::CaptionMin:
+        if (on_window_cmd_) on_window_cmd_(0);
+        return;
+    case Hit::Kind::CaptionMax:
+        if (on_window_cmd_) on_window_cmd_(1);
+        return;
+    case Hit::Kind::CaptionClose:
+        if (on_window_cmd_) on_window_cmd_(2);
+        return;
+    case Hit::Kind::Tab:
+        activate_tab(h.index);
+        return;
+    case Hit::Kind::TabClose:
+        close_tab(h.index);
+        return;
+    case Hit::Kind::NewTab:
+        new_tab();
+        return;
+    case Hit::Kind::Back:
+        go_back();
+        return;
+    case Hit::Kind::Forward:
+        go_forward();
+        return;
+    case Hit::Kind::Up:
+        go_up();
+        return;
+    case Hit::Kind::Refresh:
+        refresh();
+        return;
+    case Hit::Kind::Address:
+        begin_path_edit();
+        return;
+    case Hit::Kind::Crumb:
+        if (h.index < 0) {
+            search_focus_ = false;
+            cancel_rename();
+            navigate(core::kThisPcPath);
+        } else if (static_cast<size_t>(h.index) < layout_.crumbs.size()) {
+            const Crumb c = layout_.crumbs[static_cast<size_t>(h.index)];
+            if (!c.is_ellipsis && !c.path.empty()) {
+                search_focus_ = false;
+                cancel_rename();
+                navigate(c.path);
+            }
+        }
+        return;
+    case Hit::Kind::Search:
+        begin_search();
+        return;
+    case Hit::Kind::SearchClear:
+        t.search.clear();
+        t.scroll_y = 0;
+        search_focus_ = true;
+        rebuild_items(active_, false);
+        invalidate();
+        return;
+    case Hit::Kind::CmdNew:
+        open_anchored_menu(MenuKind::New);
+        return;
+    case Hit::Kind::CmdCut:
+        if (has_sel) copy_selection(true);
+        return;
+    case Hit::Kind::CmdCopy:
+        if (has_sel) copy_selection(false);
+        return;
+    case Hit::Kind::CmdPaste:
+        if (!this_pc) paste_clipboard();
+        return;
+    case Hit::Kind::CmdRename:
+        if (has_sel && sel == 1) begin_rename();
+        return;
+    case Hit::Kind::CmdShare:
+        if (has_sel) set_notice(L"Sharing is not available in this build.");
+        return;
+    case Hit::Kind::CmdDelete:
+        if (has_sel) request_delete(shift);
+        return;
+    case Hit::Kind::CmdSetBg:
+        if (layout_.show_image_actions) set_background_selected();
+        return;
+    case Hit::Kind::CmdRotateLeft:
+        if (layout_.show_image_actions) rotate_selected(true);
+        return;
+    case Hit::Kind::CmdRotateRight:
+        if (layout_.show_image_actions) rotate_selected(false);
+        return;
+    case Hit::Kind::CmdExtractAll:
+        if (layout_.show_zip_actions) cmd_extract_selected();
+        return;
+    case Hit::Kind::CmdSort:
+        if (rect_has_area(layout_.btn_sort)) open_anchored_menu(MenuKind::Sort);
+        return;
+    case Hit::Kind::CmdView:
+        if (rect_has_area(layout_.btn_view)) open_anchored_menu(MenuKind::View);
+        return;
+    case Hit::Kind::CmdMore:
+        open_anchored_menu(MenuKind::More);
+        return;
+    case Hit::Kind::CmdPreview:
+        toggle_preview_pane();
+        return;
+    case Hit::Kind::NavChevron:
+        if (h.index >= 0 && static_cast<size_t>(h.index) < layout_.nav_rows.size()) {
+            const NavRow& row = layout_.nav_rows[static_cast<size_t>(h.index)];
+            if (row.kind == NavRow::Kind::ThisPc) {
+                this_pc_expanded_ = !this_pc_expanded_;
+                relayout();
+                invalidate();
+            }
+        }
+        return;
+    case Hit::Kind::NavRow:
+        if (h.index >= 0 && static_cast<size_t>(h.index) < layout_.nav_rows.size()) {
+            const NavRow row = layout_.nav_rows[static_cast<size_t>(h.index)];
+            switch (row.kind) {
+            case NavRow::Kind::Quick:
+            case NavRow::Kind::Home:
+            case NavRow::Kind::Drive:
+                search_focus_ = false;
+                cancel_rename();
+                navigate(row.path);
+                break;
+            case NavRow::Kind::ThisPc:
+                this_pc_expanded_ = true;
+                search_focus_ = false;
+                cancel_rename();
+                navigate(core::kThisPcPath);
+                break;
+            case NavRow::Kind::Network:
+                platform_.open_shell_folder(L"shell:NetworkPlacesFolder");
+                break;
+            case NavRow::Kind::Recycle:
+                platform_.open_shell_folder(L"shell:RecycleBinFolder");
+                break;
+            }
+        }
+        return;
+    case Hit::Kind::DetailHeader:
+        if (h.index >= 0 && static_cast<size_t>(h.index) < layout_.detail_cols.size()) {
+            const core::SortField field = layout_.detail_cols[static_cast<size_t>(h.index)].field;
+            if (t.sort == field) {
+                set_sort_dir(t.dir == core::SortDirection::Ascending ? core::SortDirection::Descending
+                                                                     : core::SortDirection::Ascending);
+            } else {
+                set_sort(field);
+            }
+        }
+        return;
+    case Hit::Kind::StatusDetails:
+        cmd_status_details();
+        return;
+    case Hit::Kind::StatusPreview:
+        toggle_preview_pane();
+        return;
+    case Hit::Kind::Item:
+        if (h.index < 0 || static_cast<size_t>(h.index) >= t.arrangement.items.size())
+            return;
+        if (double_click)
+            open_item(h.index);
+        else
+            select_arrangement_item(h.index, ctrl, shift);
+        return;
+    default:
+        return;
+    }
+}
+
+}  // namespace ui

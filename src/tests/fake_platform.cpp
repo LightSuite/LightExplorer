@@ -1,0 +1,906 @@
+#include "fake_platform.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace tests {
+
+namespace {
+
+constexpr uint64_t kBaseTime = 134116992000000000ull;  // 2026-01-01
+constexpr uint64_t kHour = 36000000000ull;
+constexpr uint64_t kDay = 24ull * kHour;
+
+uint64_t ago_hours(uint64_t hours) { return kBaseTime - hours * kHour; }
+uint64_t ago_days(uint64_t days) { return kBaseTime - days * kDay; }
+
+}  // namespace
+
+FakePlatform::FakePlatform() = default;
+
+std::wstring FakePlatform::key(const std::wstring& path)
+{
+    return core::to_lower(core::normalize_path_lexical(path));
+}
+
+void FakePlatform::put_dir(const std::wstring& full_path, uint64_t mtime, bool hidden)
+{
+    const std::wstring norm = core::normalize_path_lexical(full_path);
+    const std::wstring k = key(norm);
+    if (tables_.find(k) == tables_.end())
+        tables_[k] = {};
+    const std::wstring parent = core::parent_path(norm);
+    if (parent.empty() || parent == core::kThisPcPath)
+        return;
+    auto& list = tables_[key(parent)];
+    const std::wstring name = core::file_name(norm);
+    for (const auto& entry : list)
+        if (core::iequals(entry.name, name))
+            return;
+    core::FileEntry e;
+    e.name = name;
+    e.path = norm;
+    e.is_dir = true;
+    e.is_hidden = hidden;
+    e.type_name = L"File folder";
+    e.mtime = mtime;
+    e.ctime = mtime;
+    e.attrs = 0x10 | (hidden ? 0x2u : 0u);
+    list.push_back(std::move(e));
+}
+
+void FakePlatform::put_file(const std::wstring& full_path, uint64_t size, uint64_t mtime,
+                            bool hidden, const std::wstring& preview_text)
+{
+    const std::wstring norm = core::normalize_path_lexical(full_path);
+    const std::wstring parent = core::parent_path(norm);
+    auto& list = tables_[key(parent)];
+    const std::wstring name = core::file_name(norm);
+    for (const auto& entry : list)
+        if (core::iequals(entry.name, name))
+            return;
+    core::FileEntry e;
+    e.name = name;
+    e.path = norm;
+    e.is_dir = false;
+    e.is_hidden = hidden;
+    e.is_image = core::is_image_file(name);
+    e.is_text = core::is_text_file(name);
+    e.type_name = core::type_name_for(name, false);
+    e.size = size;
+    e.mtime = mtime;
+    e.ctime = mtime;
+    e.attrs = 0x80 | (hidden ? 0x2u : 0u);
+    list.push_back(std::move(e));
+    if (!preview_text.empty())
+        text_files_[key(norm)] = preview_text;
+}
+
+void FakePlatform::seed_standard()
+{
+    tables_.clear();
+    text_files_.clear();
+    drives_.clear();
+    ops_log.clear();
+
+    auto add_drive = [&](wchar_t letter, const wchar_t* label, const wchar_t* type, uint64_t total_gb,
+                         uint64_t free_gb) {
+        core::DriveInfo d;
+        d.letter = letter;
+        d.root = std::wstring(1, letter) + L":\\";
+        d.label = label;
+        d.fs = L"NTFS";
+        d.type_name = type;
+        d.display_name = core::format_drive_name(label, type, letter);
+        d.total = total_gb * 1024ull * 1024ull * 1024ull;
+        d.free = free_gb * 1024ull * 1024ull * 1024ull;
+        d.drive_type = 3;  // DRIVE_FIXED
+        drives_.push_back(std::move(d));
+    };
+    add_drive(L'C', L"Windows", L"Local Disk", 512, 120);
+    add_drive(L'D', L"Data", L"Local Disk", 1000, 400);
+    add_drive(L'E', L"Games", L"Local Disk", 500, 200);
+    add_drive(L'F', L"Backup", L"Local Disk", 2000, 800);
+
+    const std::wstring home = L"C:\\Users\\Alex";
+    auto ensure = [&](const std::wstring& path, uint64_t mtime) { put_dir(path, mtime); };
+    tables_[key(L"C:\\")] = {};
+    tables_[key(L"D:\\")] = {};
+    tables_[key(L"E:\\")] = {};
+    tables_[key(L"F:\\")] = {};
+    ensure(L"C:\\Users", ago_days(40));
+    ensure(home, ago_days(20));
+    ensure(home + L"\\Desktop", ago_days(12));
+    ensure(home + L"\\Downloads", ago_days(2));
+    ensure(home + L"\\Documents", ago_days(3));
+    ensure(home + L"\\Pictures", ago_days(1));
+    ensure(home + L"\\Music", ago_days(9));
+    ensure(home + L"\\Videos", ago_days(15));
+    ensure(home + L"\\Projects", ago_days(5));
+
+    // C:\ root — 16 visible entries matching the reference folder view, plus one hidden probe.
+    struct DirSeed { const wchar_t* name; uint64_t hours_ago; };
+    const DirSeed root_dirs[] = {
+        { L".cache", 52 }, { L"AMD", 190 }, { L"dev", 8 }, { L"inetpub", 420 },
+        { L"LightEQ", 26 }, { L"OneDriveTemp", 71 }, { L"PerfLogs", 310 },
+        { L"Program Files", 30 }, { L"Program Files (x86)", 31 }, { L"ProgramData", 29 },
+        { L"Temp", 2 }, { L"Users", 4 }, { L"Windows", 6 }, { L"XboxGames", 140 }
+    };
+    for (const auto& d : root_dirs) {
+        const std::wstring full = core::join_path(L"C:\\", d.name);
+        put_dir(full, ago_hours(d.hours_ago));
+        tables_[key(full)] = {};
+    }
+    put_file(L"C:\\.GamingRoot", 28, ago_hours(240));
+    put_file(L"C:\\DumpStack.log", 253952, ago_hours(5), false,
+             L"2026-01-01 09:14:02, Info  [DumpStack] Session started\r\n"
+             L"2026-01-01 09:14:03, Info  [DumpStack] Telemetry pipeline ready\r\n"
+             L"2026-01-01 09:15:44, Info  [DumpStack] Snapshot buffer flushed\r\n");
+    put_file(L"C:\\.hidden-notes.txt", 96, ago_hours(12), true,
+             L"Hidden notes are only visible with Hidden items enabled.\r\n");
+
+    // Secondary drives stay small but navigable.
+    put_dir(L"D:\\Games", ago_days(3));
+    put_dir(L"E:\\SteamLibrary", ago_days(5));
+    put_dir(L"F:\\Backups", ago_days(9));
+
+    // User folders.
+    put_file(home + L"\\Desktop\\Readme.txt", 420, ago_days(1), false,
+             L"LightExplorer desktop fixture.\r\n");
+    put_file(home + L"\\Downloads\\Setup.exe", 12ull * 1024 * 1024, ago_hours(9));
+    put_file(home + L"\\Downloads\\Archive.zip", 45ull * 1024 * 1024, ago_days(2));
+    put_file(home + L"\\Downloads\\Manual.pdf", 3ull * 1024 * 1024, ago_days(4));
+
+    put_file(home + L"\\Documents\\Welcome.txt", 645, ago_hours(3), false,
+             L"Welcome to LightExplorer.\r\n\r\n"
+             L"This is a native Win32 file manager with Windows 11 styling:\r\n"
+             L"tabs, breadcrumbs, command bar, all views, sort and group,\r\n"
+             L"preview pane and real file operations.\r\n\r\n"
+             L"Keyboard: Ctrl+C/X/V/A, F2, F5, Delete, Ctrl+L, Ctrl+F, Ctrl+T/W.\r\n");
+    put_file(home + L"\\Documents\\Project Plan.md", 2048, ago_days(1), false,
+             L"# Project Plan\r\n\r\n- [x] Shell chrome\r\n- [x] Views and menus\r\n- [ ] Recursive search\r\n");
+    put_file(home + L"\\Documents\\Budget.xlsx", 48213, ago_days(5));
+    put_file(home + L"\\Documents\\Notes.txt", 980, ago_hours(8), false,
+             L"Shopping list\r\n- Coffee\r\n- Notebook\r\n- USB-C cable\r\n");
+    put_file(home + L"\\Documents\\Readme.docx", 26400, ago_days(11));
+
+    // Pictures — 6 images; Beach.jpg is 645 KB to match the status bar reference.
+    put_file(home + L"\\Pictures\\Beach.jpg", 645ull * 1024, ago_hours(6));
+    put_file(home + L"\\Pictures\\Mountains.jpg", 1840ull * 1024, ago_hours(30));
+    put_file(home + L"\\Pictures\\Forest.png", 2458ull * 1024, ago_days(3));
+    put_file(home + L"\\Pictures\\City.jpg", 912ull * 1024, ago_days(5));
+    put_file(home + L"\\Pictures\\Desert.jpg", 1126ull * 1024, ago_days(8));
+    put_file(home + L"\\Pictures\\Lake.jpg", 780ull * 1024, ago_days(12));
+
+    put_file(home + L"\\Music\\Track 01.mp3", 6ull * 1024 * 1024, ago_days(6));
+    put_file(home + L"\\Music\\Track 02.mp3", 7ull * 1024 * 1024, ago_days(6));
+    put_file(home + L"\\Music\\Track 03.mp3", 5ull * 1024 * 1024, ago_days(6));
+    put_file(home + L"\\Videos\\Holiday.mp4", 48ull * 1024 * 1024, ago_days(10));
+
+    put_file(home + L"\\Projects\\main.cpp", 4096, ago_days(2), false,
+             L"#include <iostream>\r\nint main() { return 0; }\r\n");
+    put_file(home + L"\\Projects\\notes.txt", 128, ago_days(3), false,
+             L"Project notes.\r\n");
+    put_file(home + L"\\Projects\\build.log", 16384, ago_days(2), false,
+             L"build started\r\nbuild ok\r\n");
+}
+
+std::wstring FakePlatform::known_folder(core::KnownFolder folder) const
+{
+    static const wchar_t* const kNames[] = { L"Desktop", L"Downloads", L"Documents",
+                                             L"Pictures", L"Music", L"Videos" };
+    const int index = static_cast<int>(folder);
+    if (index < 0 || index >= 6)
+        return home_dir();
+    return home_dir() + L"\\" + kNames[index];
+}
+
+std::vector<core::FileEntry> FakePlatform::enumerate_dir(const std::wstring& path, bool show_hidden,
+                                                         std::wstring& error) const
+{
+    error.clear();
+    const auto it = tables_.find(key(path));
+    if (it == tables_.end()) {
+        error = L"Path not found";
+        return {};
+    }
+    std::vector<core::FileEntry> out;
+    out.reserve(it->second.size());
+    for (const auto& entry : it->second) {
+        if (!show_hidden && entry.is_hidden)
+            continue;
+        out.push_back(entry);
+    }
+    return out;
+}
+
+std::shared_ptr<core::CancelToken> FakePlatform::request_enum(uint64_t generation,
+                                                               const std::wstring& path,
+                                                               bool show_hidden,
+                                                               std::function<void(core::EnumResult)> done)
+{
+    auto token = std::make_shared<core::CancelToken>();
+    core::EnumResult result;
+    result.generation = generation;
+    result.path = path;
+    result.entries = enumerate_dir(path, show_hidden, result.error);
+    if (token->cancelled.load())
+        result.cancelled = true;
+    if (done)
+        done(std::move(result));
+    return token;
+}
+
+void FakePlatform::cancel_enum(const std::shared_ptr<core::CancelToken>& token)
+{
+    if (token)
+        token->cancelled.store(true);
+}
+
+void FakePlatform::request_drives(std::function<void(std::vector<core::DriveInfo>)> done)
+{
+    const std::vector<core::DriveInfo> snapshot = drives_;
+    if (done)
+        done(snapshot);
+}
+
+core::ThumbResult FakePlatform::make_photo(const std::wstring& name, int px)
+{
+    core::ThumbResult result;
+    result.path = name;
+    result.size = px;
+    if (px <= 0)
+        return result;
+    const int w = px;
+    const int h = std::max(1, px * 3 / 4);
+    result.w = w;
+    result.h = h;
+    result.bgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
+
+    unsigned hash = 2166136261u;
+    for (wchar_t ch : name)
+        hash = (hash ^ static_cast<unsigned>(ch)) * 16777619u;
+    const int variant = static_cast<int>(hash % 5u);
+    auto clamp8 = [](double v) { return static_cast<int>(std::lround(std::clamp(v, 0.0, 255.0))); };
+    auto pack = [](int r, int g, int b) {
+        return 0xFF000000u | (static_cast<uint32_t>(std::clamp(r, 0, 255)) << 16) |
+               (static_cast<uint32_t>(std::clamp(g, 0, 255)) << 8) |
+               static_cast<uint32_t>(std::clamp(b, 0, 255));
+    };
+
+    static const int kTop[5][3] = {
+        { 46, 108, 196 }, { 38, 84, 150 }, { 255, 138, 96 }, { 62, 140, 178 }, { 96, 92, 168 }
+    };
+    static const int kBottom[5][3] = {
+        { 152, 204, 240 }, { 238, 182, 128 }, { 255, 214, 150 }, { 196, 232, 224 }, { 244, 170, 192 }
+    };
+    static const int kHills[5][3] = {
+        { 36, 82, 92 }, { 58, 42, 74 }, { 92, 48, 60 }, { 28, 88, 104 }, { 44, 58, 102 }
+    };
+    static const int kNear[5][3] = {
+        { 24, 58, 64 }, { 34, 28, 52 }, { 58, 32, 42 }, { 18, 58, 72 }, { 28, 38, 72 }
+    };
+
+    const double horizon = 0.62;
+    const double sun_x = 0.24 + 0.52 * static_cast<double>((hash >> 8) % 100u) / 100.0;
+    const double sun_y = 0.2 + 0.16 * static_cast<double>((hash >> 16) % 100u) / 100.0;
+    const double sun_r = 0.075 + 0.02 * static_cast<double>(variant % 3);
+    const double phase = static_cast<double>((hash >> 4) % 628u) / 100.0;
+
+    for (int y = 0; y < h; ++y) {
+        const double fy = static_cast<double>(y) / static_cast<double>(h);
+        for (int x = 0; x < w; ++x) {
+            const double fx = static_cast<double>(x) / static_cast<double>(w);
+            int r, g, b;
+            if (fy < horizon) {
+                const double t = fy / horizon;
+                r = clamp8(kTop[variant][0] * (1 - t) + kBottom[variant][0] * t);
+                g = clamp8(kTop[variant][1] * (1 - t) + kBottom[variant][1] * t);
+                b = clamp8(kTop[variant][2] * (1 - t) + kBottom[variant][2] * t);
+                const double dx = (fx - sun_x) * (static_cast<double>(w) / h);
+                const double dy = fy - sun_y;
+                const double d = std::sqrt(dx * dx + dy * dy);
+                if (d < sun_r) {
+                    const double glow = 0.55 + 0.45 * (1.0 - d / sun_r);
+                    r = clamp8(r * (1 - glow) + 255 * glow);
+                    g = clamp8(g * (1 - glow) + 238 * glow);
+                    b = clamp8(b * (1 - glow) + 178 * glow);
+                } else if (d < sun_r * 2.1) {
+                    const double glow = 0.22 * (1.0 - (d - sun_r) / (sun_r * 1.1));
+                    r = clamp8(r + 255 * glow);
+                    g = clamp8(g + 220 * glow);
+                    b = clamp8(b + 140 * glow);
+                }
+                // Far hills rising toward the horizon.
+                const double ridge = 0.52 + 0.045 * std::sin(fx * 9.0 + phase) +
+                                     0.03 * std::sin(fx * 21.0 + phase * 2.0);
+                if (fy > ridge) {
+                    const double shade = 0.85 + 0.15 * (fy - ridge) / (horizon - ridge);
+                    r = clamp8(kHills[variant][0] * shade);
+                    g = clamp8(kHills[variant][1] * shade);
+                    b = clamp8(kHills[variant][2] * shade);
+                }
+            } else {
+                // Water / foreground with soft vertical bands.
+                const double t = (fy - horizon) / (1.0 - horizon);
+                const double wave = 0.5 + 0.5 * std::sin((fx * 26.0 + phase * 3.0) + fy * 60.0);
+                const double band = (std::sin(fy * 90.0 + phase * 5.0) > 0.55) ? 0.12 : 0.0;
+                const double mix = 0.28 + 0.22 * t + 0.10 * wave + band;
+                r = clamp8(kNear[variant][0] * (1 - mix) + kBottom[variant][0] * mix);
+                g = clamp8(kNear[variant][1] * (1 - mix) + kBottom[variant][1] * mix);
+                b = clamp8(kNear[variant][2] * (1 - mix) + kBottom[variant][2] * mix);
+                // Sun reflection column.
+                const double refl = std::exp(-std::pow((fx - sun_x) * 5.0, 2.0)) *
+                                    (0.28 * (1.0 - t)) * (0.6 + 0.4 * wave);
+                r = clamp8(r + 255 * refl);
+                g = clamp8(g + 228 * refl);
+                b = clamp8(b + 168 * refl);
+            }
+            result.bgra[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] =
+                pack(r, g, b);
+        }
+    }
+    result.ok = true;
+    return result;
+}
+
+core::ThumbResult FakePlatform::make_folder_preview(const std::wstring& path, int px) const
+{
+    core::ThumbResult result;
+    result.path = path;
+    result.size = px;
+    result.ok = false;
+    if (px <= 0)
+        return result;
+    const auto it = tables_.find(key(path));
+    if (it == tables_.end())
+        return result;
+    std::vector<std::wstring> images;
+    for (const auto& child : it->second) {
+        if (!child.is_dir && core::is_image_file(child.name)) {
+            images.push_back(child.name);
+            if (images.size() >= 4)
+                break;
+        }
+    }
+    if (images.empty())
+        return result;
+    result.w = px;
+    result.h = px;
+    result.bgra.assign(static_cast<size_t>(px) * static_cast<size_t>(px), 0);
+    const int gap = std::max(1, px / 32);
+    const int half = std::max(1, (px - gap) / 2);
+    const int w2 = std::max(1, px - gap - half);
+    const int h2 = std::max(1, px - gap - half);
+    for (size_t i = 0; i < images.size(); ++i) {
+        const int qx = (i == 1 || i == 3) ? half + gap : 0;
+        const int qy = (i >= 2) ? half + gap : 0;
+        const int qw = (qx == 0) ? half : w2;
+        const int qh = (qy == 0) ? half : h2;
+        const core::ThumbResult tile = make_photo(images[i], std::max(qw, qh));
+        for (int y = 0; y < qh; ++y) {
+            if (qy + y >= px)
+                break;
+            const int sy = std::min(tile.h - 1, y * tile.h / qh);
+            for (int x = 0; x < qw; ++x) {
+                if (qx + x >= px)
+                    break;
+                const int sx = std::min(tile.w - 1, x * tile.w / qw);
+                const uint32_t src = tile.bgra[static_cast<size_t>(sy) * tile.w + sx];
+                const uint32_t a = src >> 24;
+                if (a == 0)
+                    continue;
+                const uint32_t r = (((src >> 16) & 0xFF) * a + 127) / 255;
+                const uint32_t g = (((src >> 8) & 0xFF) * a + 127) / 255;
+                const uint32_t b = ((src & 0xFF) * a + 127) / 255;
+                result.bgra[static_cast<size_t>(qy + y) * px + (qx + x)] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+    result.ok = true;
+    return result;
+}
+
+std::shared_ptr<core::CancelToken> FakePlatform::request_thumb(const std::wstring& path, int px,
+                                                                std::function<void(core::ThumbResult)> done)
+{
+    auto token = std::make_shared<core::CancelToken>();
+    ++thumb_requests;
+    core::ThumbResult result;
+    const bool is_dir = tables_.find(key(path)) != tables_.end();
+    if (is_dir) {
+        result = make_folder_preview(path, px);
+    } else if (core::is_image_file(core::file_name(path))) {
+        result = make_photo(path, px);
+    } else {
+        result.path = path;
+        result.size = px;
+        result.ok = false;
+    }
+    if (done)
+        done(std::move(result));
+    return token;
+}
+
+const core::IconImage* FakeIconProvider::file_icon(const core::FileEntry& entry, int px)
+{
+    if (px <= 0)
+        return nullptr;
+    if (!core::icon_path_based(entry))
+        return nullptr;
+    const auto it = cache_.find(core::path_icon_cache_key(entry.path, entry.mtime, px));
+    return it == cache_.end() ? nullptr : &it->second;
+}
+
+bool FakeIconProvider::request_icon(const core::FileEntry& entry, int px, std::function<void()> done)
+{
+    if (px <= 0 || !core::icon_path_based(entry))
+        return false;
+    const std::wstring cache_key = core::path_icon_cache_key(entry.path, entry.mtime, px);
+    if (cache_.count(cache_key) || pending_.count(cache_key))
+        return false;
+    pending_[cache_key] = Pending{ entry.path, px, std::move(done) };
+    ++request_count;
+    return true;
+}
+
+void FakeIconProvider::complete_pending()
+{
+    for (auto& kv : pending_) {
+        core::IconImage img;
+        img.w = kv.second.px;
+        img.h = kv.second.px;
+        img.bgra.assign(static_cast<size_t>(img.w) * static_cast<size_t>(img.h), 0xFF2A6FB0u);
+        cache_[kv.first] = std::move(img);
+    }
+    std::vector<std::function<void()>> callbacks;
+    callbacks.reserve(pending_.size());
+    for (auto& kv : pending_)
+        callbacks.push_back(std::move(kv.second.done));
+    pending_.clear();
+    for (auto& cb : callbacks)
+        if (cb)
+            cb();
+}
+
+void FakePlatform::cancel_thumb(const std::shared_ptr<core::CancelToken>& token)
+{
+    if (token)
+        token->cancelled.store(true);
+}
+
+std::wstring FakePlatform::load_text_preview(const std::wstring& path, size_t max_bytes)
+{
+    const auto it = text_files_.find(key(path));
+    if (it == text_files_.end())
+        return std::wstring();
+    std::wstring text = it->second;
+    if (text.size() > max_bytes)
+        text.resize(max_bytes);
+    return text;
+}
+
+bool FakePlatform::dir_exists(const std::wstring& path) const
+{
+    return tables_.find(key(path)) != tables_.end();
+}
+
+const std::vector<core::FileEntry>* FakePlatform::table(const std::wstring& dir) const
+{
+    const auto it = tables_.find(key(dir));
+    return it == tables_.end() ? nullptr : &it->second;
+}
+
+std::vector<std::wstring> FakePlatform::names_in(const std::wstring& dir) const
+{
+    std::vector<std::wstring> names;
+    const auto it = tables_.find(key(dir));
+    if (it == tables_.end())
+        return names;
+    for (const auto& entry : it->second)
+        names.push_back(entry.name);
+    return names;
+}
+
+core::FileEntry* FakePlatform::find_entry(const std::wstring& path, std::wstring* parent_key)
+{
+    const std::wstring norm = core::normalize_path_lexical(path);
+    const std::wstring parent = core::parent_path(norm);
+    if (parent.empty())
+        return nullptr;
+    if (parent_key)
+        *parent_key = key(parent);
+    auto it = tables_.find(key(parent));
+    if (it == tables_.end())
+        return nullptr;
+    for (auto& entry : it->second)
+        if (core::iequals(entry.name, core::file_name(norm)))
+            return &entry;
+    return nullptr;
+}
+
+core::OpResult FakePlatform::create_folder(const std::wstring& dir, const std::wstring& name)
+{
+    ops_log.push_back(L"create_folder:" + core::join_path(dir, name));
+    core::OpResult result;
+    if (core::is_this_pc(dir)) {
+        result.error = L"Cannot create items here";
+        return result;
+    }
+    if (tables_.find(key(dir)) == tables_.end()) {
+        result.error = L"Destination folder does not exist";
+        return result;
+    }
+    for (const auto& existing : tables_[key(dir)]) {
+        if (core::iequals(existing.name, name)) {
+            result.error = L"An item named that already exists";
+            return result;
+        }
+    }
+    const std::wstring full = core::join_path(dir, name);
+    core::FileEntry e;
+    e.name = name;
+    e.path = full;
+    e.is_dir = true;
+    e.type_name = L"File folder";
+    e.mtime = kBaseTime;
+    e.ctime = kBaseTime;
+    e.attrs = 0x10;
+    tables_[key(dir)].push_back(e);
+    tables_[key(full)] = {};
+    result.ok = true;
+    result.path = full;
+    return result;
+}
+
+core::OpResult FakePlatform::create_text_file(const std::wstring& dir, const std::wstring& name)
+{
+    ops_log.push_back(L"create_text:" + core::join_path(dir, name));
+    core::OpResult result;
+    if (tables_.find(key(dir)) == tables_.end()) {
+        result.error = L"Destination folder does not exist";
+        return result;
+    }
+    const std::wstring full = core::join_path(dir, name);
+    put_file(full, 0, kBaseTime, false, std::wstring());
+    result.ok = true;
+    result.path = full;
+    return result;
+}
+
+core::OpResult FakePlatform::create_bitmap_file(const std::wstring& dir, const std::wstring& name)
+{
+    ops_log.push_back(L"create_bitmap:" + core::join_path(dir, name));
+    core::OpResult result;
+    if (tables_.find(key(dir)) == tables_.end()) {
+        result.error = L"Destination folder does not exist";
+        return result;
+    }
+    const std::wstring full = core::join_path(dir, name);
+    put_file(full, 16438, kBaseTime);
+    result.ok = true;
+    result.path = full;
+    return result;
+}
+
+core::OpResult FakePlatform::create_shortcut(const std::wstring& dir, const std::wstring& target,
+                                             const std::wstring& name)
+{
+    ops_log.push_back(L"create_shortcut:" + core::join_path(dir, name) + L"->" + target);
+    core::OpResult result;
+    if (tables_.find(key(dir)) == tables_.end()) {
+        result.error = L"Destination folder does not exist";
+        return result;
+    }
+    const std::wstring full = core::join_path(dir, name);
+    put_file(full, 1024, kBaseTime);
+    result.ok = true;
+    result.path = full;
+    return result;
+}
+
+core::OpResult FakePlatform::create_zip_file(const std::wstring& dir, const std::wstring& name)
+{
+    ops_log.push_back(L"create_zip:" + core::join_path(dir, name));
+    core::OpResult result;
+    if (tables_.find(key(dir)) == tables_.end()) {
+        result.error = L"Destination folder does not exist";
+        return result;
+    }
+    const std::wstring full = core::join_path(dir, name);
+    put_file(full, 22, kBaseTime);
+    result.ok = true;
+    result.path = full;
+    return result;
+}
+
+core::OpResult FakePlatform::compress_to_zip(const std::vector<std::wstring>& paths,
+                                             const std::wstring& dir, const std::wstring& zip_name)
+{
+    ops_log.push_back(L"compress_zip:" + core::join_path(dir, zip_name));
+    core::OpResult result;
+    if (paths.empty() || tables_.find(key(dir)) == tables_.end()) {
+        result.error = L"Nothing to compress";
+        return result;
+    }
+    const std::wstring full = core::join_path(dir, zip_name);
+    put_file(full, 135, kBaseTime);
+    result.ok = true;
+    result.path = full;
+    return result;
+}
+
+core::OpResult FakePlatform::extract_archive(const std::wstring& zip_path, const std::wstring& dest_dir)
+{
+    ops_log.push_back(L"extract_zip:" + zip_path + L"->" + dest_dir);
+    core::OpResult result;
+    const std::wstring parent = core::parent_path(dest_dir);
+    if (tables_.find(key(parent)) == tables_.end()) {
+        result.error = L"Destination folder does not exist";
+        return result;
+    }
+    put_dir(dest_dir, kBaseTime);
+    result.ok = true;
+    result.path = dest_dir;
+    return result;
+}
+
+core::OpResult FakePlatform::rename_item(const std::wstring& path, const std::wstring& new_name)
+{
+    ops_log.push_back(L"rename:" + path + L"->" + new_name);
+    core::OpResult result;
+    std::wstring parent_key;
+    core::FileEntry* entry = find_entry(path, &parent_key);
+    if (!entry) {
+        result.error = L"The item could not be found";
+        return result;
+    }
+    if (new_name.empty() || new_name.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos) {
+        result.error = L"The file name is not valid";
+        return result;
+    }
+    const std::wstring parent = core::parent_path(path);
+    for (const auto& existing : tables_[parent_key]) {
+        if (&existing != entry && core::iequals(existing.name, new_name)) {
+            result.error = L"An item with that name already exists";
+            return result;
+        }
+    }
+    const bool was_dir = entry->is_dir;
+    const std::wstring old_norm = core::normalize_path_lexical(path);
+    const std::wstring new_path = core::join_path(parent, new_name);
+    entry->name = new_name;
+    entry->path = new_path;
+    entry->is_image = !was_dir && core::is_image_file(new_name);
+    entry->is_text = !was_dir && core::is_text_file(new_name);
+    entry->type_name = core::type_name_for(new_name, was_dir);
+    if (was_dir) {
+        auto node = tables_.extract(key(old_norm));
+        if (!node.empty()) {
+            for (auto& child : node.mapped()) {
+                child.path = core::join_path(new_path, child.name);
+                if (child.is_dir)
+                    tables_[key(child.path)] = {};
+            }
+            node.key() = key(new_path);
+            tables_.insert(std::move(node));
+        }
+    } else {
+        auto text = text_files_.find(key(old_norm));
+        if (text != text_files_.end()) {
+            const std::wstring value = text->second;
+            text_files_.erase(text);
+            text_files_[key(new_path)] = value;
+        }
+    }
+    result.ok = true;
+    result.path = new_path;
+    return result;
+}
+
+core::OpResult FakePlatform::delete_items(const std::vector<std::wstring>& paths, bool permanent)
+{
+    core::OpResult result;
+    result.ok = true;
+    std::vector<UndoEntry> removed;
+    for (const auto& path : paths) {
+        ops_log.push_back(std::wstring(permanent ? L"delete_permanent:" : L"delete_recycle:") + path);
+        std::wstring parent_key;
+        core::FileEntry* entry = find_entry(path, &parent_key);
+        if (!entry) {
+            result.ok = false;
+            result.error = L"The item could not be found";
+            continue;
+        }
+        if (!permanent) {
+            UndoEntry ue;
+            ue.parent_key = parent_key;
+            ue.entry = *entry;
+            auto text = text_files_.find(key(path));
+            if (text != text_files_.end()) {
+                ue.text = text->second;
+                ue.has_text = true;
+            }
+            removed.push_back(std::move(ue));
+        }
+        const bool was_dir = entry->is_dir;
+        auto& list = tables_[parent_key];
+        list.erase(std::remove_if(list.begin(), list.end(), [&](const core::FileEntry& e) {
+            return core::iequals(e.path, core::normalize_path_lexical(path));
+        }), list.end());
+        if (was_dir)
+            tables_.erase(key(path));
+        text_files_.erase(key(path));
+        result.path = core::parent_path(path);
+    }
+    if (result.ok) {
+        undo_entries_.clear();
+        if (permanent) {
+            undo_available = false;
+        } else {
+            undo_entries_ = std::move(removed);
+            undo_available = !undo_entries_.empty();
+        }
+    }
+    return result;
+}
+
+core::OpResult FakePlatform::undo_delete()
+{
+    ops_log.push_back(L"undo_delete");
+    core::OpResult result;
+    if (!undo_available || undo_entries_.empty()) {
+        result.error = L"Nothing to undo.";
+        return result;
+    }
+    for (auto& ue : undo_entries_) {
+        tables_[ue.parent_key].push_back(ue.entry);
+        if (ue.entry.is_dir)
+            tables_[key(ue.entry.path)] = {};
+        if (ue.has_text)
+            text_files_[key(ue.entry.path)] = ue.text;
+        result.path = core::parent_path(ue.entry.path);
+    }
+    undo_entries_.clear();
+    undo_available = false;
+    result.ok = true;
+    return result;
+}
+
+core::OpResult FakePlatform::copy_items(const std::vector<std::wstring>& paths,
+                                        const std::wstring& dest_dir, bool move)
+{
+    ops_log.push_back(std::wstring(move ? L"move_items:" : L"copy_items:") + dest_dir);
+    core::OpResult result;
+    if (tables_.find(key(dest_dir)) == tables_.end()) {
+        result.error = L"Destination folder does not exist";
+        return result;
+    }
+    auto existing = names_in(dest_dir);
+    result.ok = true;
+    result.path = dest_dir;
+    for (const auto& path : paths) {
+        std::wstring parent_key;
+        core::FileEntry* entry = find_entry(path, &parent_key);
+        if (!entry)
+            continue;
+        core::FileEntry copy = *entry;
+        if (!core::iequals(core::parent_path(path), core::normalize_path_lexical(dest_dir))) {
+            const std::wstring ext = entry->is_dir ? std::wstring() : core::extension_lower(entry->name);
+            const std::wstring base = entry->is_dir ? entry->name : core::strip_extension(entry->name);
+            const std::wstring name = core::unique_child_name(existing, base, ext);
+            existing.push_back(name);
+            copy.name = name;
+            copy.path = core::join_path(dest_dir, name);
+            tables_[key(dest_dir)].push_back(copy);
+            if (copy.is_dir)
+                tables_[key(copy.path)] = {};
+        }
+        if (move) {
+            auto& list = tables_[parent_key];
+            list.erase(std::remove_if(list.begin(), list.end(), [&](const core::FileEntry& e) {
+                return core::iequals(e.path, core::normalize_path_lexical(path));
+            }), list.end());
+            if (entry->is_dir)
+                tables_.erase(key(path));
+        }
+    }
+    return result;
+}
+
+bool FakePlatform::set_clipboard_files(const std::vector<std::wstring>& paths, bool cut)
+{
+    clipboard = paths;
+    clipboard_cut = cut;
+    ops_log.push_back(std::wstring(cut ? L"clipboard_cut:" : L"clipboard_copy:") + std::to_wstring(paths.size()));
+    return true;
+}
+
+bool FakePlatform::get_clipboard_files(std::vector<std::wstring>& paths, bool& cut)
+{
+    if (clipboard.empty())
+        return false;
+    paths = clipboard;
+    cut = clipboard_cut;
+    return true;
+}
+
+bool FakePlatform::set_clipboard_text(const std::wstring& text)
+{
+    clipboard_text = text;
+    ops_log.push_back(L"clipboard_text:" + text);
+    return true;
+}
+
+void FakePlatform::open_path(const std::wstring& path) { ops_log.push_back(L"open:" + path); }
+void FakePlatform::open_with(const std::wstring& path) { ops_log.push_back(L"open_with:" + path); }
+void FakePlatform::show_properties(const std::wstring& path) { ops_log.push_back(L"properties:" + path); }
+void FakePlatform::show_in_explorer(const std::wstring& path) { ops_log.push_back(L"explorer:" + path); }
+void FakePlatform::open_shell_folder(const std::wstring& shell_uri) { ops_log.push_back(L"shell:" + shell_uri); }
+void FakePlatform::open_new_window(const std::wstring& path) { ops_log.push_back(L"new_window:" + path); }
+void FakePlatform::open_folder_options() { ops_log.push_back(L"folder_options"); }
+void FakePlatform::add_network_location() { ops_log.push_back(L"add_network_location"); }
+
+core::OpResult FakePlatform::run_as_admin(const std::wstring& path)
+{
+    ops_log.push_back(L"run_as_admin:" + path);
+    core::OpResult result;
+    if (dev_flag) {
+        result.error = L"Blocked in DEV sandbox";
+        return result;
+    }
+    result.ok = true;
+    result.path = path;
+    return result;
+}
+
+core::OpResult FakePlatform::set_as_background(const std::wstring& image_path)
+{
+    ops_log.push_back(L"background:" + image_path);
+    core::OpResult result;
+    if (dev_flag) {
+        result.error = L"Blocked in DEV sandbox";
+        return result;
+    }
+    result.ok = true;
+    result.path = image_path;
+    return result;
+}
+
+core::OpResult FakePlatform::rotate_image(const std::wstring& image_path, bool left)
+{
+    ops_log.push_back(std::wstring(left ? L"rotate_left:" : L"rotate_right:") + image_path);
+    core::OpResult result;
+    result.ok = true;
+    result.path = image_path;
+    return result;
+}
+
+core::OpResult FakePlatform::set_shell_integration(bool folder_verb, bool default_manager)
+{
+    ops_log.push_back(L"shell_integration:" + std::to_wstring(folder_verb ? 1 : 0) + L":" +
+                      std::to_wstring(default_manager ? 1 : 0));
+    core::OpResult result;
+    if (dev_flag) {
+        result.error = L"Blocked in DEV sandbox";
+        return result;
+    }
+    if (fail_integration) {
+        result.error = L"Simulated registry failure";
+        return result;
+    }
+    this->folder_verb = folder_verb;
+    this->default_manager = default_manager;
+    result.ok = true;
+    return result;
+}
+
+void FakePlatform::save_settings(const core::Settings& value)
+{
+    settings = value;
+    have_settings = true;
+    ++save_count;
+    ops_log.push_back(L"save_settings");
+}
+
+}  // namespace tests
