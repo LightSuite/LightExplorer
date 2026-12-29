@@ -446,6 +446,15 @@ void ExplorerApp::paint_command_bar(Canvas& c)
                   enabled ? theme_.cmd_icon : theme_.cmd_disabled_icon,
                   enabled ? theme_.accent : theme_.cmd_disabled_icon, &fonts_);
     };
+    // Real Explorer toolbar glyphs (Segoe Fluent Icons) for Copy / Rename / Share.
+    auto glyph_only = [&](Hit::Kind kind, const RECT& r, wchar_t code, bool enabled) {
+        if (enabled && hover_.kind == kind && !rect_empty(r))
+            pill_bg(r, true);
+        const int gs = S(16);
+        const int cx_btn = static_cast<int>((r.left + r.right) / 2);
+        const RECT gr{ cx_btn - gs / 2, cy - gs / 2, cx_btn + gs / 2, cy + gs / 2 };
+        draw_glyph(c, fonts_.glyph, code, gr, enabled ? theme_.cmd_icon : theme_.cmd_disabled_icon);
+    };
     auto text_pill = [&](Hit::Kind kind, const RECT& r, IconId icon, const wchar_t* label, bool enabled,
                          bool show_chevron, bool compact_icon_only) {
         if (rect_empty(r))
@@ -490,10 +499,10 @@ void ExplorerApp::paint_command_bar(Canvas& c)
     }
 
     icon_only(Hit::Kind::CmdCut, layout_.btn_cut, IconId::CmdCut, has_sel);
-    icon_only(Hit::Kind::CmdCopy, layout_.btn_copy, IconId::CmdCopy, has_sel);
+    glyph_only(Hit::Kind::CmdCopy, layout_.btn_copy, glyph::Copy, has_sel);
     icon_only(Hit::Kind::CmdPaste, layout_.btn_paste, IconId::CmdPaste, !this_pc);
-    icon_only(Hit::Kind::CmdRename, layout_.btn_rename, IconId::CmdRename, has_sel && sel == 1);
-    icon_only(Hit::Kind::CmdShare, layout_.btn_share, IconId::CmdShare, has_sel);
+    glyph_only(Hit::Kind::CmdRename, layout_.btn_rename, glyph::Rename, has_sel && sel == 1);
+    glyph_only(Hit::Kind::CmdShare, layout_.btn_share, glyph::Share, has_sel);
     icon_only(Hit::Kind::CmdDelete, layout_.btn_delete, IconId::CmdDelete, has_sel);
 
     const int sep_top = nb.top + S(2);
@@ -1383,17 +1392,38 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, bool submenu)
     c.round_fill_vertical(r.left + border, r.top + border, r.right - border, r.bottom - border,
                           std::max(0, radius - border), theme_.menu_bg_top, theme_.menu_bg_bottom);
 
+    // Rows are clipped to the panel; when the menu is taller than the usable area it scrolls
+    // and shows small chevrons at the clipped edge.
+    const RECT clip{ r.left, r.top + border, r.right, r.bottom - border };
+    if (menu.scrollable) {
+        const int arrow_w = S(24);
+        const int ax = (r.left + r.right) / 2 - arrow_w / 2;
+        if (menu.scroll > 0) {
+            const RECT up{ ax, r.top + border + S(1), ax + arrow_w, r.top + border + S(17) };
+            draw_glyph(c, fonts_.glyph_small, glyph::ChevronUp, up, theme_.menu_chevron);
+        }
+        if (menu.scroll + rect_h(r) < menu.content_h) {
+            const RECT down{ ax, r.bottom - border - S(17), ax + arrow_w, r.bottom - border - S(1) };
+            draw_glyph(c, fonts_.glyph_small, glyph::ChevronDown, down, theme_.menu_chevron);
+        }
+    }
+
     for (size_t i = 0; i < menu.items.size(); ++i) {
         const MenuItem& it = menu.items[i];
+        if (it.rect.top < clip.top || it.rect.bottom > clip.bottom)
+            continue;  // partially scrolled-out rows are not painted
         if (it.kind == MenuItem::Kind::Separator) {
             const int mid = (it.rect.top + it.rect.bottom) / 2;
             const int inset = st.full_sep ? S(4) : S(st.sep_inset);
             c.fill_rect(it.rect.left + inset, mid, it.rect.right - inset, mid + std::max(1, S(1)), theme_.menu_sep);
             continue;
         }
-        const bool hovered = ((submenu && hover_.kind == Hit::Kind::SubMenuItem) ||
+        const bool current = ((submenu && hover_.kind == Hit::Kind::SubMenuItem) ||
                               (!submenu && hover_.kind == Hit::Kind::MenuItem)) &&
-                             hover_.index == static_cast<int>(i) && it.enabled;
+                             hover_.index == static_cast<int>(i);
+        // The parent row that owns the open submenu stays highlighted while the submenu is up.
+        const bool parent_active = !submenu && menus_.size() > 1 && menus_[1].parent_row == static_cast<int>(i);
+        const bool hovered = it.enabled && (current || parent_active);
         const int hy = S(st.row_h >= 30 ? 3 : 2);
         if (hovered)
             c.round_fill(it.rect.left + S(4), it.rect.top + hy, it.rect.right - S(4), it.rect.bottom - hy, S(4),
@@ -1466,45 +1496,89 @@ void ExplorerApp::paint_dialog(Canvas& c)
     const RECT r = layout_.dialog_rect;
     if (rect_empty(r))
         return;
-    c.round_fill(r.left - S(4), r.top, r.right + S(4), r.bottom + S(8), S(13), theme_.menu_shadow_outer);
-    c.round_fill(r.left - S(2), r.top + S(1), r.right + S(2), r.bottom + S(5), S(11), theme_.menu_shadow_inner);
-    c.boxed(r.left, r.top, r.right, r.bottom, S(8), theme_.dialog_bg, theme_.dialog_border);
+    const int radius = S(kDialogRadius);
+    // Soft Win11 task-dialog elevation + rounded surface with hairline border.
+    c.round_fill(r.left - S(4), r.top + S(1), r.right + S(4), r.bottom + S(8), S(radius + 4), theme_.menu_shadow_outer);
+    c.round_fill(r.left - S(2), r.top + S(1), r.right + S(2), r.bottom + S(4), S(radius + 2), theme_.menu_shadow_inner);
+    c.boxed(r.left, r.top, r.right, r.bottom, radius, theme_.dialog_bg, theme_.dialog_border);
 
-    const size_t count = confirm_paths_.size();
-    const std::wstring title = count == 1 ? L"Delete Item" : L"Delete " + std::to_wstring(count) + L" Items";
-    c.text(fonts_.display, title, RECT{ r.left + S(kDialogPad), r.top + S(20), r.right - S(kDialogPad), r.top + S(46) },
-           DT_LEFT | DT_END_ELLIPSIS, theme_.menu_text);
-
-    std::wstring message;
-    if (confirm_permanent_) {
-        message = count == 1 ? L"Are you sure you want to permanently delete this item?"
-                             : L"Are you sure you want to permanently delete these " + std::to_wstring(count) + L" items?";
-    } else {
-        message = count == 1 ? L"Are you sure you want to move this item to the Recycle Bin?"
-                             : L"Are you sure you want to move these " + std::to_wstring(count) + L" items to the Recycle Bin?";
-    }
-    const auto lines = wrap_text(c, fonts_.body, message, rect_w(r) - S(kDialogPad) * 2, 3);
-    int y = r.top + S(56);
-    for (const auto& line : lines) {
-        c.text(fonts_.body, line, RECT{ r.left + S(kDialogPad), y, r.right - S(kDialogPad), y + S(20) },
-               DT_LEFT | DT_END_ELLIPSIS, theme_.menu_text);
-        y += S(20);
+    // Title row: "Delete File" / "Delete Folder" / "Delete Multiple Items" + close X.
+    const RECT title_r{ r.left + S(20), r.top + S(10), layout_.dialog_close.left - S(8), r.top + S(40) };
+    c.text(fonts_.body_strong, confirm_title_, title_r, DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
+    if (!rect_empty(layout_.dialog_close)) {
+        if (hover_.kind == Hit::Kind::DialogClose)
+            c.round_fill(layout_.dialog_close.left, layout_.dialog_close.top, layout_.dialog_close.right,
+                         layout_.dialog_close.bottom, S(4), theme_.cmd_hover);
+        draw_glyph(c, fonts_.glyph_small, glyph::Cancel, layout_.dialog_close, theme_.menu_text);
     }
 
-    const RECT cancel = layout_.dialog_cancel;
-    if (!rect_empty(cancel)) {
-        const bool hovered = hover_.kind == Hit::Kind::DialogCancel;
-        const COLORREF fill = hovered ? theme_.cmd_hover : theme_.dialog_bg;
-        c.boxed(cancel.left, cancel.top, cancel.right, cancel.bottom, S(4), fill, theme_.dialog_border);
-        c.text(fonts_.body_strong, L"Cancel", cancel, DT_CENTER | DT_END_ELLIPSIS, theme_.menu_text);
+    // Question row: 32 px Recycle Bin (or warning) icon + are-you-sure message.
+    const int pad = S(kDialogPad);
+    const int top_icon = S(32);
+    const int icon_x = r.left + pad;
+    const int icon_y = r.top + S(50);
+    draw_icon(c, confirm_permanent_ ? IconId::DialogWarning : IconId::DialogRecycle, icon_x, icon_y, top_icon,
+              theme_.menu_text, theme_.accent, &fonts_);
+    const int msg_x = icon_x + top_icon + S(14);
+    const int msg_w = std::max(S(120), static_cast<int>(r.right - S(pad) - msg_x));
+    const auto msg_lines = wrap_text(c, fonts_.item, confirm_message_, msg_w, 3);
+    const int msg_line_h = S(20);
+    int msg_y = r.top + S(52);
+    for (const auto& line : msg_lines) {
+        c.text(fonts_.item, line, RECT{ msg_x, msg_y, r.right - pad, msg_y + msg_line_h },
+               DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
+        msg_y += msg_line_h;
     }
-    const RECT del = layout_.dialog_delete;
-    if (!rect_empty(del)) {
-        const bool hovered = hover_.kind == Hit::Kind::DialogDelete;
-        const COLORREF fill = hovered ? theme_.accent_pressed : theme_.accent;
-        c.boxed(del.left, del.top, del.right, del.bottom, S(4), fill, fill);
-        c.text(fonts_.body_strong, L"Delete", del, DT_CENTER | DT_END_ELLIPSIS, theme_.on_accent);
+    const int top_bottom = std::max(icon_y + top_icon, msg_y);
+
+    // Item body: 48 px icon + name (up to two ellipsized lines) + type/size metadata lines.
+    const int body_top = top_bottom + S(14);
+    const int body_icon = S(48);
+    const int body_icon_x = r.left + pad + S(2);
+    if (confirm_has_entry_)
+        draw_item_icon(c, confirm_icon_entry_, body_icon_x, body_top, body_icon);
+    const int name_x = body_icon_x + body_icon + S(14);
+    const int name_w = std::max(S(100), static_cast<int>(r.right - S(pad) - name_x));
+    const auto name_lines = wrap_text(c, fonts_.body_strong, confirm_name_, name_w, 2);
+    const int name_line_h = S(18);
+    int name_y = body_top - S(2);
+    for (const auto& line : name_lines) {
+        c.text(fonts_.body_strong, line, RECT{ name_x, name_y, r.right - pad, name_y + name_line_h },
+               DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
+        name_y += name_line_h;
     }
+    int detail_y = std::max(name_y, body_top + S(20));
+    const int detail_line_h = S(18);
+    if (!confirm_type_line_.empty()) {
+        c.text(fonts_.sub, confirm_type_line_, RECT{ name_x, detail_y, r.right - pad, detail_y + detail_line_h },
+               DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
+        detail_y += detail_line_h;
+    }
+    if (!confirm_size_line_.empty()) {
+        c.text(fonts_.sub, confirm_size_line_, RECT{ name_x, detail_y, r.right - pad, detail_y + detail_line_h },
+               DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
+    }
+
+    // Win11 bottom-right buttons: Yes (default, accent outline, left) and No (right).
+    auto draw_button = [&](const RECT& b, const wchar_t* label, bool focused, bool default_btn, bool hovered) {
+        if (rect_empty(b))
+            return;
+        COLORREF fill = theme_.dialog_bg;
+        if (default_btn)
+            fill = blend_color(theme_.accent, theme_.dialog_bg, focused ? 0.86 : 0.93);
+        if (hovered)
+            fill = default_btn ? blend_color(theme_.accent, theme_.dialog_bg, 0.80) : theme_.cmd_hover;
+        const COLORREF edge = default_btn ? theme_.accent : theme_.dialog_border;
+        c.boxed(b.left, b.top, b.right, b.bottom, S(6), fill, edge);
+        if (focused) {
+            const int th = std::max(1, S(2));
+            c.ring(b.left, b.top, b.right, b.bottom, S(6), th, theme_.accent, fill);
+        }
+        c.text(fonts_.body_strong, label, b, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+               theme_.menu_text);
+    };
+    draw_button(layout_.dialog_delete, L"Yes", dialog_focus_ == 0, true, hover_.kind == Hit::Kind::DialogDelete);
+    draw_button(layout_.dialog_cancel, L"No", dialog_focus_ == 1, false, hover_.kind == Hit::Kind::DialogCancel);
 }
 
 void ExplorerApp::paint_settings(Canvas& c)

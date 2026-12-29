@@ -634,6 +634,10 @@ core::OpResult FakePlatform::extract_archive(const std::wstring& zip_path, const
 {
     ops_log.push_back(L"extract_zip:" + zip_path + L"->" + dest_dir);
     core::OpResult result;
+    if (fail_extract) {
+        result.error = L"Access is denied";
+        return result;
+    }
     const std::wstring parent = core::parent_path(dest_dir);
     if (tables_.find(key(parent)) == tables_.end()) {
         result.error = L"Destination folder does not exist";
@@ -701,6 +705,12 @@ core::OpResult FakePlatform::rename_item(const std::wstring& path, const std::ws
 core::OpResult FakePlatform::delete_items(const std::vector<std::wstring>& paths, bool permanent)
 {
     core::OpResult result;
+    if (fail_delete) {
+        ops_log.push_back(std::wstring(permanent ? L"delete_permanent:" : L"delete_recycle:") +
+                          (paths.empty() ? std::wstring() : paths[0]));
+        result.error = L"Access is denied";
+        return result;
+    }
     result.ok = true;
     std::vector<UndoEntry> removed;
     for (const auto& path : paths) {
@@ -772,6 +782,10 @@ core::OpResult FakePlatform::copy_items(const std::vector<std::wstring>& paths,
 {
     ops_log.push_back(std::wstring(move ? L"move_items:" : L"copy_items:") + dest_dir);
     core::OpResult result;
+    if (fail_copy) {
+        result.error = L"Access is denied";
+        return result;
+    }
     if (tables_.find(key(dest_dir)) == tables_.end()) {
         result.error = L"Destination folder does not exist";
         return result;
@@ -779,29 +793,32 @@ core::OpResult FakePlatform::copy_items(const std::vector<std::wstring>& paths,
     auto existing = names_in(dest_dir);
     result.ok = true;
     result.path = dest_dir;
+    const std::wstring dest_norm = core::normalize_path_lexical(dest_dir);
     for (const auto& path : paths) {
         std::wstring parent_key;
         core::FileEntry* entry = find_entry(path, &parent_key);
         if (!entry)
             continue;
+        const bool same_folder = core::iequals(core::parent_path(path), dest_norm);
+        if (same_folder && move)
+            continue;  // Cutting and pasting inside the same folder is a no-op.
+        const bool source_is_dir = entry->is_dir;
         core::FileEntry copy = *entry;
-        if (!core::iequals(core::parent_path(path), core::normalize_path_lexical(dest_dir))) {
-            const std::wstring ext = entry->is_dir ? std::wstring() : core::extension_lower(entry->name);
-            const std::wstring base = entry->is_dir ? entry->name : core::strip_extension(entry->name);
-            const std::wstring name = core::unique_child_name(existing, base, ext);
-            existing.push_back(name);
-            copy.name = name;
-            copy.path = core::join_path(dest_dir, name);
-            tables_[key(dest_dir)].push_back(copy);
-            if (copy.is_dir)
-                tables_[key(copy.path)] = {};
-        }
+        // Explorer collision naming: a same-folder copy always gets " - Copy", and a paste
+        // into a folder that already has the name is renamed instead of overwritten.
+        const std::wstring name = core::unique_copy_name(existing, entry->name, source_is_dir);
+        existing.push_back(name);
+        copy.name = name;
+        copy.path = core::join_path(dest_dir, name);
+        tables_[key(dest_dir)].push_back(copy);
+        if (copy.is_dir)
+            tables_[key(copy.path)] = {};
         if (move) {
             auto& list = tables_[parent_key];
             list.erase(std::remove_if(list.begin(), list.end(), [&](const core::FileEntry& e) {
                 return core::iequals(e.path, core::normalize_path_lexical(path));
             }), list.end());
-            if (entry->is_dir)
+            if (source_is_dir)
                 tables_.erase(key(path));
         }
     }
@@ -859,6 +876,12 @@ bool FakePlatform::show_classic_context_menu(const std::vector<std::wstring>& pa
 void FakePlatform::open_in_notepad(const std::wstring& path) { ops_log.push_back(L"notepad:" + path); }
 
 void FakePlatform::open_url(const std::wstring& url) { ops_log.push_back(L"url:" + url); }
+
+void FakePlatform::show_error_dialog(const std::wstring& title, const std::wstring& message)
+{
+    error_dialogs.push_back(title + L"|" + message);
+    ops_log.push_back(L"error_dialog:" + title + L"|" + message);
+}
 
 void FakePlatform::check_for_updates(std::function<void(core::UpdateCheckResult)> done)
 {

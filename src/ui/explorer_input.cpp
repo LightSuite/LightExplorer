@@ -72,6 +72,8 @@ Hit ExplorerApp::hit_test(int x, int y) const
         return Hit{};
     }
     if (confirm_active_) {
+        if (pt_in(layout_.dialog_close, x, y))
+            return Hit{ Hit::Kind::DialogClose, -1 };
         if (pt_in(layout_.dialog_delete, x, y))
             return Hit{ Hit::Kind::DialogDelete, -1 };
         if (pt_in(layout_.dialog_cancel, x, y))
@@ -79,17 +81,22 @@ Hit ExplorerApp::hit_test(int x, int y) const
         return Hit{};
     }
     if (!menus_.empty()) {
-        if (menus_.size() > 1) {
+        auto row_visible = [](const Menu& m, const MenuItem& it) {
+            return it.rect.top >= m.rect.top && it.rect.bottom <= m.rect.bottom;
+        };
+        if (menus_.size() > 1 && pt_in(menus_[1].rect, x, y)) {
             for (size_t i = 0; i < menus_[1].items.size(); ++i) {
                 const MenuItem& it = menus_[1].items[i];
-                if (it.kind == MenuItem::Kind::Item && pt_in(it.rect, x, y))
+                if (it.kind == MenuItem::Kind::Item && pt_in(it.rect, x, y) && row_visible(menus_[1], it))
                     return Hit{ Hit::Kind::SubMenuItem, static_cast<int>(i) };
             }
         }
-        for (size_t i = 0; i < menus_[0].items.size(); ++i) {
-            const MenuItem& it = menus_[0].items[i];
-            if (it.kind == MenuItem::Kind::Item && pt_in(it.rect, x, y))
-                return Hit{ Hit::Kind::MenuItem, static_cast<int>(i) };
+        if (pt_in(menus_[0].rect, x, y)) {
+            for (size_t i = 0; i < menus_[0].items.size(); ++i) {
+                const MenuItem& it = menus_[0].items[i];
+                if (it.kind == MenuItem::Kind::Item && pt_in(it.rect, x, y) && row_visible(menus_[0], it))
+                    return Hit{ Hit::Kind::MenuItem, static_cast<int>(i) };
+            }
         }
         return Hit{};
     }
@@ -375,10 +382,15 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
     }
     if (confirm_active_) {
         const Hit h = hit_test(x, y);
-        if (h.kind == Hit::Kind::DialogDelete)
+        if (h.kind == Hit::Kind::DialogDelete) {
+            dialog_focus_ = 0;
             confirm_delete();
-        else if (h.kind == Hit::Kind::DialogCancel)
+        } else if (h.kind == Hit::Kind::DialogCancel) {
+            dialog_focus_ = 1;
             cancel_dialog();
+        } else if (h.kind == Hit::Kind::DialogClose) {
+            cancel_dialog();
+        }
         return;
     }
     if (rename_active_) {
@@ -583,7 +595,22 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
 
 void ExplorerApp::mouse_wheel(int delta)
 {
-    if (tabs_.empty() || confirm_active_ || settings_active_ || !menus_.empty() || delta == 0)
+    if (delta == 0 || confirm_active_ || settings_active_)
+        return;
+    if (!menus_.empty()) {
+        Menu& m = menus_.back();
+        if (m.scrollable) {
+            const int before = m.scroll;
+            m.scroll = std::clamp(m.scroll + (delta < 0 ? S(32) : -S(32)), 0,
+                                  std::max(0, m.content_h - static_cast<int>(m.rect.bottom - m.rect.top)));
+            if (m.scroll != before) {
+                position_menus();
+                invalidate();
+            }
+        }
+        return;
+    }
+    if (tabs_.empty())
         return;
     TabState& t = tab();
     int step = S(kRowH) * 3;
@@ -623,10 +650,18 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         return true;
     }
     if (confirm_active_) {
-        if (vk == VK_ESCAPE)
+        if (vk == VK_ESCAPE) {
             cancel_dialog();
-        else if (vk == VK_RETURN)
-            confirm_delete();
+        } else if (vk == VK_RETURN || vk == VK_SPACE) {
+            if (dialog_focus_ == 0)
+                confirm_delete();
+            else
+                cancel_dialog();
+        } else if (vk == VK_TAB || vk == VK_LEFT || vk == VK_RIGHT) {
+            dialog_focus_ = dialog_focus_ == 0 ? 1 : 0;
+            hover_ = Hit{};
+            invalidate();
+        }
         return true;
     }
     if (rename_active_) {
@@ -645,13 +680,33 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
     if (!menus_.empty()) {
         if (vk == VK_ESCAPE) {
             if (menus_.size() > 1) {
-                menus_.pop_back();
-                position_menus();
-                relayout();
-                invalidate();
+                open_submenu(MenuKind::None);
             } else {
                 close_menus();
             }
+            return true;
+        }
+        if (vk == VK_DOWN || vk == VK_UP) {
+            menu_move_focus(vk == VK_DOWN ? 1 : -1);
+            return true;
+        }
+        if (vk == VK_RIGHT) {
+            const size_t which = (hover_.kind == Hit::Kind::SubMenuItem && menus_.size() > 1) ? 1 : 0;
+            if (which == 0 && hover_.kind == Hit::Kind::MenuItem && hover_.index >= 0 &&
+                static_cast<size_t>(hover_.index) < menus_[0].items.size()) {
+                const MenuItem& it = menus_[0].items[static_cast<size_t>(hover_.index)];
+                if (it.enabled && it.submenu != MenuKind::None)
+                    open_submenu(it.submenu, true);
+            }
+            return true;
+        }
+        if (vk == VK_LEFT) {
+            if (menus_.size() > 1)
+                open_submenu(MenuKind::None);
+            return true;
+        }
+        if (vk == VK_RETURN || vk == VK_SPACE) {
+            menu_activate_hover();
             return true;
         }
         return true;
@@ -669,6 +724,13 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
     }
     if (tabs_.empty())
         return false;
+
+    // Keyboard-invoked context menu (Apps key or Shift+F10): anchored to the selected item
+    // (or the content viewport corner), clamped/flipped exactly like a right-click menu.
+    if (vk == VK_APPS || (vk == VK_F10 && shift && !ctrl && !alt)) {
+        open_context_menu_keyboard();
+        return true;
+    }
 
     if (ctrl && !alt) {
         switch (vk) {

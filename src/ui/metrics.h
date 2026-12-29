@@ -77,11 +77,17 @@ constexpr int kMenuSepH = 8;
 constexpr int kMenuPadY = 4;
 constexpr int kMenuRadius = 6;  // native Win11 flyout corner (~5-6 px logical)
 
-constexpr int kDialogW = 420;
-constexpr int kDialogH = 192;
+// Win11 "Delete File" task dialog: compact 500x236 logical surface with title row, recycle/trash
+// message row, item details and bottom-right Yes/No buttons.
+constexpr int kDialogW = 500;
+constexpr int kDialogH = 236;
 constexpr int kDialogPad = 24;
+constexpr int kDialogRadius = 8;
+constexpr int kDialogCloseSize = 32;
 constexpr int kButtonH = 32;
 constexpr int kButtonPadX = 18;
+constexpr int kDialogButtonPadX = 24;
+constexpr int kDialogButtonMinW = 88;
 
 // Settings overlay (Win11 Fluent card panel; shared by layout_settings and paint_settings).
 constexpr int kSettingsW = 560;

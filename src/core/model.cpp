@@ -819,6 +819,46 @@ std::wstring unique_child_name(const std::vector<std::wstring>& existing, const 
     return candidate;
 }
 
+std::wstring unique_copy_name(const std::vector<std::wstring>& existing,
+                              const std::wstring& source_name, bool is_dir)
+{
+    auto taken = [&](const std::wstring& candidate) {
+        for (const std::wstring& name : existing)
+            if (iequals(name, candidate))
+                return true;
+        return false;
+    };
+    if (source_name.empty() || !taken(source_name))
+        return source_name;
+    std::wstring base = source_name;
+    std::wstring ext;
+    if (!is_dir) {
+        const size_t dot = source_name.rfind(L'.');
+        // A leading dot is part of a hidden file name, not an extension separator.
+        if (dot != std::wstring::npos && dot > 0) {
+            base = source_name.substr(0, dot);
+            ext = source_name.substr(dot);
+        }
+    }
+    auto make_name = [&](const std::wstring& suffix) {
+        constexpr size_t kMaxUnits = 255;
+        const size_t fixed = suffix.size() + ext.size();
+        std::wstring trimmed = base;
+        if (fixed + trimmed.size() > kMaxUnits)
+            trimmed.resize(fixed < kMaxUnits ? kMaxUnits - fixed : 0);
+        return trimmed + suffix + ext;
+    };
+    std::wstring candidate = make_name(L" - Copy");
+    if (!taken(candidate))
+        return candidate;
+    for (int n = 2; n < 100000; ++n) {
+        candidate = make_name(L" - Copy (" + std::to_wstring(n) + L")");
+        if (!taken(candidate))
+            return candidate;
+    }
+    return candidate;
+}
+
 std::wstring default_new_folder_name(const std::vector<std::wstring>& existing)
 {
     return unique_child_name(existing, L"New folder", L"");

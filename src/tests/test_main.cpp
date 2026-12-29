@@ -240,6 +240,29 @@ void test_names_selection_settings()
     check(core::default_new_shortcut_name({}, L"C:\\Users\\Alex\\Pictures\\Beach.jpg") ==
               L"Beach - Shortcut.lnk", "name.shortcut");
     check(core::unique_child_name({ L"Photo.jpg" }, L"Photo", L".jpg") == L"Photo (2).jpg", "name.unique");
+    check(core::unique_copy_name({ L"Other.txt" }, L"Report.txt", false) == L"Report.txt", "name.copy_free");
+    check(core::unique_copy_name({ L"image.png" }, L"image.png", false) == L"image - Copy.png",
+          "name.copy_file");
+    check(core::unique_copy_name({ L"image.png", L"image - Copy.png" }, L"image.png", false) ==
+              L"image - Copy (2).png",
+          "name.copy_file2");
+    check(core::unique_copy_name({ L"image.PNG" }, L"image.png", false) == L"image - Copy.png",
+          "name.copy_case_insensitive");
+    check(core::unique_copy_name({ L".gitignore" }, L".gitignore", false) == L".gitignore - Copy",
+          "name.copy_dotfile");
+    check(core::unique_copy_name({ L"README" }, L"README", false) == L"README - Copy", "name.copy_no_ext");
+    check(core::unique_copy_name({ L"Folder" }, L"Folder", true) == L"Folder - Copy", "name.copy_folder");
+    check(core::unique_copy_name({ L"Folder", L"Folder - Copy" }, L"Folder", true) == L"Folder - Copy (2)",
+          "name.copy_folder2");
+    check(core::unique_copy_name({ L".env.local" }, L".env.local", false) == L".env - Copy.local",
+          "name.copy_dotfile_ext");
+    {
+        const std::wstring source = std::wstring(200, L'b') + L".txt";
+        const std::wstring copy = core::unique_copy_name({ source }, source, false);
+        check(copy.size() <= 255 && copy.size() > 200 && copy.find(L" - Copy") != std::wstring::npos &&
+                  copy.size() >= 4 && copy.substr(copy.size() - 4) == L".txt",
+              "name.copy_long");
+    }
     std::vector<core::DriveInfo> drives;
     core::DriveInfo d;
     d.root = L"C:\\";
@@ -369,8 +392,32 @@ void test_fake_platform()
     check(cp.ok && find_name(*fake.table(L"C:\\Users\\Alex\\Projects"), L"Welcome.txt") != nullptr,
           "fake.copy");
     auto cp2 = fake.copy_items({ L"C:\\Users\\Alex\\Documents\\Welcome.txt" }, L"C:\\Users\\Alex\\Projects", false);
-    check(cp2.ok && find_name(*fake.table(L"C:\\Users\\Alex\\Projects"), L"Welcome (2).txt") != nullptr,
+    check(cp2.ok && find_name(*fake.table(L"C:\\Users\\Alex\\Projects"), L"Welcome - Copy.txt") != nullptr,
           "fake.copy_unique");
+    auto cp3 = fake.copy_items({ L"C:\\Users\\Alex\\Documents\\Welcome.txt" }, L"C:\\Users\\Alex\\Projects", false);
+    check(cp3.ok && find_name(*fake.table(L"C:\\Users\\Alex\\Projects"), L"Welcome - Copy (2).txt") != nullptr,
+          "fake.copy_unique2");
+    // Same-folder copy creates Explorer "- Copy" duplicates; repeated paste increments (2).
+    auto same1 = fake.copy_items({ L"C:\\Users\\Alex\\Documents\\Welcome.txt" }, L"C:\\Users\\Alex\\Documents", false);
+    auto same2 = fake.copy_items({ L"C:\\Users\\Alex\\Documents\\Welcome.txt" }, L"C:\\Users\\Alex\\Documents", false);
+    check(same1.ok && same2.ok &&
+              find_name(*fake.table(L"C:\\Users\\Alex\\Documents"), L"Welcome - Copy.txt") != nullptr &&
+              find_name(*fake.table(L"C:\\Users\\Alex\\Documents"), L"Welcome - Copy (2).txt") != nullptr &&
+              find_name(*fake.table(L"C:\\Users\\Alex\\Documents"), L"Welcome.txt") != nullptr,
+          "fake.copy_same_folder");
+    fake.put_dir(L"C:\\Users\\Alex\\Documents\\Trips", 700);
+    auto fold1 = fake.copy_items({ L"C:\\Users\\Alex\\Documents\\Trips" }, L"C:\\Users\\Alex\\Documents", false);
+    auto fold2 = fake.copy_items({ L"C:\\Users\\Alex\\Documents\\Trips" }, L"C:\\Users\\Alex\\Documents", false);
+    check(fold1.ok && fold2.ok &&
+              find_name(*fake.table(L"C:\\Users\\Alex\\Documents"), L"Trips - Copy") != nullptr &&
+              find_name(*fake.table(L"C:\\Users\\Alex\\Documents"), L"Trips - Copy (2)") != nullptr &&
+              fake.dir_exists(L"C:\\Users\\Alex\\Documents\\Trips - Copy"),
+          "fake.copy_folder_same_folder");
+    // Same-folder cut is a no-op (keeps the folder, creates no duplicate).
+    auto cut_same = fake.copy_items({ L"C:\\Users\\Alex\\Documents\\Trips" }, L"C:\\Users\\Alex\\Documents", true);
+    check(cut_same.ok && find_name(*fake.table(L"C:\\Users\\Alex\\Documents"), L"Trips") != nullptr &&
+              find_name(*fake.table(L"C:\\Users\\Alex\\Documents"), L"Trips - Copy (3)") == nullptr,
+          "fake.move_same_folder_noop");
     auto mv = fake.copy_items({ L"C:\\Users\\Alex\\Documents\\Budget.xlsx" }, L"C:\\Users\\Alex\\Projects", true);
     check(mv.ok && find_name(*fake.table(L"C:\\Users\\Alex\\Projects"), L"Budget.xlsx") != nullptr &&
               find_name(*fake.table(L"C:\\Users\\Alex\\Documents"), L"Budget.xlsx") == nullptr,
@@ -382,6 +429,12 @@ void test_fake_platform()
     auto delp = fake.delete_items({ L"C:\\Users\\Alex\\Documents\\Readme.docx" }, true);
     check(delp.ok && has_op(fake, L"delete_permanent:"), "fake.delete_permanent");
 
+    check(!fake.platform_handles_delete_confirmation(), "fake.delete_native_off");
+    fake.native_delete_confirmation = true;
+    check(fake.platform_handles_delete_confirmation(), "fake.delete_native_on");
+    fake.native_delete_confirmation = false;
+    fake.show_error_dialog(L"Paste failed", L"Access is denied");
+    check(has_op(fake, L"error_dialog:Paste failed|Access is denied"), "fake.error_dialog");
     check(fake.set_clipboard_files({ L"C:\\Users\\Alex\\Documents\\Welcome.txt" }, true), "fake.clipboard_set");
     std::vector<std::wstring> clip;
     bool cut = false;

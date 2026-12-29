@@ -50,13 +50,15 @@ MenuStyle ExplorerApp::menu_style(MenuKind kind)
     case MenuKind::Context:
     case MenuKind::OpenWithSub:
     case MenuKind::SendToSub:
-        // Win11 modern context menu: icon-less text rows, native 24 px text start, 32 px rows,
-        // 16 px inset separators and thin accent-colored trailing chevrons.
-        s.width = 238; s.row_h = 32; s.sep_h = 8; s.pad_y = 4;
-        s.pad_top = 8; s.pad_bottom = 8;
-        s.icon_x = 0; s.icon_size = 18;
-        s.text_x = 24; s.chevron_right = 18; s.sep_inset = 16;
-        s.full_sep = false; s.icons = false; s.accent_chevron = true;
+        // Real classic Win11 context menu measurements: 238 px wide, 24 px rows, 8 px separator
+        // blocks with 4 px horizontal margin, 4 px top/bottom padding, text at 36 px leaving a
+        // 16 px icon slot at 10 px for shell/third-party items (standard rows stay text-only),
+        // thin neutral chevrons (not accent blue).
+        s.width = 238; s.row_h = 24; s.sep_h = 8; s.pad_y = 4;
+        s.pad_top = 4; s.pad_bottom = 4;
+        s.icon_x = 18; s.icon_size = 16;
+        s.text_x = 36; s.chevron_right = 16; s.sep_inset = 4;
+        s.full_sep = false; s.icons = true; s.accent_chevron = false;
         break;
     default:
         break;
@@ -659,20 +661,26 @@ void ExplorerApp::layout_dialog()
     layout_.dialog_rect = {};
     layout_.dialog_delete = {};
     layout_.dialog_cancel = {};
+    layout_.dialog_close = {};
     if (!confirm_active_)
         return;
-    const int w = std::min(S(kDialogW), std::max(S(280), client_w_ - S(32)));
-    const int h = std::min(S(kDialogH), std::max(S(150), client_h_ - S(32)));
+    const int w = std::min(S(kDialogW), std::max(S(300), client_w_ - S(24)));
+    const int h = std::min(S(kDialogH), std::max(S(190), client_h_ - S(24)));
     const int l = (client_w_ - w) / 2;
     const int t = (client_h_ - h) / 2;
     layout_.dialog_rect = { l, t, l + w, t + h };
+    layout_.dialog_close = { l + w - S(12) - S(kDialogCloseSize), t + S(8),
+                             l + w - S(12), t + S(8) + S(kDialogCloseSize) };
     const int btn_h = S(kButtonH);
-    const int del_w = std::max(S(80), static_cast<int>(text_measure(fonts_.body_strong, L"Delete").cx) + S(kButtonPadX) * 2);
-    const int can_w = std::max(S(80), static_cast<int>(text_measure(fonts_.body_strong, L"Cancel").cx) + S(kButtonPadX) * 2);
-    const int btn_y = layout_.dialog_rect.bottom - S(20) - btn_h;
-    const int right = layout_.dialog_rect.right - S(kDialogPad);
-    layout_.dialog_cancel = { right - can_w, btn_y, right, btn_y + btn_h };
-    layout_.dialog_delete = { layout_.dialog_cancel.left - S(8) - del_w, btn_y,
+    const int yes_w = std::max(S(kDialogButtonMinW), static_cast<int>(text_measure(fonts_.body_strong, L"Yes").cx) +
+                                                      S(kDialogButtonPadX) * 2);
+    const int no_w = std::max(S(kDialogButtonMinW), static_cast<int>(text_measure(fonts_.body_strong, L"No").cx) +
+                                                     S(kDialogButtonPadX) * 2);
+    const int btn_y = layout_.dialog_rect.bottom - S(16) - btn_h;
+    const int right = layout_.dialog_rect.right - S(20);
+    // Win11 order: Yes (default, left) then No (right), bottom-right aligned.
+    layout_.dialog_cancel = { right - no_w, btn_y, right, btn_y + btn_h };
+    layout_.dialog_delete = { layout_.dialog_cancel.left - S(8) - yes_w, btn_y,
                               layout_.dialog_cancel.left - S(8), btn_y + btn_h };
 }
 
@@ -720,6 +728,31 @@ void ExplorerApp::layout_settings()
 
 void ExplorerApp::position_menus()
 {
+    // Usable area in client coordinates: 8 px logical margin inside the client, intersected with
+    // the current monitor work area when the window placement is known (so popups clamp to the
+    // screen as well as the window and never spill off a partially off-screen window).
+    RECT bounds{ S(8), S(8), client_w_ - S(8), client_h_ - S(8) };
+    if (!window_maximized_ && window_x_ >= 0 && window_y_ >= 0) {
+        POINT center{ window_x_ + client_w_ / 2, window_y_ + client_h_ / 2 };
+        HMONITOR mon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            const int vl = mi.rcWork.left - window_x_;
+            const int vt = mi.rcWork.top - window_y_;
+            const int vr = mi.rcWork.right - window_x_;
+            const int vb = mi.rcWork.bottom - window_y_;
+            bounds.left = std::max(static_cast<int>(bounds.left), vl);
+            bounds.top = std::max(static_cast<int>(bounds.top), vt);
+            bounds.right = std::min(static_cast<int>(bounds.right), vr);
+            bounds.bottom = std::min(static_cast<int>(bounds.bottom), vb);
+        }
+    }
+    if (bounds.right - bounds.left < S(120) || bounds.bottom - bounds.top < S(120))
+        bounds = RECT{ S(8), S(8), client_w_ - S(8), client_h_ - S(8) };
+    const int avail_w = std::max(S(80), static_cast<int>(bounds.right - bounds.left));
+    const int avail_h = std::max(S(40), static_cast<int>(bounds.bottom - bounds.top));
+
     for (size_t mi = 0; mi < menus_.size(); ++mi) {
         Menu& m = menus_[mi];
         const MenuStyle st = menu_style(m.kind);
@@ -737,37 +770,92 @@ void ExplorerApp::position_menus()
                     extra = static_cast<int>(text_measure(fonts_.menu, it.shortcut).cx) + S(24);
                 w = std::max(w, S(st.text_x) + tw + extra + right + S(2));
             }
-            w = std::min(w, std::max(S(120), client_w_ - S(16)));
         }
+        w = std::min(w, avail_w);
         int y = S(st.pad_top);
         std::vector<int> rel_top;
         std::vector<int> rel_bottom;
-        for (auto& it : m.items) {
-            const int h = it.kind == MenuItem::Kind::Separator ? S(st.sep_h) : S(st.row_h);
+        for (const auto& it : m.items) {
+            const int ih = it.kind == MenuItem::Kind::Separator ? S(st.sep_h) : S(st.row_h);
             rel_top.push_back(y);
-            rel_bottom.push_back(y + h);
-            y += h;
+            rel_bottom.push_back(y + ih);
+            y += ih;
         }
-        int h = y + S(st.pad_bottom);
-        int left = m.anchor.x;
-        if (left + w > client_w_ - S(8))
-            left = client_w_ - S(8) - w;
-        if (left < S(8))
-            left = S(8);
-        int top = m.anchor.y;
-        if (top + h > client_h_ - S(8))
-            top = client_h_ - S(8) - h;
-        if (top < S(8))
-            top = S(8);
-        if (h > client_h_ - S(16)) {
-            h = std::max(S(40), client_h_ - S(16));
-            top = S(8);
+        const int content_h = y + S(st.pad_bottom);
+        const bool scrollable = content_h > avail_h;
+        const int h = scrollable ? avail_h : content_h;
+        m.content_h = content_h;
+        m.scrollable = scrollable;
+        if (scrollable)
+            m.scroll = std::clamp(m.scroll, 0, std::max(0, content_h - h));
+        else
+            m.scroll = 0;
+
+        int left = 0;
+        int top = 0;
+        if (mi == 0) {
+            if (m.from_context) {
+                // Win11: open at the cursor; flip left/up when near the right/bottom edge, and
+                // only clamp when the flipped side cannot fit either.
+                left = m.anchor.x;
+                if (left + w > bounds.right) {
+                    const int flipped = m.anchor.x - w;
+                    left = flipped >= bounds.left ? flipped : static_cast<int>(bounds.right) - w;
+                }
+                left = std::clamp(left, static_cast<int>(bounds.left),
+                                  std::max(static_cast<int>(bounds.left), static_cast<int>(bounds.right) - w));
+                top = m.anchor.y;
+                if (top + h > bounds.bottom) {
+                    const int flipped = m.anchor.y - h;
+                    top = flipped >= bounds.top ? flipped : static_cast<int>(bounds.bottom) - h;
+                }
+                top = std::clamp(top, static_cast<int>(bounds.top),
+                                 std::max(static_cast<int>(bounds.top), static_cast<int>(bounds.bottom) - h));
+            } else {
+                // Dropdown anchored to a command-bar button: align below-left, shift to stay on screen.
+                left = m.anchor.x;
+                if (left + w > bounds.right)
+                    left = static_cast<int>(bounds.right) - w;
+                left = std::clamp(left, static_cast<int>(bounds.left),
+                                  std::max(static_cast<int>(bounds.left), static_cast<int>(bounds.right) - w));
+                top = m.anchor.y;
+                if (top + h > bounds.bottom)
+                    top = static_cast<int>(bounds.bottom) - h;
+                top = std::clamp(top, static_cast<int>(bounds.top),
+                                 std::max(static_cast<int>(bounds.top), static_cast<int>(bounds.bottom) - h));
+            }
+        } else {
+            const Menu& parent = menus_[mi - 1];
+            const MenuItem* pitem = nullptr;
+            if (m.parent_row >= 0 && static_cast<size_t>(m.parent_row) < parent.items.size())
+                pitem = &parent.items[static_cast<size_t>(m.parent_row)];
+            const int overlap = S(2);  // touch/slightly overlap the parent panel edge like Win11
+            if (pitem) {
+                // Open to the right, top aligned with the hovered item; flip left when there is
+                // no room on the right, then clamp vertically into the usable area.
+                left = static_cast<int>(parent.rect.right) - overlap;
+                if (left + w > bounds.right) {
+                    const int flipped = static_cast<int>(parent.rect.left) - w + overlap;
+                    left = flipped >= bounds.left ? flipped : static_cast<int>(bounds.right) - w;
+                }
+                left = std::clamp(left, static_cast<int>(bounds.left),
+                                  std::max(static_cast<int>(bounds.left), static_cast<int>(bounds.right) - w));
+                top = static_cast<int>(pitem->rect.top);
+                if (top + h > bounds.bottom)
+                    top = static_cast<int>(bounds.bottom) - h;
+                top = std::clamp(top, static_cast<int>(bounds.top),
+                                 std::max(static_cast<int>(bounds.top), static_cast<int>(bounds.bottom) - h));
+            } else {
+                left = std::clamp(static_cast<int>(parent.rect.right) - overlap, static_cast<int>(bounds.left),
+                                  std::max(static_cast<int>(bounds.left), static_cast<int>(bounds.right) - w));
+                top = std::clamp(static_cast<int>(parent.rect.top), static_cast<int>(bounds.top),
+                                 std::max(static_cast<int>(bounds.top), static_cast<int>(bounds.bottom) - h));
+            }
         }
         m.rect = { left, top, left + w, top + h };
         for (size_t i = 0; i < m.items.size(); ++i) {
             auto& it = m.items[i];
-            it.rect = { left, top + rel_top[i], left + w,
-                        std::min(top + rel_bottom[i], static_cast<int>(m.rect.bottom)) };
+            it.rect = { left, top + rel_top[i] - m.scroll, left + w, top + rel_bottom[i] - m.scroll };
         }
     }
 }

@@ -264,6 +264,17 @@ void ExplorerApp::set_notice(const std::wstring& text, bool error)
     invalidate();
 }
 
+void ExplorerApp::report_operation_error(const std::wstring& title, const std::wstring& detail)
+{
+    const std::wstring message = detail.empty() ? title : detail;
+    platform_.show_error_dialog(title, message);
+    // Keep the details in the status trail, but never as a red one-liner only: the native
+    // Win11-style task dialog is the primary error surface.
+    notice_ = title + L": " + message;
+    notice_error_ = false;
+    invalidate();
+}
+
 // ---- data / state ----
 
 void ExplorerApp::load_tab(int tab_index)
@@ -964,7 +975,8 @@ void ExplorerApp::commit_rename()
             pending_select_.push_back(r.path);
         load_tab(active_);
     } else {
-        set_notice(r.error.empty() ? L"The item could not be renamed." : r.error, true);
+        report_operation_error(L"Rename failed",
+                               r.error.empty() ? L"The item could not be renamed." : r.error);
         relayout();
         invalidate();
     }
@@ -988,9 +1000,12 @@ void ExplorerApp::request_delete(bool permanent)
         return;
     const auto entries = selected_entries();
     std::vector<std::wstring> paths;
+    std::vector<core::FileEntry> items;
     for (const auto* e : entries) {
-        if (!e->is_drive)
+        if (!e->is_drive) {
             paths.push_back(e->path);
+            items.push_back(*e);
+        }
     }
     if (paths.empty())
         return;
@@ -998,8 +1013,50 @@ void ExplorerApp::request_delete(bool permanent)
     cancel_rename();
     path_edit_active_ = false;
     search_focus_ = false;
+    if (platform_.platform_handles_delete_confirmation()) {
+        // Production: Windows shows its own native Win11 IFileOperation confirmation dialog
+        // (title, recycle/warning icon, item icon/name/type/size, Yes/No). No in-app prompt.
+        hover_ = Hit{};
+        perform_delete(paths, permanent);
+        return;
+    }
     confirm_paths_ = std::move(paths);
     confirm_permanent_ = permanent;
+    const size_t count = items.size();
+    const bool single = count == 1;
+    const bool is_dir = single && items[0].is_dir;
+    confirm_title_ = single ? (is_dir ? L"Delete Folder" : L"Delete File") : L"Delete Multiple Items";
+    if (permanent) {
+        confirm_message_ =
+            single ? (is_dir ? L"Are you sure you want to permanently delete this folder?"
+                             : L"Are you sure you want to permanently delete this file?")
+                   : L"Are you sure you want to permanently delete these " + std::to_wstring(count) + L" items?";
+    } else {
+        confirm_message_ =
+            single ? (is_dir ? L"Are you sure you want to move this folder to the Recycle Bin?"
+                             : L"Are you sure you want to move this file to the Recycle Bin?")
+                   : L"Are you sure you want to move these " + std::to_wstring(count) + L" items to the Recycle Bin?";
+    }
+    confirm_icon_entry_ = items[0];
+    confirm_has_entry_ = true;
+    if (single) {
+        confirm_name_ = items[0].name;
+        const std::wstring type = items[0].type_name.empty()
+                                      ? core::type_name_for(items[0].name, items[0].is_dir)
+                                      : items[0].type_name;
+        confirm_type_line_ = L"Item type: " + type;
+        confirm_size_line_ = items[0].is_dir ? std::wstring() : L"Size: " + core::format_size(items[0].size);
+    } else {
+        confirm_name_ = std::to_wstring(count) + L" items";
+        confirm_type_line_.clear();
+        uint64_t total = 0;
+        for (const auto& it : items)
+            if (!it.is_dir)
+                total += it.size;
+        confirm_size_line_ = L"Total size: " + core::format_size(total);
+    }
+    dialog_focus_ = 0;
+    hover_ = Hit{};
     confirm_active_ = true;
     layout_dialog();
     invalidate();
@@ -1013,10 +1070,27 @@ void ExplorerApp::confirm_delete()
     const bool permanent = confirm_permanent_;
     confirm_active_ = false;
     confirm_paths_.clear();
+    confirm_title_.clear();
+    confirm_message_.clear();
+    confirm_name_.clear();
+    confirm_type_line_.clear();
+    confirm_size_line_.clear();
+    confirm_has_entry_ = false;
+    dialog_focus_ = 0;
+    hover_ = Hit{};
+    perform_delete(paths, permanent);
+}
+
+void ExplorerApp::perform_delete(const std::vector<std::wstring>& paths, bool permanent)
+{
     const size_t count = paths.size();
     const core::OpResult r = platform_.delete_items(paths, permanent);
-    if (!r.ok) {
-        set_notice(r.error.empty() ? L"Could not delete the selected items." : r.error, true);
+    if (r.cancelled) {
+        set_notice(L"Delete canceled.");
+    } else if (!r.ok) {
+        report_operation_error(L"Delete failed",
+                               r.error.empty() ? L"The selected items could not be deleted." : r.error);
+        load_tab(active_);
     } else {
         const std::wstring items = count == 1 ? L"1 item" : std::to_wstring(count) + L" items";
         set_notice(permanent ? L"Permanently deleted " + items
@@ -1034,6 +1108,13 @@ void ExplorerApp::cancel_dialog()
         return;
     confirm_active_ = false;
     confirm_paths_.clear();
+    confirm_title_.clear();
+    confirm_message_.clear();
+    confirm_name_.clear();
+    confirm_type_line_.clear();
+    confirm_size_line_.clear();
+    dialog_focus_ = 0;
+    hover_ = Hit{};
     layout_dialog();
     invalidate();
 }
@@ -1076,7 +1157,8 @@ void ExplorerApp::paste_clipboard()
     }
     const core::OpResult r = platform_.copy_items(paths, tab().path, cut);
     if (!r.ok) {
-        set_notice(r.error.empty() ? L"Could not paste the items." : r.error, true);
+        report_operation_error(cut ? L"Move failed" : L"Paste failed",
+                               r.error.empty() ? L"Could not paste the items." : r.error);
         return;
     }
     const size_t count = paths.size();
@@ -1131,7 +1213,8 @@ void ExplorerApp::set_background_selected()
     if (r.ok)
         set_notice(L"Desktop background updated.");
     else
-        set_notice(r.error.empty() ? L"Could not set the desktop background." : r.error, true);
+        report_operation_error(L"Background change failed",
+                               r.error.empty() ? L"Could not set the desktop background." : r.error);
 }
 
 void ExplorerApp::rotate_selected(bool left)
@@ -1142,7 +1225,8 @@ void ExplorerApp::rotate_selected(bool left)
     const std::wstring path = entries[0]->path;
     const core::OpResult r = platform_.rotate_image(path, left);
     if (!r.ok) {
-        set_notice(r.error.empty() ? L"Could not rotate the image." : r.error, true);
+        report_operation_error(L"Rotate failed",
+                               r.error.empty() ? L"Could not rotate the image." : r.error);
         return;
     }
     thumb_cache_.clear();
@@ -1168,7 +1252,8 @@ void ExplorerApp::cmd_new_folder()
         pending_select_.push_back(r.path);
         load_tab(active_);
     } else {
-        set_notice(r.error.empty() ? L"Could not create the folder." : r.error, true);
+        report_operation_error(L"New folder failed",
+                               r.error.empty() ? L"Could not create the folder." : r.error);
     }
 }
 
@@ -1185,7 +1270,8 @@ void ExplorerApp::cmd_new_text()
         pending_select_.push_back(r.path);
         load_tab(active_);
     } else {
-        set_notice(r.error.empty() ? L"Could not create the document." : r.error, true);
+        report_operation_error(L"New document failed",
+                               r.error.empty() ? L"Could not create the document." : r.error);
     }
 }
 
@@ -1202,7 +1288,8 @@ void ExplorerApp::cmd_new_bitmap()
         pending_select_.push_back(r.path);
         load_tab(active_);
     } else {
-        set_notice(r.error.empty() ? L"Could not create the image." : r.error, true);
+        report_operation_error(L"New image failed",
+                               r.error.empty() ? L"Could not create the image." : r.error);
     }
 }
 
@@ -1223,7 +1310,8 @@ void ExplorerApp::cmd_new_shortcut()
         pending_select_.push_back(r.path);
         load_tab(active_);
     } else {
-        set_notice(r.error.empty() ? L"Could not create the shortcut." : r.error, true);
+        report_operation_error(L"New shortcut failed",
+                               r.error.empty() ? L"Could not create the shortcut." : r.error);
     }
 }
 
@@ -1240,7 +1328,8 @@ void ExplorerApp::cmd_new_zip_folder()
         pending_select_.push_back(r.path);
         load_tab(active_);
     } else {
-        set_notice(r.error.empty() ? L"Could not create the compressed folder." : r.error, true);
+        report_operation_error(L"New compressed folder failed",
+                               r.error.empty() ? L"Could not create the compressed folder." : r.error);
     }
 }
 
@@ -1279,7 +1368,8 @@ void ExplorerApp::cmd_compress_selected()
         pending_select_.push_back(r.path);
         load_tab(active_);
     } else {
-        set_notice(r.error.empty() ? L"Could not create the ZIP archive." : r.error, true);
+        report_operation_error(L"Compress failed",
+                               r.error.empty() ? L"Could not create the ZIP archive." : r.error);
     }
 }
 
@@ -1303,7 +1393,8 @@ void ExplorerApp::cmd_extract_selected()
         pending_select_.push_back(r.path);
         load_tab(active_);
     } else {
-        set_notice(r.error.empty() ? L"Could not extract the archive." : r.error, true);
+        report_operation_error(L"Extract failed",
+                               r.error.empty() ? L"Could not extract the archive." : r.error);
     }
 }
 
@@ -1320,7 +1411,8 @@ void ExplorerApp::cmd_extract_here()
         pending_select_.clear();
         load_tab(active_);
     } else {
-        set_notice(r.error.empty() ? L"Could not extract the archive." : r.error, true);
+        report_operation_error(L"Extract failed",
+                               r.error.empty() ? L"Could not extract the archive." : r.error);
     }
 }
 
@@ -1347,7 +1439,7 @@ void ExplorerApp::cmd_send_to(core::KnownFolder folder)
     const wchar_t* label = desktop ? L"Desktop" : L"Documents";
     const std::wstring dest = platform_.known_folder(folder);
     if (dest.empty()) {
-        set_notice(L"Could not find the destination folder.", true);
+        report_operation_error(L"Send to failed", L"Could not find the destination folder.");
         return;
     }
     const core::OpResult r = platform_.copy_items(paths, dest, false);
@@ -1355,7 +1447,8 @@ void ExplorerApp::cmd_send_to(core::KnownFolder folder)
         const std::wstring items = paths.size() == 1 ? L"1 item" : std::to_wstring(paths.size()) + L" items";
         set_notice(L"Sent " + items + L" to " + label + L".");
     } else {
-        set_notice(r.error.empty() ? L"Could not send the items." : r.error, true);
+        report_operation_error(L"Send to failed",
+                               r.error.empty() ? L"Could not send the items." : r.error);
     }
 }
 
@@ -1435,7 +1528,7 @@ void ExplorerApp::cmd_copy_path()
     if (platform_.set_clipboard_text(text))
         set_notice(L"Path copied to clipboard.");
     else
-        set_notice(L"Could not copy the path to the clipboard.", true);
+        report_operation_error(L"Copy path failed", L"Could not copy the path to the clipboard.");
 }
 
 void ExplorerApp::cmd_select_none()
@@ -1505,7 +1598,8 @@ void ExplorerApp::cmd_create_shortcut_selected()
         pending_select_.push_back(r.path);
         load_tab(active_);
     } else {
-        set_notice(r.error.empty() ? L"Could not create the shortcut." : r.error, true);
+        report_operation_error(L"Create shortcut failed",
+                               r.error.empty() ? L"Could not create the shortcut." : r.error);
     }
 }
 
@@ -1518,7 +1612,8 @@ void ExplorerApp::cmd_run_as_admin_selected()
     if (r.ok)
         set_notice(L"Launched as administrator.");
     else
-        set_notice(r.error.empty() ? L"Elevation was cancelled or could not be started." : r.error, true);
+        report_operation_error(L"Run as administrator failed",
+                               r.error.empty() ? L"Elevation was cancelled or could not be started." : r.error);
 }
 
 // ---- view / sort / group / panes ----
@@ -1683,12 +1778,15 @@ void ExplorerApp::open_menu(MenuKind kind, POINT anchor, bool from_context)
     invalidate();
 }
 
-void ExplorerApp::open_submenu(MenuKind kind)
+void ExplorerApp::open_submenu(MenuKind kind, bool focus_first)
 {
     if (kind == MenuKind::None) {
         if (menus_.size() > 1) {
+            const int pr = menus_[1].parent_row;
             menus_.pop_back();
             position_menus();
+            if (pr >= 0)
+                hover_ = Hit{ Hit::Kind::MenuItem, pr };
             invalidate();
         }
         return;
@@ -1696,38 +1794,170 @@ void ExplorerApp::open_submenu(MenuKind kind)
     if (menus_.empty())
         return;
     const MenuItem* parent_item = nullptr;
-    for (const auto& it : menus_[0].items) {
+    int parent_index = -1;
+    for (size_t i = 0; i < menus_[0].items.size(); ++i) {
+        const auto& it = menus_[0].items[i];
         if (it.kind == MenuItem::Kind::Item && it.submenu == kind) {
             parent_item = &it;
+            parent_index = static_cast<int>(i);
             break;
         }
     }
     if (!parent_item)
         return;
-    const MenuStyle st = menu_style(kind);
-    const int w = S(st.width);
-    int left = menus_[0].rect.right - S(2);
-    if (left + w > client_w_ - S(8))
-        left = menus_[0].rect.left - w + S(2);
-    if (left < S(8))
-        left = S(8);
     Menu sub;
     sub.kind = kind;
-    sub.anchor = { left, parent_item->rect.top - S(st.pad_y) + S(2) };
+    sub.parent_row = parent_index;
+    // position_menus() computes the final Win11 placement (right of the parent row, aligned to
+    // its top, flipped left when needed, clamped vertically); the anchor is only a fallback.
+    sub.anchor = { static_cast<int>(menus_[0].rect.right) - S(2), static_cast<int>(parent_item->rect.top) };
     sub.items = build_menu_items(kind);
-    // Submenus slide out from the parent menu edge (starts slightly left, moves right).
     sub.animating = true;
     sub.anim_start_ms = menu_clock_now();
     sub.anim_duration_ms = kMenuOpenMs;
     sub.anim_dx = -6;
     sub.anim_dy = 0;
     sub.anim_scale = false;
-    sub.anim_origin = { left, sub.anchor.y };
+    sub.anim_origin = { sub.anchor.x, sub.anchor.y };
     if (menus_.size() > 1)
         menus_.pop_back();
     menus_.push_back(std::move(sub));
     position_menus();
+    if (menus_.size() > 1) {
+        // Submenus slide from the parent side (right-to-left when flipped left of the parent).
+        const Menu& p = menus_[0];
+        Menu& sm = menus_[1];
+        const bool flipped_left = static_cast<int>(sm.rect.right) <= static_cast<int>(p.rect.left) + S(4);
+        sm.anim_dx = flipped_left ? 6 : -6;
+        sm.anim_origin = { flipped_left ? static_cast<int>(sm.rect.right) : static_cast<int>(sm.rect.left),
+                           static_cast<int>(sm.rect.top) };
+        if (focus_first) {
+            for (size_t i = 0; i < sm.items.size(); ++i) {
+                const auto& it = sm.items[i];
+                if (it.kind == MenuItem::Kind::Item && it.enabled) {
+                    hover_ = Hit{ Hit::Kind::SubMenuItem, static_cast<int>(i) };
+                    break;
+                }
+            }
+        }
+    }
     invalidate();
+}
+
+void ExplorerApp::menu_move_focus(int delta)
+{
+    if (menus_.empty() || delta == 0)
+        return;
+    const size_t which = (hover_.kind == Hit::Kind::SubMenuItem && menus_.size() > 1) ? 1 : 0;
+    Menu& m = menus_[which];
+    std::vector<int> enabled;
+    for (size_t i = 0; i < m.items.size(); ++i)
+        if (m.items[i].kind == MenuItem::Kind::Item && m.items[i].enabled)
+            enabled.push_back(static_cast<int>(i));
+    if (enabled.empty())
+        return;
+    int cur = -1;
+    if ((which == 0 && hover_.kind == Hit::Kind::MenuItem) ||
+        (which == 1 && hover_.kind == Hit::Kind::SubMenuItem))
+        cur = hover_.index;
+    int pos = -1;
+    for (size_t i = 0; i < enabled.size(); ++i) {
+        if (enabled[i] == cur) {
+            pos = static_cast<int>(i);
+            break;
+        }
+    }
+    int next = 0;
+    if (pos < 0)
+        next = delta > 0 ? 0 : static_cast<int>(enabled.size()) - 1;
+    else
+        next = (pos + (delta > 0 ? 1 : -1) + static_cast<int>(enabled.size())) % static_cast<int>(enabled.size());
+    const int row = enabled[static_cast<size_t>(next)];
+    if (which == 0) {
+        if (menus_.size() > 1) {
+            menus_.pop_back();
+            position_menus();
+        }
+        hover_ = Hit{ Hit::Kind::MenuItem, row };
+    } else {
+        hover_ = Hit{ Hit::Kind::SubMenuItem, row };
+    }
+    // Keep the keyboard-focused row inside the scrolled viewport.
+    if (m.scrollable) {
+        const int view_h = static_cast<int>(m.rect.bottom - m.rect.top);
+        const int item_top = static_cast<int>(m.items[static_cast<size_t>(row)].rect.top) + m.scroll -
+                             static_cast<int>(m.rect.top);
+        const int item_bottom = static_cast<int>(m.items[static_cast<size_t>(row)].rect.bottom) + m.scroll -
+                                static_cast<int>(m.rect.top);
+        int scroll = m.scroll;
+        if (item_top < scroll)
+            scroll = item_top;
+        else if (item_bottom > scroll + view_h)
+            scroll = item_bottom - view_h;
+        scroll = std::clamp(scroll, 0, std::max(0, m.content_h - view_h));
+        if (scroll != m.scroll) {
+            m.scroll = scroll;
+            position_menus();
+        }
+    }
+    invalidate();
+}
+
+bool ExplorerApp::menu_activate_hover()
+{
+    if (menus_.empty())
+        return false;
+    if (hover_.kind == Hit::Kind::SubMenuItem && menus_.size() > 1) {
+        const int idx = hover_.index;
+        if (idx < 0 || static_cast<size_t>(idx) >= menus_[1].items.size())
+            return true;
+        const MenuItem item = menus_[1].items[static_cast<size_t>(idx)];
+        if (!item.enabled || item.kind != MenuItem::Kind::Item)
+            return true;
+        if (item.submenu != MenuKind::None) {
+            open_submenu(item.submenu, true);
+            return true;
+        }
+        close_menus();
+        execute_command(item.command);
+        return true;
+    }
+    if (hover_.kind == Hit::Kind::MenuItem && hover_.index >= 0 &&
+        static_cast<size_t>(hover_.index) < menus_[0].items.size()) {
+        const MenuItem item = menus_[0].items[static_cast<size_t>(hover_.index)];
+        if (!item.enabled || item.kind != MenuItem::Kind::Item)
+            return true;
+        if (item.submenu != MenuKind::None) {
+            open_submenu(item.submenu, true);
+            return true;
+        }
+        close_menus();
+        execute_command(item.command);
+        return true;
+    }
+    return true;
+}
+
+void ExplorerApp::open_context_menu_keyboard()
+{
+    if (tabs_.empty())
+        return;
+    if (path_edit_active_)
+        cancel_path_edit();
+    if (search_focus_) {
+        search_focus_ = false;
+        relayout();
+    }
+    const RECT vp = layout_.content_viewport;
+    POINT anchor{ static_cast<int>(vp.left) + S(24), static_cast<int>(vp.top) + S(24) };
+    const int first = core::first_selected(tab().selected);
+    if (first >= 0) {
+        if (const Visual* v = visual_for(first)) {
+            anchor.x = static_cast<int>(vp.left + v->rect.left) + S(24);
+            anchor.y = static_cast<int>(vp.top + v->rect.top) - tab().scroll_y + S(12);
+        }
+    }
+    open_menu(MenuKind::Context, anchor, true);
 }
 
 std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
@@ -2031,7 +2261,8 @@ void ExplorerApp::execute_command(Command command)
             set_notice(want ? L"Added 'Open in LightExplorer' to the folder context menu."
                             : L"Removed 'Open in LightExplorer' from the folder context menu.");
         else
-            set_notice(r.error.empty() ? L"Could not update the folder context menu." : r.error, true);
+            report_operation_error(L"Explorer integration failed",
+                                   r.error.empty() ? L"Could not update the folder context menu." : r.error);
         break;
     }
     case Command::MoreDefaultManager: {
@@ -2041,7 +2272,8 @@ void ExplorerApp::execute_command(Command command)
             set_notice(want ? L"LightExplorer is now the default file manager."
                             : L"Restored Windows Explorer as the default file manager.");
         else
-            set_notice(r.error.empty() ? L"Could not update the default file manager." : r.error, true);
+            report_operation_error(L"Explorer integration failed",
+                                   r.error.empty() ? L"Could not update the default file manager." : r.error);
         break;
     }
     case Command::CmdExtractAll:
@@ -2084,7 +2316,8 @@ void ExplorerApp::execute_command(Command command)
     case Command::CtxUndoDelete: {
         const core::OpResult r = platform_.undo_delete();
         if (!r.ok) {
-            set_notice(r.error.empty() ? L"Nothing to undo." : r.error, true);
+            report_operation_error(L"Undo Delete failed",
+                                   r.error.empty() ? L"Nothing to undo." : r.error);
         } else {
             set_notice(L"Restored the deleted items.");
             pending_select_.clear();

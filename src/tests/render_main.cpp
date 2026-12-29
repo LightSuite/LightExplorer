@@ -284,6 +284,11 @@ bool has_op(const tests::FakePlatform& fake, const std::wstring& prefix)
     return false;
 }
 
+bool has_error_dialog(const tests::FakePlatform& fake, const std::wstring& title_and_prefix)
+{
+    return has_op(fake, L"error_dialog:" + title_and_prefix);
+}
+
 const MenuItem* menu_item_by_label(const Menu& menu, const wchar_t* label)
 {
     for (const auto& item : menu.items)
@@ -318,6 +323,7 @@ bool is_known_screen(const std::wstring& screen)
     static const wchar_t* const kAll[] = {
         L"thispc", L"folder", L"view_menu", L"sort_menu", L"pictures_preview", L"new_menu",
         L"details", L"details_group", L"context", L"context_bg", L"delete_confirm", L"more_menu",
+        L"delete_confirm_folder", L"delete_confirm_permanent", L"delete_confirm_multi", L"submenu",
         L"show_sub", L"tiles", L"list", L"content", L"medium", L"small", L"xl", L"search",
         L"rename", L"group_grid", L"home", L"marquee", L"caption_hover", L"sidebar_resized",
         L"settings", L"settings_checking", L"settings_uptodate", L"settings_available",
@@ -397,6 +403,38 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         click_item_by_name(app, L"Welcome.txt");
         app.key_down(VK_DELETE, false, false, false);
         return true;
+    }
+    if (screen == L"delete_confirm_folder") {
+        app.navigate(home);
+        click_item_by_name(app, L"Projects");
+        app.key_down(VK_DELETE, false, false, false);
+        return true;
+    }
+    if (screen == L"delete_confirm_permanent") {
+        app.navigate(home + L"\\Documents");
+        click_item_by_name(app, L"Welcome.txt");
+        app.key_down(VK_DELETE, false, true, false);
+        return true;
+    }
+    if (screen == L"delete_confirm_multi") {
+        app.navigate(home + L"\\Documents");
+        click_item_by_name(app, L"Notes.txt");
+        click_item_by_name(app, L"Welcome.txt", true, false, false);
+        app.key_down(VK_DELETE, false, false, false);
+        return true;
+    }
+    if (screen == L"submenu") {
+        app.navigate(home + L"\\Documents");
+        click_item_by_name(app, L"Welcome.txt");
+        click_item_by_name(app, L"Welcome.txt", false, false, true);
+        if (app.menus().empty())
+            return false;
+        const MenuItem* send = menu_item_by_label(app.menus()[0], L"Send to");
+        if (!send)
+            return false;
+        const RECT r = send->rect;
+        app.mouse_move(cx(r), cy(r));
+        return app.menus().size() == 2 && app.menus()[1].kind == MenuKind::SendToSub;
     }
     if (screen == L"more_menu") {
         app.navigate(home + L"\\Documents");
@@ -1574,6 +1612,32 @@ void flow_fileops(FlowReport& r)
     app.key_down('V', true, false, false);
     r.check("paste_copy", has_in(projects, L"Welcome.txt") && app.notice().find(L"Pasted") != std::wstring::npos);
 
+    // Pasting into a folder that already has the same name renames like Explorer ("- Copy").
+    app.key_down('V', true, false, false);
+    r.check("paste_collision_renames",
+            has_in(projects, L"Welcome.txt") && has_in(projects, L"Welcome - Copy.txt") &&
+                has_in(projects, L"Welcome - Copy (2).txt") == false && !app.notice_is_error());
+
+    // Copy & paste the same file into the same folder creates "- Copy" then "- Copy (2)".
+    app.navigate(documents);
+    click_item_by_name(app, L"Welcome.txt");
+    app.key_down('C', true, false, false);
+    app.key_down('V', true, false, false);
+    const bool same_first = has_in(documents, L"Welcome - Copy.txt") &&
+                            has_in(documents, L"Welcome.txt") && !app.notice_is_error();
+    app.key_down('V', true, false, false);
+    r.check("paste_same_folder_copy",
+            same_first && has_in(documents, L"Welcome - Copy (2).txt") && !app.notice_is_error());
+
+    // Same-folder folder copy works ("Projects - Copy").
+    app.navigate(home);
+    click_item_by_name(app, L"Projects");
+    app.key_down('C', true, false, false);
+    app.key_down('V', true, false, false);
+    r.check("paste_same_folder_folder_copy",
+            has_in(home, L"Projects - Copy") && fake.dir_exists(home + L"\\Projects - Copy") &&
+                has_in(home, L"Projects") && !app.notice_is_error());
+
     // Cut Budget.xlsx -> Projects.
     app.navigate(documents);
     click_item_by_name(app, L"Budget.xlsx");
@@ -1590,6 +1654,26 @@ void flow_fileops(FlowReport& r)
     app.key_down(VK_DELETE, false, false, false);
     r.check("delete_dialog_open", app.dialog_active() &&
                                       app.layout().dialog_rect.right > app.layout().dialog_rect.left);
+    {
+        const RECT dr = app.layout().dialog_rect;
+        const bool dlg_ok = app.dialog_title() == L"Delete File" &&
+                            app.dialog_message() ==
+                                L"Are you sure you want to move this file to the Recycle Bin?" &&
+                            app.dialog_name() == L"Notes.txt" &&
+                            app.dialog_type_line() == L"Item type: Text Document" &&
+                            app.dialog_size_line().rfind(L"Size: ", 0) == 0 && app.dialog_focus() == 0 &&
+                            (dr.right - dr.left) == 500 && (dr.bottom - dr.top) == 236 &&
+                            app.layout().dialog_delete.right <= app.layout().dialog_cancel.left &&
+                            app.layout().dialog_delete.left < app.layout().dialog_delete.right &&
+                            app.layout().dialog_cancel.bottom <= dr.bottom &&
+                            app.layout().dialog_close.right <= dr.right &&
+                            app.layout().dialog_close.right > app.layout().dialog_close.left;
+        r.check("delete_dialog_win11_content", dlg_ok);
+        app.key_down(VK_TAB, false, false, false);
+        const bool focused_no = app.dialog_focus() == 1;
+        app.key_down(VK_TAB, false, false, false);
+        r.check("delete_dialog_tab_focus", focused_no && app.dialog_focus() == 0);
+    }
     click_rect(app, app.layout().dialog_cancel);
     r.check("delete_cancel", !app.dialog_active() && has_in(documents, L"Notes.txt"));
     app.key_down(VK_DELETE, false, false, false);
@@ -1605,6 +1689,10 @@ void flow_fileops(FlowReport& r)
     click_item_by_name(app, L"Project Plan.md");
     app.key_down(VK_DELETE, false, true, false);
     r.check("permanent_dialog", app.dialog_active());
+    r.check("permanent_dialog_text",
+            app.dialog_title() == L"Delete File" &&
+                app.dialog_message() == L"Are you sure you want to permanently delete this file?" &&
+                app.dialog_type_line() == L"Item type: Markdown Document");
     app.key_down(VK_RETURN, false, false, false);
     bool permanent = false;
     for (const auto& op : fake.ops_log)
@@ -1612,6 +1700,47 @@ void flow_fileops(FlowReport& r)
             permanent = true;
     r.check("delete_permanent", !app.dialog_active() && !has_in(documents, L"Project Plan.md") && permanent &&
                                     app.notice().find(L"Permanently") != std::wstring::npos);
+
+    // Folder and multi-select delete dialogs use the Win11 wording; close X / Esc cancel.
+    {
+        app.navigate(home);
+        click_item_by_name(app, L"Projects");
+        app.key_down(VK_DELETE, false, false, false);
+        const bool folder_dlg = app.dialog_active() && app.dialog_title() == L"Delete Folder" &&
+                                app.dialog_message() ==
+                                    L"Are you sure you want to move this folder to the Recycle Bin?" &&
+                                app.dialog_name() == L"Projects" &&
+                                app.dialog_type_line() == L"Item type: File folder";
+        click_rect(app, app.layout().dialog_close);
+        r.check("delete_dialog_folder_text",
+                folder_dlg && !app.dialog_active() && has_in(home, L"Projects"));
+        app.navigate(documents);
+        click_item_by_name(app, L"Welcome.txt");
+        click_item_by_name(app, L"Welcome - Copy.txt", true, false, false);
+        app.key_down(VK_DELETE, false, false, false);
+        const bool multi_dlg = app.dialog_active() && app.dialog_title() == L"Delete Multiple Items" &&
+                               app.dialog_message() ==
+                                   L"Are you sure you want to move these 2 items to the Recycle Bin?" &&
+                               app.dialog_name() == L"2 items" &&
+                               app.dialog_size_line().rfind(L"Total size: ", 0) == 0;
+        app.key_down(VK_ESCAPE, false, false, false);
+        r.check("delete_dialog_multi_text",
+                multi_dlg && !app.dialog_active() && has_in(documents, L"Welcome.txt"));
+    }
+
+    // Operation failure: paste error goes to the native/task error seam (not just a red status).
+    {
+        app.navigate(projects);
+        click_item_by_name(app, L"Welcome.txt");
+        app.key_down('C', true, false, false);
+        fake.fail_copy = true;
+        app.key_down('V', true, false, false);
+        fake.fail_copy = false;
+        r.check("paste_failure_error_dialog",
+                app.notice().find(L"Paste failed") != std::wstring::npos && !app.notice_is_error() &&
+                    has_error_dialog(fake, L"Paste failed|Access is denied"));
+        app.navigate(documents);
+    }
 
     // Context verbs (Win11 modern layout): Open (bold), Edit in Notepad, Open with >,
     // Send to >, Copy as path, Share, Cut/Copy, Create shortcut, Delete/Rename, Properties,
@@ -1756,7 +1885,8 @@ void flow_context(FlowReport& r)
                     m.items[11].command == Command::CtxShowMoreOptions && m.items[11].enabled &&
                     m.items[0].submenu == MenuKind::View && m.items[1].submenu == MenuKind::Sort &&
                     m.items[2].submenu == MenuKind::GroupSub &&
-                    (m.rect.right - m.rect.left) == 238 && (m.rect.bottom - m.rect.top) == 328 &&
+                    (m.rect.right - m.rect.left) == 238 && (m.rect.bottom - m.rect.top) == 248 &&
+                    (m.items[0].rect.bottom - m.items[0].rect.top) == 24 &&
                     m.anim_scale && m.anim_dy > 0 && app.menu_animating();
         }
         r.check("background_context_win11_layout", bg_ok);
@@ -2065,7 +2195,9 @@ void flow_context(FlowReport& r)
     click_item(app, 0);
     r.check("dev_contextual_visible", app.layout().show_image_actions);
     click_rect(app, app.layout().btn_set_bg);
-    r.check("dev_background_blocked", app.notice_is_error() && app.notice().find(L"Blocked in DEV") != std::wstring::npos);
+    r.check("dev_background_blocked",
+            !app.notice_is_error() && app.notice().find(L"Blocked in DEV") != std::wstring::npos &&
+                has_error_dialog(fake, L"Background change failed|"));
 
     // Production path sets the wallpaper.
     fake.dev_flag = false;
@@ -2082,6 +2214,268 @@ void flow_context(FlowReport& r)
     // Share shows a clear notice instead of failing silently.
     click_rect(app, app.layout().btn_share);
     r.check("share_notice", app.notice().find(L"Sharing") != std::wstring::npos);
+
+    // ---- Win11 menu placement: cursor anchor, edge flip, submenu flip/switch, keyboard ----
+    {
+        app.navigate(L"C:\\Temp");  // empty fixture folder: background context menu
+        const RECT vp = app.layout().content_viewport;
+        const int ax = static_cast<int>(vp.left) + 120;
+        const int ay = static_cast<int>(vp.top) + 80;
+        click(app, ax, ay, false, false, true);
+        bool anchor_ok = false;
+        if (app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context) {
+            const RECT r = app.menus()[0].rect;
+            anchor_ok = r.left == ax && r.top == ay && r.right <= 1200 - 8 && r.bottom <= 760 - 8;
+        }
+        r.check("context_anchor_at_cursor", anchor_ok);
+
+        // Submenu attaches to the parent panel edge (2 px overlap) and aligns with the hovered
+        // row top when there is room; previous submenu closes when moving to another root row.
+        bool align_ok = false;
+        bool switch_ok = false;
+        if (app.menus().size() == 1) {
+            const MenuItem* group = menu_item_by_label(app.menus()[0], L"Group by");
+            if (group) {
+                app.mouse_move(cx(group->rect), cy(group->rect));
+                if (app.menus().size() == 2 && app.menus()[1].kind == MenuKind::GroupSub) {
+                    const RECT pr = app.menus()[0].rect;
+                    const RECT sr = app.menus()[1].rect;
+                    align_ok = sr.left == pr.right - 2 && sr.top == group->rect.top &&
+                               sr.left >= 8 && sr.right <= 1200 - 8 && sr.bottom <= 760 - 8 &&
+                               app.menus()[1].parent_row == 2;
+                }
+            }
+            const MenuItem* sort = menu_item_by_label(app.menus()[0], L"Sort by");
+            if (sort) {
+                app.mouse_move(cx(sort->rect), cy(sort->rect));
+                switch_ok = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::Sort &&
+                            app.menus()[1].parent_row == 1;
+            }
+        }
+        r.check("submenu_attached_and_aligned", align_ok);
+        r.check("submenu_switches_with_parent", switch_ok);
+        app.key_down(VK_ESCAPE, false, false, false);
+        app.key_down(VK_ESCAPE, false, false, false);
+
+        const int ex = static_cast<int>(vp.right) - 4;
+        const int ey = static_cast<int>(vp.bottom) - 4;
+        click(app, ex, ey, false, false, true);
+        bool edge_ok = false;
+        if (app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context) {
+            const RECT r = app.menus()[0].rect;
+            edge_ok = r.left >= 8 && r.top >= 8 && r.right <= 1200 - 8 && r.bottom <= 760 - 8 &&
+                      r.right <= ex && r.bottom <= ey && r.left < ex && r.top < ey &&
+                      (r.right - r.left) == 238 && (r.bottom - r.top) == 248;
+        }
+        r.check("context_flip_bottom_right", edge_ok);
+
+        bool flip_ok = false;
+        if (app.menus().size() == 1) {
+            const MenuItem* group = menu_item_by_label(app.menus()[0], L"Group by");
+            if (group) {
+                app.mouse_move(cx(group->rect), cy(group->rect));
+                if (app.menus().size() == 2 && app.menus()[1].kind == MenuKind::GroupSub) {
+                    const RECT pr = app.menus()[0].rect;
+                    const Menu& sm = app.menus()[1];
+                    const RECT sr = sm.rect;
+                    flip_ok = sr.right <= pr.left + 4 && sr.left >= 8 && sr.top >= 8 &&
+                              sr.bottom <= 760 - 8 && sr.right <= 1200 - 8 && sm.parent_row == 2;
+                }
+            }
+        }
+        r.check("submenu_flips_left_at_edge", flip_ok);
+        app.key_down(VK_ESCAPE, false, false, false);
+        app.key_down(VK_ESCAPE, false, false, false);
+    }
+
+    // Keyboard-invoked context menu (Apps key): anchored to the selected item, clamped, and
+    // navigable with Up/Down/Right/Left/Enter/Esc.
+    {
+        app.navigate(docs);
+        click_item_by_name(app, L"Welcome.txt");
+        app.key_down(VK_APPS, false, false, false);
+        bool kb_open = false;
+        if (app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context) {
+            const RECT r = app.menus()[0].rect;
+            kb_open = r.left >= 8 && r.top >= 8 && r.right <= 1200 - 8 && r.bottom <= 760 - 8 &&
+                      menu_item_by_label(app.menus()[0], L"Open") != nullptr;
+        }
+        app.key_down(VK_DOWN, false, false, false);
+        const std::wstring hover1 = app.menus().empty() || app.menus()[0].items.size() < 1
+                                        ? std::wstring()
+                                        : app.menus()[0].items[0].label;
+        app.key_down(VK_DOWN, false, false, false);
+        app.key_down(VK_DOWN, false, false, false);
+        const std::wstring hover3 = app.menus().empty() || app.menus()[0].items.size() < 3
+                                        ? std::wstring()
+                                        : app.menus()[0].items[2].label;
+        app.key_down(VK_RIGHT, false, false, false);
+        const bool sub_open = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::OpenWithSub &&
+                              menu_item_by_label(app.menus()[1], L"Choose another app") != nullptr;
+        app.key_down(VK_LEFT, false, false, false);
+        const bool sub_closed = app.menus().size() == 1;
+        app.key_down(VK_ESCAPE, false, false, false);
+        r.check("keyboard_context_menu_submenu",
+                kb_open && hover1 == L"Open" && hover3 == L"Open with" && sub_open && sub_closed &&
+                    app.menus().empty());
+    }
+
+    // Short window: a tall submenu is clamped to the usable area and scrolls with the wheel.
+    {
+        app.set_size(1200, 300);
+        app.navigate(L"C:\\Temp");  // empty fixture folder: right click always opens background menu
+        const RECT vp = app.layout().content_viewport;
+        click(app, static_cast<int>(vp.left) + 40, static_cast<int>(vp.bottom) - 10, false, false, true);
+        bool small_fit = false;
+        bool scroll_ok = false;
+        if (app.menus().size() == 1) {
+            const RECT r = app.menus()[0].rect;
+            small_fit = r.top >= 8 && r.bottom <= 300 - 8 && r.left >= 8 && r.right <= 1200 - 8;
+            const MenuItem* view = menu_item_by_label(app.menus()[0], L"View");
+            if (view) {
+                app.mouse_move(cx(view->rect), cy(view->rect));
+                if (app.menus().size() == 2 && app.menus()[1].kind == MenuKind::View) {
+                    const Menu& sm = app.menus()[1];
+                    const RECT sr = sm.rect;
+                    scroll_ok = sr.top >= 8 && sr.bottom <= 300 - 8 && sr.left >= 8 &&
+                                sr.right <= 1200 - 8 && sm.scrollable && sm.content_h > (sr.bottom - sr.top);
+                    if (sm.scrollable) {
+                        const int before = app.menus()[1].items[0].rect.top;
+                        app.mouse_wheel(-120);
+                        scroll_ok = scroll_ok && app.menus()[1].scroll > 0 &&
+                                    app.menus()[1].items[0].rect.top < before;
+                    }
+                }
+            }
+        }
+        r.check("submenu_vertical_clamp_scroll", small_fit && scroll_ok);
+        app.key_down(VK_ESCAPE, false, false, false);
+        app.key_down(VK_ESCAPE, false, false, false);
+        app.set_size(1200, 760);
+        app.navigate(docs);
+    }
+    app.shutdown();
+}
+
+void flow_delete(FlowReport& r)
+{
+    AppFixture f;
+    boot(f);
+    tests::FakePlatform& fake = f.fake;
+    ExplorerApp& app = *f.app;
+    const std::wstring docs = L"C:\\Users\\Alex\\Documents";
+    const std::wstring home = L"C:\\Users\\Alex";
+    auto has_in = [&](const std::wstring& dir, const wchar_t* name) {
+        const auto* table = fake.table(dir);
+        if (!table)
+            return false;
+        for (const auto& e : *table)
+            if (core::iequals(e.name, name))
+                return true;
+        return false;
+    };
+    app.navigate(docs);
+    r.check("native_flag_fake_confirm_model", !fake.platform_handles_delete_confirmation() &&
+                                                  app.layout().dialog_rect.right == 0);
+
+    // Recycle Bin delete confirmation model: Win11 title/message/item lines, Yes left of No.
+    click_item_by_name(app, L"Welcome.txt");
+    app.key_down(VK_DELETE, false, false, false);
+    {
+        const RECT dr = app.layout().dialog_rect;
+        const bool open_ok = app.dialog_active() && app.dialog_title() == L"Delete File" &&
+                             app.dialog_message() ==
+                                 L"Are you sure you want to move this file to the Recycle Bin?" &&
+                             app.dialog_name() == L"Welcome.txt" &&
+                             app.dialog_type_line() == L"Item type: Text Document" &&
+                             app.dialog_size_line().rfind(L"Size: ", 0) == 0 && app.dialog_focus() == 0 &&
+                             (dr.right - dr.left) == 500 && (dr.bottom - dr.top) == 236 &&
+                             app.layout().dialog_delete.right <= app.layout().dialog_cancel.left;
+        r.check("confirm_file_text_layout", open_ok);
+        app.key_down(VK_TAB, false, false, false);
+        const bool focused_no = app.dialog_focus() == 1;
+        app.key_down(VK_TAB, false, false, false);
+        r.check("confirm_tab_focus_cycle", focused_no && app.dialog_focus() == 0);
+        // Escape = No, close X = No.
+        app.key_down(VK_ESCAPE, false, false, false);
+        r.check("confirm_escape_cancels",
+                !app.dialog_active() && has_in(docs, L"Welcome.txt") && !fake.can_undo_delete());
+        app.key_down(VK_DELETE, false, false, false);
+        click_rect(app, app.layout().dialog_close);
+        r.check("confirm_close_x_cancels", !app.dialog_active() && has_in(docs, L"Welcome.txt"));
+        // Enter = focused Yes (default) -> recycle delete.
+        app.key_down(VK_DELETE, false, false, false);
+        app.key_down(VK_RETURN, false, false, false);
+        bool recycled = false;
+        for (const auto& op : fake.ops_log)
+            if (op.rfind(L"delete_recycle:", 0) == 0 && op.find(L"Welcome.txt") != std::wstring::npos)
+                recycled = true;
+        r.check("confirm_enter_yes_recycles",
+                !app.dialog_active() && !has_in(docs, L"Welcome.txt") && recycled &&
+                    app.notice().find(L"Recycle Bin") != std::wstring::npos && fake.can_undo_delete());
+    }
+    // Permanent delete wording + Enter; focal No + Enter cancels instead of deleting.
+    click_item_by_name(app, L"Notes.txt");
+    app.key_down(VK_DELETE, false, true, false);
+    r.check("confirm_permanent_text",
+            app.dialog_active() && app.dialog_title() == L"Delete File" &&
+                app.dialog_message() == L"Are you sure you want to permanently delete this file?");
+    app.key_down(VK_TAB, false, false, false);
+    app.key_down(VK_RETURN, false, false, false);
+    r.check("confirm_no_enter_cancels", !app.dialog_active() && has_in(docs, L"Notes.txt"));
+    app.key_down(VK_DELETE, false, true, false);
+    app.key_down(VK_RETURN, false, false, false);
+    bool permanent = false;
+    for (const auto& op : fake.ops_log)
+        if (op.rfind(L"delete_permanent:", 0) == 0 && op.find(L"Notes.txt") != std::wstring::npos)
+            permanent = true;
+    r.check("confirm_enter_yes_permanent",
+            !has_in(docs, L"Notes.txt") && permanent &&
+                app.notice().find(L"Permanently") != std::wstring::npos);
+    // Folder + multi-select wording.
+    app.navigate(home);
+    click_item_by_name(app, L"Projects");
+    app.key_down(VK_DELETE, false, false, false);
+    r.check("confirm_folder_text",
+            app.dialog_active() && app.dialog_title() == L"Delete Folder" &&
+                app.dialog_message() == L"Are you sure you want to move this folder to the Recycle Bin?" &&
+                app.dialog_type_line() == L"Item type: File folder" && app.dialog_name() == L"Projects");
+    click_rect(app, app.layout().dialog_cancel);
+    r.check("confirm_folder_no_keeps", !app.dialog_active() && has_in(home, L"Projects"));
+    app.navigate(docs);
+    click_item_by_name(app, L"Project Plan.md");
+    click_item_by_name(app, L"Readme.docx", true, false, false);
+    app.key_down(VK_DELETE, false, false, false);
+    r.check("confirm_multi_text",
+            app.dialog_active() && app.dialog_title() == L"Delete Multiple Items" &&
+                app.dialog_message() ==
+                    L"Are you sure you want to move these 2 items to the Recycle Bin?" &&
+                app.dialog_name() == L"2 items" && app.dialog_size_line().rfind(L"Total size: ", 0) == 0);
+    click_rect(app, app.layout().dialog_cancel);
+
+    // Native-delete seam (production IFileOperation path): no in-app dialog and no custom
+    // question; delete_items is called directly; failures go to the native error dialog seam.
+    fake.native_delete_confirmation = true;
+    app.navigate(docs);
+    click_item_by_name(app, L"Project Plan.md");
+    app.key_down(VK_DELETE, false, false, false);
+    r.check("native_delete_no_custom_dialog",
+            !app.dialog_active() && !has_in(docs, L"Project Plan.md") && !app.notice_is_error() &&
+                app.notice().find(L"Recycle Bin") != std::wstring::npos);
+    click_item_by_name(app, L"Readme.docx");
+    app.key_down(VK_DELETE, false, true, false);
+    r.check("native_delete_permanent_no_dialog",
+            !app.dialog_active() && !has_in(docs, L"Readme.docx") &&
+                app.notice().find(L"Permanently deleted") != std::wstring::npos);
+    fake.fail_delete = true;
+    click_item_by_name(app, L"Budget.xlsx");
+    app.key_down(VK_DELETE, false, false, false);
+    fake.fail_delete = false;
+    r.check("native_delete_failure_error_dialog",
+            !app.dialog_active() && has_in(docs, L"Budget.xlsx") &&
+                app.notice().find(L"Delete failed") != std::wstring::npos && !app.notice_is_error() &&
+                has_error_dialog(fake, L"Delete failed|Access is denied"));
+    fake.native_delete_confirmation = false;
     app.shutdown();
 }
 
@@ -2348,6 +2742,9 @@ void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
     } else if (name == L"context") {
         report.flow = "context";
         flow_context(report);
+    } else if (name == L"delete") {
+        report.flow = "delete";
+        flow_delete(report);
     } else if (name == L"settings") {
         report.flow = "settings";
         flow_settings(report);
@@ -2363,8 +2760,8 @@ int run_flows(const std::filesystem::path& out_dir, const std::wstring& selector
     std::error_code ec;
     std::filesystem::create_directories(out_dir, ec);
     std::vector<FlowReport> reports;
-    const wchar_t* const kFlows[] = { L"nav",     L"menus",  L"tabs",     L"selection", L"marquee", L"icons",
-                                      L"theme",   L"fileops", L"context", L"settings",  L"lightlink" };
+    const wchar_t* const kFlows[] = { L"nav",     L"menus",   L"tabs",     L"selection", L"marquee", L"icons",
+                                      L"theme",   L"fileops", L"context",  L"delete",    L"settings", L"lightlink" };
     if (selector == L"all" || selector.empty()) {
         for (const wchar_t* flow : kFlows)
             run_flow(flow, reports);

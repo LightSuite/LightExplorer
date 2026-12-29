@@ -1,12 +1,13 @@
 # LightExplorer — QA Coverage
 
 Reference map of automated checks. `PASS` means the check ran and passed in
-`build\LightExplorer-tests.exe` or `build\LightExplorerRender.exe` (2026-12-29, v0.1.9
-right-drag marquee + release context menu, Win11 file context menu + classic shell
-"Show more options", in-app GitHub update pipeline, Settings/Updates overlay, LightLink
-`explorer` state).
+`build\LightExplorer-tests.exe` or `build\LightExplorerRender.exe` (2026-12-29, v0.1.10
+native IFileOperation delete dialog + harness confirm seam, Explorer `- Copy` collision names,
+classic context menu metrics (24 px rows, 36 px text, neutral chevrons, icon slot), submenu
+flip/clamp/scroll/keyboard anchoring, shell type names, native error task dialog, Fluent
+toolbar glyphs).
 
-## Pure core + FakePlatform (`build\LightExplorer-tests.exe`, marker `TEST_OK 219 checks`)
+## Pure core + FakePlatform (`build\LightExplorer-tests.exe`, marker `TEST_OK 236 checks`)
 - Identity and DEV fail-closed validation (production/DEV identity, exe-name DEV, isolated data
   dir valid/invalid cases).
 - Path/type helpers (incl. `is_audio_file`), formatting (size, capacity, item/selection
@@ -42,9 +43,26 @@ right-drag marquee + release context menu, Win11 file context menu + classic she
   on/off, sync enum, 4:3 thumbnails, archive logs (compress/extract, new window, folder
   options, add network location).
 
-## Windowless harness flows (`--flows build\qa\flows`, `FLOWS_DONE flows=11 checks=274 failures=0`)
+## Windowless harness flows (`--flows build\qa\flows`, `FLOWS_DONE flows=12 checks=305 failures=0`)
 - `nav`, `menus`, `tabs`, `selection`, `marquee`, `icons`, `theme`, `fileops`, `context`,
-  `settings`, `lightlink`.
+  `delete`, `settings`, `lightlink`.
+- `core`/FakePlatform additions: `unique_copy_name` (free keeps name, `image - Copy.png`,
+  `image - Copy (2).png`, case-insensitive, `.gitignore - Copy`, README no ext, folder
+  `Folder - Copy`/`(2)`, `.env - Copy.local`, 255-unit long name); Fake copy/move same-folder
+  `- Copy`/`- Copy (2)`, folder copy, same-folder cut no-op, destination collision rename;
+  native-delete seam flag on/off; `show_error_dialog` logs `error_dialog:title|message`.
+- `delete` (15 checks): deterministic confirm model file/folder/multi text & 500x236 layout,
+  Tab focus, Enter=Yes default, No+Enter cancels, Esc/close X cancel, permanent wording,
+  recycle/permanent ops; native seam `native_delete_confirmation=true` calls delete_items
+  directly with no in-app dialog for recycle + permanent; injected delete failure opens the
+  error-dialog seam (`Delete failed|Access is denied`) with neutral status trail.
+- `context` additions: 24 px rows / 248 px tall background menu, cursor anchor, bottom-right
+  flip left+up, submenu attached at parent edge and top-aligned, flips left at right edge,
+  switches with parent row, 300 px-high window clamps a tall submenu and wheel-scrolls it,
+  Apps-key context menu anchored to selection + Up/Down/Right/Left/Esc navigation.
+- `fileops` additions: same-folder paste creates `Welcome - Copy.txt` then `Welcome - Copy (2).txt`,
+  folder copy `Projects - Copy`, paste into Projects collision renames, paste failure opens
+  error dialog seam.
 - `marquee` (36 checks): left-drag marquee + Ctrl/Shift additive/Esc restore/no marquee from
   item drag in Tiles/List/Details/Content/Medium icons, plus right-button hold/drag uses the
   same live marquee (`marquee_from_right`), right release opens the selected item context
@@ -68,7 +86,7 @@ right-drag marquee + release context menu, Win11 file context menu + classic she
   hairline outline contrast 8..40, small-radius corner pixel, derived selection fill, dark
   content); caption hit rects 46x32 logical, close rightmost, centered in 40 px strip,
   `hit_test` returns CaptionClose/CaptionMax/CaptionMin on centers.
-- `context` (27 checks): background menu exact 12-row Win11 sequence (View / Sort by / Group
+- `context` (34 checks): background menu exact 12-row Win11 sequence (View / Sort by / Group
   by / Refresh / sep / disabled Paste / sep / Undo Delete Ctrl+Z / sep / Add a network
   location / sep / Properties / Show more options), icon-less rows, 238x328 logical panel,
   scale+slide animation; background Show more options logs the classic shell seam; file
@@ -85,7 +103,8 @@ right-drag marquee + release context menu, Win11 file context menu + classic she
   drive guard (Cut/Copy/Create shortcut/Delete/Rename disabled, Properties/Show more options
   enabled); DEV disables Show more options on file + background; Undo Delete and network
   location; image verbs, rotate, DEV background wall, Share notice.
-- `fileops` (38 checks): context menu labels now assert bold Open, Open with > and Send to >
+- `fileops` (47 checks): adds Explorer `- Copy` same-folder/collision/folder copy checks and
+  paste-failure error dialog; context menu labels assert bold Open, Open with > and Send to >
   submenus, Edit in Notepad, Copy as path, Share, Cut/Copy, Create shortcut, Delete/Rename,
   Properties, Show more options, and absence of Show in File Explorer; Open with > Choose
   another app logs `open_with`; Edit in Notepad logs `notepad`; Properties/delete/copy/etc.
@@ -122,6 +141,14 @@ right-drag marquee + release context menu, Win11 file context menu + classic she
   `settings` (idle), `settings_checking`, `settings_uptodate`, `settings_available`,
   `settings_downloading` (42% progress + Cancel), `settings_error`, `settings_installed`.
   Selector supports `screen@variant` (e.g. `context_bg@dark-96`, `settings@dark-96`).
+- Inspected 0.1.10 (targeted): `context` light-96 + dark-96 (238 px wide, 24 px rows, 36 px
+  text start, 4 px padding/separator inset, neutral thin chevrons, bold Open, icon-less standard
+  rows), `submenu_light-96` (`Send to >` attached to parent edge, top-aligned with hovered row,
+  previous submenu replaced, soft shadow), `delete_confirm` light/dark-96 (harness-only
+  deterministic confirm model: 500x236 surface, title/close, recycle icon 32 px, item icon
+  48 px, name/type/size, Yes accent outlined left + No right), `details_light-96` and
+  `folder_light-96` (Fluent Copy/Rename/Share toolbar glyphs, type column/details pane read
+  `entry.type_name`).
 - Inspected 0.1.9 (targeted): `context` light-96 + dark-96 (bold Open, text-only rows,
   accent submenu chevrons Open with/Send to, 19-item order including Show more options, soft
   shadow/hairline border), `settings` light-96 + dark-96 (idle), `settings_available`

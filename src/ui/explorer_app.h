@@ -230,7 +230,7 @@ struct Layout {
 
     RECT status_details_toggle{}, status_preview_toggle{};
 
-    RECT dialog_rect{}, dialog_delete{}, dialog_cancel{};
+    RECT dialog_rect{}, dialog_delete{}, dialog_cancel{}, dialog_close{};
 
     // Settings overlay (Win11 Fluent panel rendered in-window like the delete dialog).
     RECT settings_rect{}, settings_card{}, settings_close{}, settings_link{};
@@ -266,6 +266,12 @@ struct Menu {
     int anim_dy = 0;
     bool anim_scale = false;
     POINT anim_origin{};
+    // Submenu geometry/scroll: row index in the parent menu that opened this submenu, vertical
+    // scroll offset (physical px) when the menu is taller than the usable area, and content height.
+    int parent_row = -1;
+    int scroll = 0;
+    int content_h = 0;
+    bool scrollable = false;
 };
 
 // Per-menu metrics derived from EXPLORER_UI_SPEC.md §11 (logical px).
@@ -300,7 +306,7 @@ struct Hit {
         CmdSort, CmdView, CmdMore, CmdPreview,
         NavChevron, NavRow, NavDivider, DetailHeader, Item,
         StatusDetails, StatusPreview,
-        MenuItem, SubMenuItem, DialogDelete, DialogCancel,
+        MenuItem, SubMenuItem, DialogDelete, DialogCancel, DialogClose,
         SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink,
     };
     Kind kind = Kind::None;
@@ -397,6 +403,12 @@ public:
     const std::wstring& notice() const { return notice_; }
     bool notice_is_error() const { return notice_error_; }
     bool dialog_active() const { return confirm_active_; }
+    const std::wstring& dialog_title() const { return confirm_title_; }
+    const std::wstring& dialog_message() const { return confirm_message_; }
+    const std::wstring& dialog_name() const { return confirm_name_; }
+    const std::wstring& dialog_type_line() const { return confirm_type_line_; }
+    const std::wstring& dialog_size_line() const { return confirm_size_line_; }
+    int dialog_focus() const { return dialog_focus_; }  // 0 = Yes, 1 = No
     bool rename_active() const { return rename_active_; }
     bool path_edit_active() const { return path_edit_active_; }
     bool search_focused() const { return search_focus_; }
@@ -524,7 +536,9 @@ private:
     void cancel_rename();
     void request_delete(bool permanent);
     void confirm_delete();
+    void perform_delete(const std::vector<std::wstring>& paths, bool permanent);
     void cancel_dialog();
+    void report_operation_error(const std::wstring& title, const std::wstring& detail);
     void copy_selection(bool cut);
     void paste_clipboard();
     void open_selected();
@@ -578,7 +592,10 @@ private:
     void activate_hit(const Hit& hit, bool ctrl, bool shift, bool double_click);
     void open_menu(MenuKind kind, POINT anchor, bool from_context);
     void open_anchored_menu(MenuKind kind);
-    void open_submenu(MenuKind kind);
+    void open_submenu(MenuKind kind, bool focus_first = false);
+    void open_context_menu_keyboard();
+    void menu_move_focus(int delta);
+    bool menu_activate_hover();
     void close_menus();
     std::vector<MenuItem> build_menu_items(MenuKind kind) const;
     void position_menus();
@@ -654,6 +671,14 @@ private:
     bool confirm_active_ = false;
     std::vector<std::wstring> confirm_paths_;
     bool confirm_permanent_ = false;
+    int dialog_focus_ = 0;  // 0 = Yes (default), 1 = No
+    std::wstring confirm_title_;
+    std::wstring confirm_message_;
+    std::wstring confirm_name_;
+    std::wstring confirm_type_line_;
+    std::wstring confirm_size_line_;
+    core::FileEntry confirm_icon_entry_;
+    bool confirm_has_entry_ = false;
 
     std::vector<std::wstring> clipboard_paths_;
     bool clipboard_cut_ = false;

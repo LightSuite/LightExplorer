@@ -66,6 +66,8 @@ public:
     core::OpResult undo_delete() override;
     core::OpResult copy_items(const std::vector<std::wstring>& paths, const std::wstring& dest_dir,
                               bool move) override;
+    bool platform_handles_delete_confirmation() const override;
+    void show_error_dialog(const std::wstring& title, const std::wstring& message) override;
 
     bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) override;
     bool get_clipboard_files(std::vector<std::wstring>& paths, bool& cut) override;

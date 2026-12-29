@@ -33,14 +33,14 @@ Read `docs/agents/memory.md` first and update it at task close.
 ## Build, tests, and harness
 
 - Fast iteration: `scripts\build.bat skip-tests` (compile only; app + DEV copy + setup).
-- Full gate: `cmd /c scripts\build.bat` -> `TEST_OK 219 checks`, builds
+- Full gate: `cmd /c scripts\build.bat` -> `TEST_OK 236 checks`, builds
   `LightExplorer.exe`, `LightExplorer-DEV.exe`, `LightExplorerSetup.exe`,
   `LightExplorerRender.exe`, prints `BUILD_OK`. MinGW-w64 UCRT64 required.
 - Harness: `build\LightExplorerRender.exe --render build\qa\renders [screen|all]` (default
   light-96 primary screens; `all` = light/dark x 96/144 matrix; extras incl. `home`,
-  `marquee`, `caption_hover`, `settings*`); `--flows build\qa\flows [flow|all]` (nav, menus,
-  tabs, selection, marquee, icons, theme, fileops, context, settings, lightlink -> `ASSERT`,
-  `FLOWS_DONE flows=11 checks=274`). No `--qa` flag.
+  `marquee`, `caption_hover`, `settings*`, `submenu`); `--flows build\qa\flows [flow|all]`
+  (nav, menus, tabs, selection, marquee, icons, theme, fileops, context, delete, settings,
+  lightlink -> `ASSERT`, `FLOWS_DONE flows=12 checks=305`). No `--qa` flag.
 - Real-file DEV fixtures: `python scripts\make-fixtures.py [--out <dir>]` (default
   `build\qa\fixtures`; dev-only, never packaged). Use it + `LightExplorer-DEV.exe --dev
   --path <folder>` for PrintWindow smoke of real icons/thumbnails/previews/toggles.
@@ -61,8 +61,12 @@ Read `docs/agents/memory.md` first and update it at task close.
   rejected; More menu integration rows are disabled. Normal file operations stay available
   because they are the product itself. The harness uses `FakePlatform` and never touches real
   files, registry, clipboard or shell.
-- Delete always confirms in-app and uses the Recycle Bin by default (`IFileOperation`,
-  `FOF_ALLOWUNDO`); Shift+Delete is permanent with its own confirmation text.
+- Delete in production uses native `IFileOperation` UI (`delete_items`: owner window,
+  Recycle Bin default `FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD`, Shift+Delete
+  permanent with `FOF_WANTNUKEWARNING`, no `FOF_NOCONFIRMATION`); Windows shows its own Win11
+  "Delete File/Folder/Multiple Items" dialog. `FakePlatform` keeps the deterministic in-app
+  confirm model (`platform_handles_delete_confirmation() == false`); operation failures go to
+  `Platform::show_error_dialog` (Win32 `TaskDialogIndirect`, Fake logs `error_dialog:`).
 - Shell integration is HKCU-only and reversible: folder/background/drive verb keys and
   `LightExplorer.Open` for the default manager; uninstall restores `none` defaults when
   LightExplorer owned them, and never deletes user settings. Setup is per-user `asInvoker`.
@@ -120,7 +124,7 @@ Read `docs/agents/memory.md` first and update it at task close.
 | Menus (View/Sort/New/More/context) | `open_anchored_menu`, `open_submenu`, `build_menu_items`, `execute_command`, `menu_choose` | `explorer_app.cpp`, `explorer_input.cpp` | `--render view_menu ...`, `--flows menus` |
 | Selection / sorting / grouping / search | `select_arrangement_item`, `move_selection`, `rebuild_items`, `core::arrange_entries`, `update_marquee_selection` | `explorer_app.cpp`, `explorer_input.cpp`, `core/model.cpp` | `--flows selection`, `--flows marquee`, `test_main` |
 | Icons / thumbnails / theme | `ShellIconProvider`, `shell_image::*`, `decode_thumbnail`, `thumb_for`, `load_theme` | `platform/shell_icons.cpp`, `platform/shell_image.cpp`, `platform/win32_platform.cpp`, `ui/theme.*` | `--flows icons`, `--flows theme`, `test_main`, `--render` screens |
-| File operations | `cmd_new_*`, `begin_rename`, `commit_rename`, `request_delete`, `confirm_delete`, `copy_selection`, `paste_clipboard` | `explorer_app.cpp`, `platform/win32_platform.cpp` | `--flows fileops`, `--flows context` |
+| File operations | `cmd_new_*`, `begin_rename`, `commit_rename`, `request_delete`, `perform_delete`, `copy_selection`, `paste_clipboard`, `unique_copy_name` | `explorer_app.cpp`, `core/model.cpp`, `platform/win32_platform.cpp` | `--flows fileops`, `--flows context`, `--flows delete` |
 | DEV identity / walls | `app_identity`, `dev_data_dir_is_isolated`, `Win32Platform::set_as_background`, `set_shell_integration` | `core/model.*`, `platform/win32_platform.cpp`, `main.cpp` | `test_main` |
 | Settings / session | `settings_serialize/parse`, `load_settings`, `save_settings`, `current_settings` | `core/model.*`, `platform/win32_platform.cpp` | `test_main`, `--flows tabs` |
 | Explorer CLI / ON-OFF shortcuts | `parse_explorer_cli_flag`, `run_explorer_integration`, `explorer_start_menu_shortcuts` | `core/explorer_integration.h`, `core/platform.cpp`, `main.cpp`, `setup/setup.cpp` | `test_main` (FakePlatform; never real HKCU) |

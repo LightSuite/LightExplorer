@@ -52,6 +52,8 @@ public:
     core::OpResult undo_delete() override;
     core::OpResult copy_items(const std::vector<std::wstring>& paths, const std::wstring& dest_dir,
                               bool move) override;
+    bool platform_handles_delete_confirmation() const override { return native_delete_confirmation; }
+    void show_error_dialog(const std::wstring& title, const std::wstring& message) override;
 
     bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) override;
     bool get_clipboard_files(std::vector<std::wstring>& paths, bool& cut) override;
@@ -135,6 +137,13 @@ public:
     bool fail_integration = false;
     bool have_settings = false;
     bool invoke_shell_menu = false;  // when true, the fake reports a classic verb was invoked
+    // Deterministic delete-confirmation seam: false keeps the in-app confirm model in the
+    // harness; true makes the app call delete_items directly like the Win32 IFileOperation path.
+    bool native_delete_confirmation = false;
+    bool fail_copy = false;    // copy/move returns a sample OS error (error-dialog coverage)
+    bool fail_delete = false;  // delete returns a sample OS error (error-dialog coverage)
+    bool fail_extract = false;
+    std::vector<std::wstring> error_dialogs;
     // Update seam: calls stay pending until the harness completes them, so every UI state
     // (checking / available / downloading / installing / error) can be driven deterministically.
     std::function<void(core::UpdateCheckResult)> pending_update_check;

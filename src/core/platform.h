@@ -37,6 +37,7 @@ struct ThumbResult {
 
 struct OpResult {
     bool ok = false;
+    bool cancelled = false;  // user dismissed a native shell confirmation/operation
     std::wstring path;
     std::wstring error;
 };
@@ -112,6 +113,11 @@ public:
     virtual OpResult undo_delete() = 0;
     virtual OpResult copy_items(const std::vector<std::wstring>& paths,
                                 const std::wstring& dest_dir, bool move) = 0;
+    // True when delete_items itself shows the native Windows shell delete confirmation
+    // (IFileOperation); false for the deterministic in-app confirmation seam in the harness.
+    virtual bool platform_handles_delete_confirmation() const = 0;
+    // Native Win11-style task dialog for failed file operations (operation name + OS error text).
+    virtual void show_error_dialog(const std::wstring& title, const std::wstring& message) = 0;
 
     virtual bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) = 0;
     virtual bool get_clipboard_files(std::vector<std::wstring>& paths, bool& cut) = 0;

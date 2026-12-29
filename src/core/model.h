@@ -201,6 +201,11 @@ uint64_t selected_bytes(const std::vector<FileEntry>& entries,
 // ---- new item names ----
 std::wstring unique_child_name(const std::vector<std::wstring>& existing, const std::wstring& base,
                                const std::wstring& extension);
+// Explorer collision name for a copy/move: returns source_name when it is free, otherwise
+// "base - Copy.ext", "base - Copy (2).ext", ... (folders and hidden dotfiles without a separate
+// extension keep the whole name as base; case-insensitive; trims base to fit 255 units).
+std::wstring unique_copy_name(const std::vector<std::wstring>& existing,
+                              const std::wstring& source_name, bool is_dir);
 std::wstring default_new_folder_name(const std::vector<std::wstring>& existing);
 std::wstring default_new_text_name(const std::vector<std::wstring>& existing);
 std::wstring default_new_bitmap_name(const std::vector<std::wstring>& existing);

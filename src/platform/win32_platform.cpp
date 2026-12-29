@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cstring>
 #include <cwchar>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <initguid.h>
@@ -14,6 +16,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <commctrl.h>
 #include <knownfolders.h>
 #include <objbase.h>
 #include <shellapi.h>
@@ -52,6 +55,71 @@ std::wstring win_error(DWORD err)
     while (!text.empty() && (text.back() == L'.' || text.back() == L' '))
         text.pop_back();
     return text;
+}
+
+// Human-readable OS/HRESULT error text for native operation failures and task dialogs.
+std::wstring hr_error_text(HRESULT hr)
+{
+    if (hr == E_ABORT || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED))
+        return L"The operation was canceled.";
+    if (HRESULT_FACILITY(hr) == FACILITY_WIN32) {
+        const std::wstring sys = win_error(static_cast<DWORD>(HRESULT_CODE(hr)));
+        if (!sys.empty() && sys.rfind(L"Error ", 0) != 0)
+            return sys;
+    }
+    wchar_t* buffer = nullptr;
+    const DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                                       FORMAT_MESSAGE_IGNORE_INSERTS,
+                                   nullptr, static_cast<DWORD>(hr), 0,
+                                   reinterpret_cast<LPWSTR>(&buffer), 0, nullptr);
+    std::wstring text = (n && buffer) ? std::wstring(buffer, n) : std::wstring();
+    if (buffer)
+        LocalFree(buffer);
+    text = core::trim(text);
+    while (!text.empty() && (text.back() == L'.' || text.back() == L' '))
+        text.pop_back();
+    if (!text.empty())
+        return text;
+    wchar_t hex[32]{};
+    swprintf(hex, 32, L"Error 0x%08X", static_cast<unsigned>(hr));
+    return hex;
+}
+
+// Real shell type names (SHGetFileInfoW, respecting file associations such as .zip ->
+// LightCompressor when installed), cached per extension/<dir> for the worker enumeration.
+std::wstring shell_type_name_cached(const std::wstring& path, const std::wstring& name, bool is_dir)
+{
+    const std::wstring key = is_dir ? std::wstring(L"<dir>") : core::extension_lower(name);
+    static std::mutex mu;
+    static std::unordered_map<std::wstring, std::wstring> cache;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        const auto it = cache.find(key);
+        if (it != cache.end() && !it->second.empty())
+            return it->second;
+    }
+    std::wstring type;
+    SHFILEINFOW sfi{};
+    // Existing paths first (no forced attributes) so per-file shell types are honored.
+    if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_TYPENAME) && sfi.szTypeName[0]) {
+        type = sfi.szTypeName;
+    } else {
+        // Virtual/unknown paths fall back to extension-based shell association.
+        const std::wstring probe = is_dir ? std::wstring(L"folder")
+                                          : (name.empty() ? std::wstring(L"file") : name);
+        const DWORD attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+        SHFILEINFOW virt{};
+        if (SHGetFileInfoW(probe.c_str(), attrs, &virt, sizeof(virt),
+                           SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) &&
+            virt.szTypeName[0])
+            type = virt.szTypeName;
+    }
+    if (type.empty())
+        type = core::type_name_for(name, is_dir);
+    std::lock_guard<std::mutex> lock(mu);
+    if (cache.size() < 512)
+        cache.emplace(key, type);
+    return type;
 }
 
 std::wstring shell_known_folder(REFKNOWNFOLDERID id)
@@ -240,7 +308,7 @@ std::vector<core::FileEntry> enumerate_impl(const std::wstring& path, bool show_
         e.ctime = (static_cast<uint64_t>(fd.ftCreationTime.dwHighDateTime) << 32) | fd.ftCreationTime.dwLowDateTime;
         e.is_image = !e.is_dir && core::is_image_file(e.name);
         e.is_text = !e.is_dir && core::is_text_file(e.name);
-        e.type_name = core::type_name_for(e.name, e.is_dir);
+        e.type_name = shell_type_name_cached(e.path, e.name, e.is_dir);
         entries.push_back(std::move(e));
     } while (FindNextFileW(handle, &fd));
     FindClose(handle);
@@ -387,16 +455,34 @@ bool decode_thumbnail(const std::wstring& path, int px, core::CancelToken* cance
     return ok;
 }
 
-HRESULT delete_with_ifileop(const std::vector<std::wstring>& paths, bool permanent)
+#ifndef FOF_WANTNUKEWARNING
+#define FOF_WANTNUKEWARNING 0x00004000
+#endif
+#ifndef FOFX_RECYCLEONDELETE
+#define FOFX_RECYCLEONDELETE 0x00080000
+#endif
+#ifndef FOFX_ADDUNDORECORD
+#define FOFX_ADDUNDORECORD 0x20000000
+#endif
+
+// Native Windows delete: no FOF_NOCONFIRMATION, so IFileOperation shows its own Win11
+// "Delete File / Folder / Multiple Items" dialog (recycle by default, permanent warning when
+// FOF_ALLOWUNDO is absent). The owner window parents the modal shell dialog. Aborted maps to
+// E_ABORT so the caller treats cancel as a non-error.
+HRESULT delete_with_ifileop(const std::vector<std::wstring>& paths, bool permanent, void* owner,
+                            bool& aborted_out)
 {
+    aborted_out = false;
     IFileOperation* op = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_IFileOperation,
                                   reinterpret_cast<void**>(&op));
     if (FAILED(hr) || !op)
         return FAILED(hr) ? hr : E_FAIL;
-    DWORD flags = FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI;
+    if (owner)
+        op->SetOwnerWindow(static_cast<HWND>(owner));
+    DWORD flags = FOF_WANTNUKEWARNING | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI;
     if (!permanent)
-        flags |= FOF_ALLOWUNDO;
+        flags |= FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD;
     op->SetOperationFlags(flags);
     for (const auto& path : paths) {
         IShellItem* item = nullptr;
@@ -411,34 +497,90 @@ HRESULT delete_with_ifileop(const std::vector<std::wstring>& paths, bool permane
         hr = op->PerformOperations();
         if (SUCCEEDED(hr)) {
             BOOL aborted = FALSE;
-            if (SUCCEEDED(op->GetAnyOperationsAborted(&aborted)) && aborted)
+            if (SUCCEEDED(op->GetAnyOperationsAborted(&aborted)) && aborted) {
+                aborted_out = true;
                 hr = E_ABORT;
+            }
         }
     }
     release_com(op);
     return hr;
 }
 
+// Lists direct child names (files and folders) of `dir` for case-insensitive collision checks.
+HRESULT list_child_names(const std::wstring& dir, std::vector<std::wstring>& names)
+{
+    names.clear();
+    std::wstring pattern = dir;
+    if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/')
+        pattern.push_back(L'\\');
+    pattern.push_back(L'*');
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW(pattern.c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES) ? S_OK : HRESULT_FROM_WIN32(err);
+    }
+    do {
+        if (wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0)
+            names.emplace_back(fd.cFileName);
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    return S_OK;
+}
+
+bool path_exists_any(const std::wstring& path)
+{
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Copies/moves items with IFileOperation without ever overwriting: same-folder copies get the
+// Explorer collision name ("name - Copy.ext", "name - Copy (2).ext", "Folder - Copy"), items
+// pasted into a folder that already has the same name are renamed the same way, and a
+// same-folder cut is a no-op. Planned destinations are verified after PerformOperations so a
+// silent shell failure never reports success.
 HRESULT transfer_with_ifileop(const std::vector<std::wstring>& paths, const std::wstring& dest_dir, bool move)
 {
+    std::vector<std::wstring> existing;
+    HRESULT hr = list_child_names(dest_dir, existing);
+    if (FAILED(hr))
+        return hr;
     IFileOperation* op = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_IFileOperation,
-                                  reinterpret_cast<void**>(&op));
+    hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_IFileOperation,
+                          reinterpret_cast<void**>(&op));
     if (FAILED(hr) || !op)
         return FAILED(hr) ? hr : E_FAIL;
     op->SetOperationFlags(FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI);
     IShellItem* dest = nullptr;
     hr = SHCreateItemFromParsingName(dest_dir.c_str(), nullptr, IID_IShellItem, reinterpret_cast<void**>(&dest));
+    std::vector<std::wstring> expected;
     if (SUCCEEDED(hr) && dest) {
+        const std::wstring dest_norm = core::normalize_path_lexical(dest_dir);
         for (const auto& path : paths) {
+            const std::wstring source_norm = core::normalize_path_lexical(path);
+            const std::wstring parent_norm = core::normalize_path_lexical(core::parent_path(path));
+            const bool same_folder = core::iequals(parent_norm, dest_norm);
+            if (same_folder && move)
+                continue;  // Cutting and pasting inside the same folder is a no-op.
+            std::wstring source_name = core::file_name(path);
+            if (source_name.empty())
+                source_name = core::file_name(source_norm);
+            const DWORD attrs = GetFileAttributesW(path.c_str());
+            const bool is_dir = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            const std::wstring target_name = core::unique_copy_name(existing, source_name, is_dir);
+            const std::wstring expected_path = core::join_path(dest_dir, target_name);
             IShellItem* item = nullptr;
             hr = SHCreateItemFromParsingName(path.c_str(), nullptr, IID_IShellItem, reinterpret_cast<void**>(&item));
             if (SUCCEEDED(hr) && item) {
-                hr = move ? op->MoveItem(item, dest, nullptr, nullptr) : op->CopyItem(item, dest, nullptr, nullptr);
+                const wchar_t* new_name = core::iequals(target_name, source_name) ? nullptr : target_name.c_str();
+                hr = move ? op->MoveItem(item, dest, new_name, nullptr)
+                          : op->CopyItem(item, dest, new_name, nullptr);
             }
             release_com(item);
             if (FAILED(hr))
                 break;
+            existing.push_back(target_name);
+            expected.push_back(expected_path);
         }
     }
     release_com(dest);
@@ -451,6 +593,12 @@ HRESULT transfer_with_ifileop(const std::vector<std::wstring>& paths, const std:
         }
     }
     release_com(op);
+    if (SUCCEEDED(hr)) {
+        for (const auto& path : expected) {
+            if (!path_exists_any(path))
+                return E_FAIL;
+        }
+    }
     return hr;
 }
 
@@ -911,9 +1059,11 @@ core::OpResult Win32Platform::delete_items(const std::vector<std::wstring>& path
         r.ok = true;
         return r;
     }
-    HRESULT hr = delete_with_ifileop(paths, permanent);
-    if (FAILED(hr)) {
-        // Fallback for shells where IFileOperation is unavailable.
+    bool aborted = false;
+    HRESULT hr = delete_with_ifileop(paths, permanent, owner_, aborted);
+    if (FAILED(hr) && hr != E_ABORT && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        // Fallback for shells where IFileOperation is unavailable (still shows the native
+        // delete confirmation: no FOF_NOCONFIRMATION).
         std::wstring from;
         for (const auto& p : paths) {
             from += p;
@@ -922,13 +1072,31 @@ core::OpResult Win32Platform::delete_items(const std::vector<std::wstring>& path
         from.push_back(L'\0');
         SHFILEOPSTRUCTW op{};
         op.wFunc = FO_DELETE;
+        op.hwnd = static_cast<HWND>(owner_);
         op.pFrom = from.c_str();
-        op.fFlags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | (permanent ? 0 : FOF_ALLOWUNDO);
+        op.fFlags = FOF_WANTNUKEWARNING | FOF_NOCONFIRMMKDIR | (permanent ? 0 : FOF_ALLOWUNDO);
         const int rc = SHFileOperationW(&op);
-        if (rc != 0 || op.fAnyOperationsAborted) {
-            r.error = L"The operation could not be completed.";
+        aborted = op.fAnyOperationsAborted || rc == 0x71;  // DE_OPERATION_ABORTED
+        if (rc != 0 && !aborted) {
+            r.error = hr_error_text(HRESULT_FROM_WIN32(rc));
             return r;
         }
+        if (aborted) {
+            r.ok = false;
+            r.cancelled = true;
+            r.error = L"The operation was canceled.";
+            return r;
+        }
+    }
+    if (hr == E_ABORT || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) || aborted) {
+        r.ok = false;
+        r.cancelled = true;
+        r.error = L"The operation was canceled.";
+        return r;
+    }
+    if (FAILED(hr)) {
+        r.error = hr_error_text(hr);
+        return r;
     }
     r.ok = true;
     if (permanent) {
@@ -1084,12 +1252,34 @@ core::OpResult Win32Platform::copy_items(const std::vector<std::wstring>& paths,
     }
     const HRESULT hr = transfer_with_ifileop(paths, dest_dir, move);
     if (FAILED(hr)) {
-        r.error = L"The operation could not be completed.";
+        r.error = hr_error_text(hr);
         return r;
     }
     r.ok = true;
     r.path = dest_dir;
     return r;
+}
+
+bool Win32Platform::platform_handles_delete_confirmation() const
+{
+    return true;
+}
+
+void Win32Platform::show_error_dialog(const std::wstring& title, const std::wstring& message)
+{
+    TASKDIALOGCONFIG cfg{};
+    cfg.cbSize = sizeof(cfg);
+    cfg.hwndParent = static_cast<HWND>(owner_);
+    cfg.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    cfg.pszWindowTitle = LIGHTEXPLORER_APP_NAME;
+    cfg.pszMainIcon = TD_ERROR_ICON;
+    cfg.pszMainInstruction = title.c_str();
+    cfg.pszContent = message.c_str();
+    TASKDIALOG_BUTTON ok{ IDOK, L"OK" };
+    cfg.pButtons = &ok;
+    cfg.cButtons = 1;
+    cfg.nDefaultButton = IDOK;
+    TaskDialogIndirect(&cfg, nullptr, nullptr, nullptr);
 }
 
 bool Win32Platform::set_clipboard_files(const std::vector<std::wstring>& paths, bool cut)

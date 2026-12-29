@@ -572,6 +572,34 @@ void draw_icon(Canvas& c, IconId id, int x, int y, int size, COLORREF color, COL
         a.tri_right(9.8f, 8.8f, 6.2f, 2.0f, blend_color(accent, RGB(255, 255, 255), 0.35));
         break;
     }
+    case IconId::DialogRecycle:
+        // Win11 task-dialog Recycle Bin: accent bin body with a lid, handle and three slots.
+        a.ln(2.4f, 4.6f, 13.6f, 4.6f, 1.5f, accent);
+        a.ln(6.0f, 4.6f, 6.6f, 2.6f, 1.4f, accent);
+        a.ln(6.6f, 2.6f, 9.4f, 2.6f, 1.4f, accent);
+        a.ln(9.4f, 2.6f, 10.0f, 4.6f, 1.4f, accent);
+        a.ln(3.7f, 5.4f, 4.8f, 13.8f, 1.7f, accent);
+        a.ln(4.8f, 13.8f, 11.2f, 13.8f, 1.7f, accent);
+        a.ln(11.2f, 13.8f, 12.3f, 5.4f, 1.7f, accent);
+        a.ln(6.4f, 7.4f, 6.8f, 11.8f, 1.2f, color);
+        a.ln(9.6f, 7.4f, 9.2f, 11.8f, 1.2f, color);
+        break;
+    case IconId::DialogWarning: {
+        // Win11 permanent-delete warning triangle (amber with a dark exclamation mark).
+        const COLORREF amber = RGB(232, 178, 48);
+        const int cx = a.X(8.0f);
+        const int y_top = a.Y(2.2f);
+        const int y_bot = a.Y(14.2f);
+        for (int yy = y_top; yy < y_bot; ++yy) {
+            const float t = static_cast<float>(yy - y_top) / std::max(1, y_bot - y_top);
+            const int half = std::max(1, static_cast<int>(std::lround((0.6f + 6.6f * t) * a.s / 16.0f)));
+            c.fill_rect(cx - half, yy, cx + half + 1, yy + 1, amber);
+        }
+        const COLORREF mark = RGB(58, 42, 12);
+        a.ln(8.0f, 6.3f, 8.0f, 10.2f, 1.7f, mark);
+        a.disc(8.0f, 12.1f, 0.95f, mark);
+        break;
+    }
     case IconId::ContextNewFolder:
         manila_folder(a, 2.0f, 3.4f, 12.4f, 12.2f);
         a.disc(11.6f, 11.6f, 3.6f, accent);
