@@ -189,12 +189,13 @@ if (Test-NeedsLink $setupExe ($setupObjs + @($setupRes) + $coreObjs)) {
     Assert-StaticRuntime $setupExe
 }
 
+$uiWithoutHost = @()
+for ($i = 0; $i -lt $uiSources.Count; $i++) {
+    if ($uiSources[$i] -ne 'src\ui\main_window.cpp') { $uiWithoutHost += $uiObjs[$i] }
+}
+
 # ---- 6. Windowless render/flow harness (fake platform + real UI code) ----
 if (-not $SkipTests) {
-    $uiWithoutHost = @()
-    for ($i = 0; $i -lt $uiSources.Count; $i++) {
-        if ($uiSources[$i] -ne 'src\ui\main_window.cpp') { $uiWithoutHost += $uiObjs[$i] }
-    }
     $renderObjs = Build-Objects @('src\tests\render_main.cpp') 'render_main'
     $renderExe = Join-Path $Build 'LightExplorerRender.exe'
     $renderInputs = @($renderObjs) + @($fakeObjs) + @($coreObjs) + @($uiWithoutHost)
@@ -204,6 +205,17 @@ if (-not $SkipTests) {
         if ($LASTEXITCODE -ne 0) { throw 'render link failed' }
         Assert-StaticRuntime $renderExe
     }
+}
+
+# ---- 7. Windowless micro benchmark harness (real platform + fixture tree; built in all modes) ----
+$benchObjs = Build-Objects @('src\tests\bench_main.cpp') 'bench_main'
+$benchExe = Join-Path $Build 'LightExplorerBench.exe'
+$benchInputs = @($benchObjs) + @($coreObjs) + @($platformObjs) + @($uiWithoutHost)
+if (Test-NeedsLink $benchExe ($benchInputs + @($res))) {
+    Write-Host '  LINK build\LightExplorerBench.exe'
+    & g++ -std=c++17 -O2 -municode -static "-specs=$specs" @benchInputs $res -o $benchExe @libs
+    if ($LASTEXITCODE -ne 0) { throw 'bench link failed' }
+    Assert-StaticRuntime $benchExe
 }
 
 Write-Host 'BUILD_OK'

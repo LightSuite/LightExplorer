@@ -23,6 +23,7 @@ struct EnumResult {
     std::vector<FileEntry> entries;
     std::wstring error;
     bool cancelled = false;
+    bool partial = false;  // progressive batch (more results follow for the same generation)
 };
 
 struct ThumbResult {
