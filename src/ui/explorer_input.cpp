@@ -413,6 +413,7 @@ void ExplorerApp::mouse_move(int x, int y)
                             pending_submenu_row_ = h.index;
                             pending_submenu_level_ = level;
                             pending_submenu_since_ = now;
+                            pending_submenu_delay_ms_ = menu_hover_delay_ms();
                         }
                     }
                 } else {

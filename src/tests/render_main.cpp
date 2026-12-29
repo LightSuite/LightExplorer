@@ -1030,7 +1030,7 @@ void flow_menus(FlowReport& r)
         app.mouse_move(cx(sr), cy(sr));
     }
     r.check("show_submenu_hover_delay", app.menus().size() == 1 && app.menu_animating());
-    clock_ms += 301;
+    clock_ms += 501;
     app.animation_tick();
     r.check("show_submenu_hover", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::ShowSub);
     r.check("submenu_animates_from_parent", app.menus().size() == 2 && app.menus()[1].animating &&
@@ -1145,7 +1145,7 @@ void flow_menus(FlowReport& r)
     r.check("more_menu_open", more_ok);
     if (!app.menus().empty())
         app.mouse_move(cx(app.menus()[0].items[9].rect), cy(app.menus()[0].items[9].rect));
-    clock_ms += 301;
+    clock_ms += 501;
     app.animation_tick();
     r.check("more_options_submenu", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::MoreOptions &&
                                         app.menus()[1].items.size() == 5);
@@ -1155,7 +1155,7 @@ void flow_menus(FlowReport& r)
     click_rect(app, app.layout().btn_more);
     if (!app.menus().empty())
         app.mouse_move(cx(app.menus()[0].items[9].rect), cy(app.menus()[0].items[9].rect));
-    clock_ms += 301;
+    clock_ms += 501;
     app.animation_tick();
     const MenuItem* verb = app.menus().size() == 2
                                ? menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu")

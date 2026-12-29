@@ -549,6 +549,7 @@ private:
     void close_columns_dialog();
     void apply_columns_dialog();
     uint64_t menu_clock_now() const;
+    uint64_t menu_hover_delay_ms() const;
     double menu_open_progress(const Menu& menu) const;
     void draw_menu(Canvas& c, const Menu& menu, int level);
     void draw_menu_content(Canvas& c, const Menu& menu, int level);
@@ -711,6 +712,7 @@ private:
     int pending_submenu_row_ = -1;
     int pending_submenu_level_ = -1;
     uint64_t pending_submenu_since_ = 0;
+    uint64_t pending_submenu_delay_ms_ = 400;
 
     bool path_edit_active_ = false;
     std::wstring path_edit_text_;

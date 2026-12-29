@@ -1539,8 +1539,15 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, int level)
             ((level == 0 && hover_.kind == Hit::Kind::MenuItem) ||
              (level > 0 && hover_.kind == Hit::Kind::SubMenuItem && hover_.level == level)) &&
             hover_.index == static_cast<int>(i);
-        // The parent row that owns the open submenu stays highlighted while the submenu is up.
-        const bool parent_active = menus_.size() > static_cast<size_t>(level + 1) &&
+        // The parent row that owns the open submenu stays highlighted while the pointer is in
+        // the submenu or still on that row; hovering another row of this same menu takes over
+        // immediately (no double highlight while the submenu-open delay counts down).
+        const bool hover_other_row_here =
+            (level == 0 && hover_.kind == Hit::Kind::MenuItem && hover_.index != static_cast<int>(i)) ||
+            (level > 0 && hover_.kind == Hit::Kind::SubMenuItem && hover_.level == level &&
+             hover_.index != static_cast<int>(i));
+        const bool parent_active = !hover_other_row_here &&
+                                   menus_.size() > static_cast<size_t>(level + 1) &&
                                    menus_[static_cast<size_t>(level + 1)].parent_row == static_cast<int>(i);
         const bool hovered = it.enabled && (current || parent_active);
         const int hy = S(st.row_h >= 30 ? 3 : 0);

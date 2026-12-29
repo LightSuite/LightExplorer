@@ -155,8 +155,13 @@ uint64_t ExplorerApp::menu_clock_now() const
     return animation_clock_ ? animation_clock_() : static_cast<uint64_t>(GetTickCount64());
 }
 
-namespace {
-constexpr uint64_t kSubmenuHoverDelayMs = 300;
+uint64_t ExplorerApp::menu_hover_delay_ms() const
+{
+    // Windows standard submenu dwell: SPI_GETMENUSHOWDELAY (MenuShowDelay, default 400 ms).
+    UINT ms = 400;
+    if (!SystemParametersInfoW(SPI_GETMENUSHOWDELAY, 0, &ms, 0) || ms < 100 || ms > 2000)
+        ms = 400;
+    return ms;
 }
 
 double ExplorerApp::menu_open_progress(const Menu& menu) const
@@ -187,7 +192,7 @@ void ExplorerApp::animation_tick()
     if (pending_submenu_kind_ != MenuKind::None) {
         const uint64_t now = menu_clock_now();
         if (now >= pending_submenu_since_ &&
-            now - pending_submenu_since_ >= kSubmenuHoverDelayMs) {
+            now - pending_submenu_since_ >= pending_submenu_delay_ms_) {
             const MenuKind kind = pending_submenu_kind_;
             const int row = pending_submenu_row_;
             const int level = pending_submenu_level_;
