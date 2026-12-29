@@ -237,7 +237,7 @@ struct Layout {
     std::vector<RECT> tab_close_rects;
 
     RECT nav_row{}, back{}, forward{}, up{}, refresh{};
-    RECT address{}, search{}, search_clear{}, address_icon{};
+    RECT address{}, search{}, search_clear{}, search_go{}, address_icon{};
     std::vector<Crumb> crumbs;
 
     RECT command_bar{}, btn_new{}, btn_cut{}, btn_copy{}, btn_paste{}, btn_rename{}, btn_share{},
@@ -368,7 +368,7 @@ struct MenuStyle {
 struct Hit {
     enum class Kind {
         None,
-        Back, Forward, Up, Refresh, Address, Crumb, Search, SearchClear,
+        Back, Forward, Up, Refresh, Address, Crumb, Search, SearchClear, SearchGo,
         Tab, TabClose, NewTab, CaptionMin, CaptionMax, CaptionClose,
         CmdNew, CmdCut, CmdCopy, CmdPaste, CmdRename, CmdShare, CmdDelete,
         CmdSetBg, CmdRotateLeft, CmdRotateRight, CmdExtractAll,

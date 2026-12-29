@@ -152,6 +152,8 @@ Hit ExplorerApp::hit_test(int x, int y) const
     if (pt_in(layout_.forward, x, y)) return Hit{ Hit::Kind::Forward, -1 };
     if (pt_in(layout_.up, x, y)) return Hit{ Hit::Kind::Up, -1 };
     if (pt_in(layout_.refresh, x, y)) return Hit{ Hit::Kind::Refresh, -1 };
+    if (!path_edit_active_ && pt_in(layout_.search_go, x, y))
+        return Hit{ Hit::Kind::SearchGo, -1 };
     if (!path_edit_active_ && !tab().search.empty() && pt_in(layout_.search_clear, x, y))
         return Hit{ Hit::Kind::SearchClear, -1 };
     if (pt_in(layout_.search, x, y)) return Hit{ Hit::Kind::Search, -1 };
@@ -1126,6 +1128,12 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
             cancel_path_edit();
         return true;
     }
+    if (search_focus_ && vk == VK_RETURN) {
+        apply_search_change();
+        reset_caret_clock();
+        invalidate();
+        return true;
+    }
     if (search_focus_ && vk == VK_ESCAPE) {
         end_search_focus(true);
         return true;
@@ -1290,16 +1298,18 @@ void ExplorerApp::char_input(wchar_t ch)
     }
     if (search_focus_ && !tabs_.empty()) {
         TabState& t = tab();
+        // Non-aggressive search: typing edits the query only; pressing Enter or clicking the
+        // magnifier commits the search. Clearing to empty restores the folder immediately.
         if (ch == L'\b') {
             if (t.search.empty())
                 return;
             t.search.pop_back();
             t.scroll_y = 0;
-            apply_search_change();
+            if (t.search.empty())
+                apply_search_change();
         } else if (ch >= 32 && ch != 127) {
             t.search.push_back(ch);
             t.scroll_y = 0;
-            apply_search_change();
         }
         reset_caret_clock();
         invalidate();
@@ -1368,6 +1378,14 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
         return;
     case Hit::Kind::Search:
         begin_search();
+        return;
+    case Hit::Kind::SearchGo:
+        if (tabs_.empty())
+            return;
+        search_focus_ = true;
+        reset_caret_clock();
+        apply_search_change();
+        invalidate();
         return;
     case Hit::Kind::SearchClear:
         t.search.clear();

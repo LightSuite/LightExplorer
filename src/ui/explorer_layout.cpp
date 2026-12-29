@@ -222,8 +222,10 @@ void ExplorerApp::relayout_nav_row()
         search_w = std::max(S(100), room);
     layout_.search = { right - search_w, top, right, bottom };
     layout_.address = { addr_left, top, layout_.search.left - S(kAddrSearchGap), bottom };
-    layout_.search_clear = { layout_.search.right - S(30), layout_.search.top + S(2),
-                             layout_.search.right - S(2), layout_.search.bottom - S(2) };
+    layout_.search_go = { layout_.search.right - S(30), layout_.search.top + S(2),
+                          layout_.search.right - S(2), layout_.search.bottom - S(2) };
+    layout_.search_clear = { layout_.search.right - S(58), layout_.search.top + S(2),
+                             layout_.search.right - S(30), layout_.search.bottom - S(2) };
     layout_.address_icon = { layout_.address.left + S(12), layout_.address.top + S(8),
                              layout_.address.left + S(28), layout_.address.top + S(24) };
     layout_.nav_row = { 0, S(kTabStripH), client_w_, S(kTabStripH + kNavRowH) };

@@ -2,6 +2,8 @@
 
 Format: `date | intent | summary | commit`
 
+- 2026-12-29 | v0.1.21 non-aggressive search + privacy audit + release | Search commits only on Enter or magnifier click (typing edits query locally; clear restores folder; Enter/magnifier commit; search_go hit rect and clear moved left; tests updated; tests 253, flows 16/436); privacy audit of tracked code found no PC-specific paths/usernames/machine names/secrets (only neutral fixtures and public publisher/docs text; F:\ example genericized earlier). Release v0.1.21 packaged/pushed. | pending
+
 - 2026-12-29 | v0.1.20 taskbar visibility option + native Open in Windows Explorer | Options submenu toggle "Show LightExplorer in taskbar" (persisted settings.show_in_taskbar default true; ITaskbarList DeleteTab/AddTab live, applied at startup; picker unaffected); "Open in Windows Explorer" now launches real %WINDIR%\explorer.exe via CreateProcessW with path or /select, bypassing App Paths/HKCU default manager overrides. | pending
 
 - 2026-12-29 | v0.1.19 installer taskbar shortcut option | Setup adds "Replace Explorer taskbar shortcut (unpin Explorer, pin LightExplorer)" checkbox default ON (CLI --taskbar/--no-taskbar); best-effort shell taskbarunpin/taskbarpin verbs on explorer.exe + installed exe/shortcut, manual fallback note in Done if Windows refuses; uninstall attempts unpin LightExplorer + repin Explorer; setup UI 560x472. | pending

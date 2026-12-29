@@ -969,12 +969,15 @@ void flow_nav(FlowReport& r)
     app.key_down('F', true, false, false);
     r.check("search_focus", app.search_focused());
     type_text(app, L"be");
+    r.check("search_not_live", app.tab().entries.size() == 6 && app.tab().search == L"be");
+    app.key_down(VK_RETURN, false, false, false);
     r.check("search_filters", app.tab().arrangement.items.size() == 1 &&
                                   app.tab().entries[0].name == L"Beach.jpg");
     app.key_down(VK_ESCAPE, false, false, false);
     r.check("search_escape_clears", app.tab().search.empty() && app.tab().entries.size() == 6);
     app.key_down('F', true, false, false);
     type_text(app, L"zz");
+    app.key_down(VK_RETURN, false, false, false);
     r.check("search_no_match", app.tab().arrangement.items.empty());
     click_rect(app, app.layout().search_clear);
     r.check("search_clear_button", app.tab().search.empty() && app.tab().entries.size() == 6 &&
@@ -3851,10 +3854,15 @@ void flow_search(FlowReport& r)
     ExplorerApp& app = *f.app;
     const std::wstring home = L"C:\\Users\\Alex";
 
-    // Recursive search from home finds nested Projects\notes.txt, not just top-level entries.
+    // Recursive search from home finds nested Projects\notes.txt; typing alone does not search.
     app.navigate(home);
     app.key_down('F', true, false, false);
+    const int req0 = fake.search_requests;
+    const int cancels0 = fake.search_cancels;
     type_text(app, L"notes");
+    r.check("search_typing_not_live", fake.search_requests == req0 && app.tab().search_results.empty() &&
+                                           app.tab().search == L"notes");
+    app.key_down(VK_RETURN, false, false, false);
     bool found_nested = false;
     for (const auto& e : app.tab().entries)
         if (core::iequals(e.path, home + L"\\Projects\\notes.txt"))
@@ -3862,22 +3870,25 @@ void flow_search(FlowReport& r)
     r.check("search_query_state", app.search_focused() && app.tab().search == L"notes" &&
                                       !app.tab().search_loading && app.tab().search_results.size() >= 1);
     r.check("search_recursive_nested_hit", found_nested && find_arr_index_by_path(app, home + L"\\Projects\\notes.txt") >= 0);
-    r.check("search_matches_actual_name", fake.search_queries.back() == L"notes" && fake.search_requests == 5);
+    r.check("search_matches_actual_name", fake.search_queries.back() == L"notes" &&
+                                              fake.search_requests == req0 + 1);
     // Escape clears and restores the folder view without re-enumerating (Fake still holds entries).
     app.key_down(VK_ESCAPE, false, false, false);
     r.check("search_escape_restores_folder", app.tab().search.empty() && !app.tab().search_active &&
                                                  find_arr_index(app, L"Documents") >= 0 &&
-                                                 fake.search_cancels >= 2);
+                                                 fake.search_cancels > cancels0);
 
-    // Query change per keystroke cancels the previous token and requests a new generation.
+    // Query changes stay local until Enter or magnifier click.
     app.navigate(home + L"\\Documents");
     app.key_down('F', true, false, false);
     const int req_before = fake.search_requests;
-    const int cancel_before = fake.search_cancels;
     type_text(app, L"wel");
-    r.check("search_per_keystroke_cancel", fake.search_requests == req_before + 3 &&
-                                               fake.search_cancels >= cancel_before + 2 &&
-                                               app.tab().entries.size() == 1 && app.tab().entries[0].name == L"Welcome.txt");
+    r.check("search_no_live_requests", fake.search_requests == req_before &&
+                                           app.tab().entries.size() == 5);
+    click_rect(app, app.layout().search_go);
+    r.check("search_magnifier_click", fake.search_requests == req_before + 1 &&
+                                          app.tab().entries.size() == 1 &&
+                                          app.tab().entries[0].name == L"Welcome.txt");
     // Clear button restores the folder contents.
     click_rect(app, app.layout().search_clear);
     r.check("search_clear_restores_items", app.tab().search.empty() && app.tab().entries.size() == 5 &&
@@ -3887,6 +3898,7 @@ void flow_search(FlowReport& r)
     app.navigate(home + L"\\Documents");
     app.key_down('F', true, false, false);
     type_text(app, L".md");
+    app.key_down(VK_RETURN, false, false, false);
     r.check("search_extension_match", app.tab().entries.size() == 1 && app.tab().entries[0].name == L"Project Plan.md");
 }
 

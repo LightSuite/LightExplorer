@@ -487,17 +487,14 @@ void ExplorerApp::paint_nav_row(Canvas& c)
     const RECT sr = layout_.search;
     const int text_l = sr.left + S(12);
     const bool has_query = !t.search.empty();
-    const int text_r = has_query ? layout_.search_clear.left - S(2) : sr.right - S(30);
+    const RECT go = layout_.search_go;
+    const int text_r = has_query ? layout_.search_clear.left - S(2) : go.left - S(4);
     if (!has_query) {
         const std::wstring placeholder = L"Search " + folder_title();
         c.text(fonts_.breadcrumb, placeholder, RECT{ text_l, sr.top, text_r, sr.bottom },
                DT_LEFT | DT_END_ELLIPSIS, theme_.search_placeholder);
         if (search_focus_ && caret_visible())
             c.fill_rect(text_l, sr.top + S(7), text_l + std::max(1, S(1)), sr.bottom - S(9), theme_.text);
-        const int ms = S(16);
-        const int mx = sr.right - S(28);
-        const RECT mr{ mx, cy - ms / 2, mx + ms, cy + ms / 2 };
-        draw_glyph(c, fonts_.glyph, glyph::Search, mr, theme_.breadcrumb_chevron);
     } else {
         c.text(fonts_.breadcrumb, t.search, RECT{ text_l, sr.top, text_r, sr.bottom },
                DT_LEFT | DT_END_ELLIPSIS, theme_.text);
@@ -507,6 +504,15 @@ void ExplorerApp::paint_nav_row(Canvas& c)
             if (caret_visible())
                 c.fill_rect(caret_x, sr.top + S(7), caret_x + std::max(1, S(1)), sr.bottom - S(9), theme_.text);
         }
+    }
+    // Magnifier button (always available): commits the search.
+    if (hover_.kind == Hit::Kind::SearchGo)
+        c.round_fill(go.left + S(2), go.top + S(2), go.right - S(2), go.bottom - S(2), S(4), theme_.cmd_hover);
+    const int ms = S(16);
+    const RECT mr{ (go.left + go.right) / 2 - ms / 2, cy - ms / 2, (go.left + go.right) / 2 + ms / 2,
+                   cy + ms / 2 };
+    draw_glyph(c, fonts_.glyph, glyph::Search, mr, theme_.breadcrumb_chevron);
+    if (has_query) {
         const RECT clr = layout_.search_clear;
         if (hover_.kind == Hit::Kind::SearchClear)
             c.round_fill(clr.left + S(2), clr.top + S(2), clr.right - S(2), clr.bottom - S(2), S(4), theme_.cmd_hover);

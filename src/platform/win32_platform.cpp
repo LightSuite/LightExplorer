@@ -664,16 +664,6 @@ bool reg_get_dword(HKEY root, const wchar_t* subkey, const wchar_t* name, DWORD&
     return true;
 }
 
-bool reg_delete_default(HKEY root, const wchar_t* subkey)
-{
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(root, subkey, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
-        return true;
-    const LONG r = RegDeleteValueW(key, nullptr);
-    RegCloseKey(key);
-    return r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND;
-}
-
 bool reg_set_string(HKEY root, const wchar_t* subkey, const wchar_t* name, const wchar_t* value)
 {
     HKEY key = nullptr;
@@ -748,7 +738,6 @@ const wchar_t* kDriveVerbKey = L"Software\\Classes\\Drive\\shell\\LightExplorer"
 // CLSID handler; an explicit "Open in File Explorer" verb keeps Explorer one click away.
 const wchar_t* kClassesDirShellKey = L"Software\\Classes\\Directory\\shell";
 const wchar_t* kClassesDriveShellKey = L"Software\\Classes\\Drive\\shell";
-const wchar_t* kClassesFolderShellKey = L"Software\\Classes\\Folder\\shell";
 const wchar_t* kThisPcClsidKey =
     L"Software\\Classes\\CLSID\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 const wchar_t* kUserFilesClsidKey =
@@ -758,7 +747,6 @@ const wchar_t* kAppPathsExplorerKey =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\explorer.exe";
 const wchar_t* kWinEHomeClsidKey =
     L"Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
-const wchar_t* kExplorerOpenDelegate = L"{11dbb47c-a525-400b-9e80-a54615a090c0}";
 
 }  // namespace
 
