@@ -3137,6 +3137,7 @@ void ExplorerApp::execute_command(Command command, int data)
     }
     case Command::MoreShowInTaskbar:
         show_in_taskbar_ = !show_in_taskbar_;
+        platform_.save_settings(current_settings());
         if (on_taskbar_visibility_)
             on_taskbar_visibility_(show_in_taskbar_);
         set_notice(show_in_taskbar_ ? L"LightExplorer is shown in the taskbar."
