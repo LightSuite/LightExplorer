@@ -403,7 +403,10 @@ void ExplorerApp::mouse_move(int x, int y)
                 position_menus();
                 relayout();
             }
-        } else if (h.kind != Hit::Kind::SubMenuItem && menus_.size() > 1) {
+        } else if (h.kind != Hit::Kind::SubMenuItem && menus_.size() > 1 &&
+                   !pt_in(menus_[1].rect, x, y)) {
+            // Keep the submenu open while the pointer crosses its own padding/separators;
+            // only collapse it when leaving the submenu panel for another parent row/outside.
             menus_.pop_back();
             position_menus();
             relayout();
