@@ -1442,11 +1442,11 @@ void ExplorerApp::paint_rename_overlay(Canvas& c)
         c.fill_rect(caret_x, edit.top + S(5), caret_x + std::max(1, S(1)), edit.bottom - S(5), theme_.text);
 }
 
-void ExplorerApp::draw_menu(Canvas& c, const Menu& menu, bool submenu)
+void ExplorerApp::draw_menu(Canvas& c, const Menu& menu, int level)
 {
     const double e = menu_open_progress(menu);
     if (e >= 0.999) {
-        draw_menu_content(c, menu, submenu);
+        draw_menu_content(c, menu, level);
         return;
     }
     // Render the settled popup into a layer, pre-filled with the destination backdrop, then
@@ -1461,7 +1461,7 @@ void ExplorerApp::draw_menu(Canvas& c, const Menu& menu, bool submenu)
         return;
     Canvas layer;
     if (!layer.begin(c.dc(), layer_w, layer_h, theme_.menu_bg, dpi_, layer_l, layer_t)) {
-        draw_menu_content(c, menu, submenu);
+        draw_menu_content(c, menu, level);
         return;
     }
     const double scale = menu.anim_scale ? 0.94 + 0.06 * e : 1.0;
@@ -1478,12 +1478,12 @@ void ExplorerApp::draw_menu(Canvas& c, const Menu& menu, bool submenu)
         dst_h = static_cast<int>(std::lround(layer_h * scale));
     }
     layer.capture_backdrop(c, dst_l, dst_t, dst_w, dst_h);
-    draw_menu_content(layer, menu, submenu);
+    draw_menu_content(layer, menu, level);
     const int alpha = std::clamp(static_cast<int>(std::lround(e * 255.0)), 0, 255);
     layer.blend_over(c, dst_l, dst_t, dst_w, dst_h, alpha);
 }
 
-void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, bool submenu)
+void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, int level)
 {
     const RECT r = menu.rect;
     const MenuStyle st = menu_style(menu.kind);
@@ -1529,11 +1529,13 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, bool submenu)
             c.fill_rect(it.rect.left + inset, mid, it.rect.right - inset, mid + std::max(1, S(1)), sep_col);
             continue;
         }
-        const bool current = ((submenu && hover_.kind == Hit::Kind::SubMenuItem) ||
-                              (!submenu && hover_.kind == Hit::Kind::MenuItem)) &&
-                             hover_.index == static_cast<int>(i);
+        const bool current =
+            ((level == 0 && hover_.kind == Hit::Kind::MenuItem) ||
+             (level > 0 && hover_.kind == Hit::Kind::SubMenuItem && hover_.level == level)) &&
+            hover_.index == static_cast<int>(i);
         // The parent row that owns the open submenu stays highlighted while the submenu is up.
-        const bool parent_active = !submenu && menus_.size() > 1 && menus_[1].parent_row == static_cast<int>(i);
+        const bool parent_active = menus_.size() > static_cast<size_t>(level + 1) &&
+                                   menus_[static_cast<size_t>(level + 1)].parent_row == static_cast<int>(i);
         const bool hovered = it.enabled && (current || parent_active);
         const int hy = S(st.row_h >= 30 ? 3 : 0);
         if (hovered)
@@ -1601,7 +1603,7 @@ void ExplorerApp::paint_menus(Canvas& c)
         if (m.animating && now > m.anim_start_ms &&
             now - m.anim_start_ms >= static_cast<uint64_t>(std::max(0, m.anim_duration_ms)))
             m.animating = false;
-        draw_menu(c, m, i > 0);
+        draw_menu(c, m, static_cast<int>(i));
     }
 }
 

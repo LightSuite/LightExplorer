@@ -155,6 +155,10 @@ uint64_t ExplorerApp::menu_clock_now() const
     return animation_clock_ ? animation_clock_() : static_cast<uint64_t>(GetTickCount64());
 }
 
+namespace {
+constexpr uint64_t kSubmenuHoverDelayMs = 300;
+}
+
 double ExplorerApp::menu_open_progress(const Menu& menu) const
 {
     if (!menu.animating || menu.anim_duration_ms <= 0)
@@ -170,6 +174,8 @@ double ExplorerApp::menu_open_progress(const Menu& menu) const
 
 bool ExplorerApp::menu_animating() const
 {
+    if (pending_submenu_kind_ != MenuKind::None)
+        return true;
     for (const auto& m : menus_)
         if (menu_open_progress(m) < 1.0)
             return true;
@@ -178,6 +184,18 @@ bool ExplorerApp::menu_animating() const
 
 void ExplorerApp::animation_tick()
 {
+    if (pending_submenu_kind_ != MenuKind::None) {
+        const uint64_t now = menu_clock_now();
+        if (now >= pending_submenu_since_ &&
+            now - pending_submenu_since_ >= kSubmenuHoverDelayMs) {
+            const MenuKind kind = pending_submenu_kind_;
+            const int row = pending_submenu_row_;
+            const int level = pending_submenu_level_;
+            pending_submenu_kind_ = MenuKind::None;
+            if (level >= 0 && static_cast<size_t>(level) < menus_.size())
+                open_submenu(kind, false, row, level);
+        }
+    }
     invalidate();
 }
 
@@ -1722,6 +1740,7 @@ void ExplorerApp::toggle_item_check_boxes()
 
 void ExplorerApp::close_menus()
 {
+    pending_submenu_kind_ = MenuKind::None;
     if (menus_.empty())
         return;
     menus_.clear();
@@ -1753,6 +1772,7 @@ void ExplorerApp::open_anchored_menu(MenuKind kind)
 
 void ExplorerApp::open_menu(MenuKind kind, POINT anchor, bool from_context)
 {
+    pending_submenu_kind_ = MenuKind::None;
     menus_.clear();
     Menu m;
     m.kind = kind;
@@ -1784,33 +1804,40 @@ void ExplorerApp::open_menu(MenuKind kind, POINT anchor, bool from_context)
     invalidate();
 }
 
-void ExplorerApp::open_submenu(MenuKind kind, bool focus_first, int parent_row)
+void ExplorerApp::open_submenu(MenuKind kind, bool focus_first, int parent_row, int parent_level)
 {
+    pending_submenu_kind_ = MenuKind::None;
     if (kind == MenuKind::None) {
         if (menus_.size() > 1) {
-            const int pr = menus_[1].parent_row;
+            const size_t level = menus_.size() - 2;
+            const int pr = menus_.back().parent_row;
             menus_.pop_back();
             position_menus();
             if (pr >= 0)
-                hover_ = Hit{ Hit::Kind::MenuItem, pr };
+                hover_ = Hit{ level == 0 ? Hit::Kind::MenuItem : Hit::Kind::SubMenuItem, pr,
+                              static_cast<int>(level) };
             invalidate();
         }
         return;
     }
     if (menus_.empty())
         return;
+    if (parent_level < 0 || static_cast<size_t>(parent_level) >= menus_.size())
+        parent_level = static_cast<int>(menus_.size()) - 1;
+    const size_t level = static_cast<size_t>(parent_level);
+    const Menu& parent_menu = menus_[level];
     const MenuItem* parent_item = nullptr;
     int parent_index = -1;
-    if (parent_row >= 0 && static_cast<size_t>(parent_row) < menus_[0].items.size()) {
-        const auto& it = menus_[0].items[static_cast<size_t>(parent_row)];
+    if (parent_row >= 0 && static_cast<size_t>(parent_row) < parent_menu.items.size()) {
+        const auto& it = parent_menu.items[static_cast<size_t>(parent_row)];
         if (it.kind == MenuItem::Kind::Item && it.submenu == kind) {
             parent_item = &it;
             parent_index = parent_row;
         }
     }
     if (!parent_item) {
-        for (size_t i = 0; i < menus_[0].items.size(); ++i) {
-            const auto& it = menus_[0].items[i];
+        for (size_t i = 0; i < parent_menu.items.size(); ++i) {
+            const auto& it = parent_menu.items[i];
             if (it.kind == MenuItem::Kind::Item && it.submenu == kind) {
                 parent_item = &it;
                 parent_index = static_cast<int>(i);
@@ -1823,9 +1850,8 @@ void ExplorerApp::open_submenu(MenuKind kind, bool focus_first, int parent_row)
     Menu sub;
     sub.kind = kind;
     sub.parent_row = parent_index;
-    // position_menus() computes the final Win11 placement (right of the parent row, aligned to
-    // its top, flipped left when needed, clamped vertically); the anchor is only a fallback.
-    sub.anchor = { static_cast<int>(menus_[0].rect.right) - S(2), static_cast<int>(parent_item->rect.top) };
+    sub.anchor = { static_cast<int>(parent_menu.rect.right) - S(2),
+                   static_cast<int>(parent_item->rect.top) };
     if (!parent_item->children.empty())
         sub.items = parent_item->children;
     else
@@ -1837,14 +1863,13 @@ void ExplorerApp::open_submenu(MenuKind kind, bool focus_first, int parent_row)
     sub.anim_dy = 0;
     sub.anim_scale = false;
     sub.anim_origin = { sub.anchor.x, sub.anchor.y };
-    if (menus_.size() > 1)
+    while (menus_.size() > level + 1)
         menus_.pop_back();
     menus_.push_back(std::move(sub));
     position_menus();
-    if (menus_.size() > 1) {
-        // Submenus slide from the parent side (right-to-left when flipped left of the parent).
-        const Menu& p = menus_[0];
-        Menu& sm = menus_[1];
+    if (menus_.size() > level + 1) {
+        const Menu& p = menus_[level];
+        Menu& sm = menus_[level + 1];
         const bool flipped_left = static_cast<int>(sm.rect.right) <= static_cast<int>(p.rect.left) + S(4);
         sm.anim_dx = flipped_left ? 6 : -6;
         sm.anim_origin = { flipped_left ? static_cast<int>(sm.rect.right) : static_cast<int>(sm.rect.left),
@@ -1853,7 +1878,8 @@ void ExplorerApp::open_submenu(MenuKind kind, bool focus_first, int parent_row)
             for (size_t i = 0; i < sm.items.size(); ++i) {
                 const auto& it = sm.items[i];
                 if (it.kind == MenuItem::Kind::Item && it.enabled) {
-                    hover_ = Hit{ Hit::Kind::SubMenuItem, static_cast<int>(i) };
+                    hover_ = Hit{ level + 1 == 0 ? Hit::Kind::MenuItem : Hit::Kind::SubMenuItem,
+                                  static_cast<int>(i), static_cast<int>(level + 1) };
                     break;
                 }
             }
@@ -1866,7 +1892,9 @@ void ExplorerApp::menu_move_focus(int delta)
 {
     if (menus_.empty() || delta == 0)
         return;
-    const size_t which = (hover_.kind == Hit::Kind::SubMenuItem && menus_.size() > 1) ? 1 : 0;
+    const int level = hover_.kind == Hit::Kind::MenuItem ? 0
+                      : (hover_.kind == Hit::Kind::SubMenuItem ? hover_.level : 0);
+    const size_t which = static_cast<size_t>(std::clamp(level, 0, static_cast<int>(menus_.size()) - 1));
     Menu& m = menus_[which];
     std::vector<int> enabled;
     for (size_t i = 0; i < m.items.size(); ++i)
@@ -1875,8 +1903,7 @@ void ExplorerApp::menu_move_focus(int delta)
     if (enabled.empty())
         return;
     int cur = -1;
-    if ((which == 0 && hover_.kind == Hit::Kind::MenuItem) ||
-        (which == 1 && hover_.kind == Hit::Kind::SubMenuItem))
+    if (hover_.kind == (which == 0 ? Hit::Kind::MenuItem : Hit::Kind::SubMenuItem))
         cur = hover_.index;
     int pos = -1;
     for (size_t i = 0; i < enabled.size(); ++i) {
@@ -1891,15 +1918,13 @@ void ExplorerApp::menu_move_focus(int delta)
     else
         next = (pos + (delta > 0 ? 1 : -1) + static_cast<int>(enabled.size())) % static_cast<int>(enabled.size());
     const int row = enabled[static_cast<size_t>(next)];
-    if (which == 0) {
-        if (menus_.size() > 1) {
-            menus_.pop_back();
-            position_menus();
-        }
-        hover_ = Hit{ Hit::Kind::MenuItem, row };
-    } else {
-        hover_ = Hit{ Hit::Kind::SubMenuItem, row };
-    }
+    while (menus_.size() > which + 1)
+        menus_.pop_back();
+    if (which + 1 < menus_.size() + 1)
+        position_menus();
+    hover_ = Hit{ which == 0 ? Hit::Kind::MenuItem : Hit::Kind::SubMenuItem, row,
+                  static_cast<int>(which) };
+    pending_submenu_kind_ = MenuKind::None;
     // Keep the keyboard-focused row inside the scrolled viewport.
     if (m.scrollable) {
         const int view_h = static_cast<int>(m.rect.bottom - m.rect.top);
@@ -1925,34 +1950,23 @@ bool ExplorerApp::menu_activate_hover()
 {
     if (menus_.empty())
         return false;
-    if (hover_.kind == Hit::Kind::SubMenuItem && menus_.size() > 1) {
-        const int idx = hover_.index;
-        if (idx < 0 || static_cast<size_t>(idx) >= menus_[1].items.size())
-            return true;
-        const MenuItem item = menus_[1].items[static_cast<size_t>(idx)];
-        if (!item.enabled || item.kind != MenuItem::Kind::Item)
-            return true;
-        if (item.submenu != MenuKind::None) {
-            open_submenu(item.submenu, true, hover_.index);
-            return true;
-        }
-        close_menus();
-        execute_command(item.command, item.data);
+    if (hover_.kind != Hit::Kind::MenuItem && hover_.kind != Hit::Kind::SubMenuItem)
+        return true;
+    const int level = hover_.kind == Hit::Kind::MenuItem ? 0 : hover_.level;
+    if (level < 0 || static_cast<size_t>(level) >= menus_.size())
+        return true;
+    const int idx = hover_.index;
+    if (idx < 0 || static_cast<size_t>(idx) >= menus_[static_cast<size_t>(level)].items.size())
+        return true;
+    const MenuItem item = menus_[static_cast<size_t>(level)].items[static_cast<size_t>(idx)];
+    if (!item.enabled || item.kind != MenuItem::Kind::Item)
+        return true;
+    if (item.submenu != MenuKind::None) {
+        open_submenu(item.submenu, true, idx, level);
         return true;
     }
-    if (hover_.kind == Hit::Kind::MenuItem && hover_.index >= 0 &&
-        static_cast<size_t>(hover_.index) < menus_[0].items.size()) {
-        const MenuItem item = menus_[0].items[static_cast<size_t>(hover_.index)];
-        if (!item.enabled || item.kind != MenuItem::Kind::Item)
-            return true;
-        if (item.submenu != MenuKind::None) {
-            open_submenu(item.submenu, true, hover_.index);
-            return true;
-        }
-        close_menus();
-        execute_command(item.command, item.data);
-        return true;
-    }
+    close_menus();
+    execute_command(item.command, item.data);
     return true;
 }
 

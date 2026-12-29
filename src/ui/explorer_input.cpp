@@ -87,19 +87,18 @@ Hit ExplorerApp::hit_test(int x, int y) const
         auto row_visible = [](const Menu& m, const MenuItem& it) {
             return it.rect.top >= m.rect.top && it.rect.bottom <= m.rect.bottom;
         };
-        if (menus_.size() > 1 && pt_in(menus_[1].rect, x, y)) {
-            for (size_t i = 0; i < menus_[1].items.size(); ++i) {
-                const MenuItem& it = menus_[1].items[i];
-                if (it.kind == MenuItem::Kind::Item && pt_in(it.rect, x, y) && row_visible(menus_[1], it))
-                    return Hit{ Hit::Kind::SubMenuItem, static_cast<int>(i) };
+        // Deepest menu first so overlapping child panels win over their parent.
+        for (size_t mi = menus_.size(); mi-- > 0;) {
+            const Menu& m = menus_[mi];
+            if (!pt_in(m.rect, x, y))
+                continue;
+            for (size_t i = 0; i < m.items.size(); ++i) {
+                const MenuItem& it = m.items[i];
+                if (it.kind == MenuItem::Kind::Item && pt_in(it.rect, x, y) && row_visible(m, it))
+                    return Hit{ mi == 0 ? Hit::Kind::MenuItem : Hit::Kind::SubMenuItem,
+                                static_cast<int>(i), static_cast<int>(mi) };
             }
-        }
-        if (pt_in(menus_[0].rect, x, y)) {
-            for (size_t i = 0; i < menus_[0].items.size(); ++i) {
-                const MenuItem& it = menus_[0].items[i];
-                if (it.kind == MenuItem::Kind::Item && pt_in(it.rect, x, y) && row_visible(menus_[0], it))
-                    return Hit{ Hit::Kind::MenuItem, static_cast<int>(i) };
-            }
+            return Hit{};
         }
         return Hit{};
     }
@@ -393,23 +392,54 @@ void ExplorerApp::mouse_move(int x, int y)
     }
     Hit h = hit_test(x, y);
     if (!menus_.empty()) {
-        if (h.kind == Hit::Kind::MenuItem && h.index >= 0) {
-            const MenuItem& it = menus_[0].items[static_cast<size_t>(h.index)];
-            if (it.submenu != MenuKind::None && it.enabled) {
-                if (menus_.size() < 2 || menus_[1].kind != it.submenu || menus_[1].parent_row != h.index)
-                    open_submenu(it.submenu, false, h.index);
-            } else if (menus_.size() > 1) {
-                menus_.pop_back();
+        if (h.kind == Hit::Kind::MenuItem || h.kind == Hit::Kind::SubMenuItem) {
+            const int level = h.kind == Hit::Kind::MenuItem ? 0 : h.level;
+            if (level >= 0 && static_cast<size_t>(level) < menus_.size() &&
+                h.index >= 0 &&
+                static_cast<size_t>(h.index) < menus_[static_cast<size_t>(level)].items.size()) {
+                const MenuItem& it = menus_[static_cast<size_t>(level)].items[static_cast<size_t>(h.index)];
+                if (it.enabled && it.submenu != MenuKind::None) {
+                    const bool already =
+                        menus_.size() > static_cast<size_t>(level + 1) &&
+                        menus_[static_cast<size_t>(level + 1)].kind == it.submenu &&
+                        menus_[static_cast<size_t>(level + 1)].parent_row == h.index;
+                    if (already) {
+                        pending_submenu_kind_ = MenuKind::None;
+                    } else {
+                        const uint64_t now = menu_clock_now();
+                        if (pending_submenu_kind_ != it.submenu || pending_submenu_row_ != h.index ||
+                            pending_submenu_level_ != level) {
+                            pending_submenu_kind_ = it.submenu;
+                            pending_submenu_row_ = h.index;
+                            pending_submenu_level_ = level;
+                            pending_submenu_since_ = now;
+                        }
+                    }
+                } else {
+                    pending_submenu_kind_ = MenuKind::None;
+                    if (menus_.size() > static_cast<size_t>(level + 1)) {
+                        while (menus_.size() > static_cast<size_t>(level + 1))
+                            menus_.pop_back();
+                        position_menus();
+                        relayout();
+                    }
+                }
+            }
+        } else if (h.kind == Hit::Kind::None) {
+            bool inside_panel = false;
+            for (const auto& m : menus_) {
+                if (pt_in(m.rect, x, y)) {
+                    inside_panel = true;
+                    break;
+                }
+            }
+            pending_submenu_kind_ = MenuKind::None;
+            if (!inside_panel && menus_.size() > 1) {
+                while (menus_.size() > 1)
+                    menus_.pop_back();
                 position_menus();
                 relayout();
             }
-        } else if (h.kind != Hit::Kind::SubMenuItem && menus_.size() > 1 &&
-                   !pt_in(menus_[1].rect, x, y)) {
-            // Keep the submenu open while the pointer crosses its own padding/separators;
-            // only collapse it when leaving the submenu panel for another parent row/outside.
-            menus_.pop_back();
-            position_menus();
-            relayout();
         }
         h = hit_test(x, y);
     }
@@ -492,29 +522,26 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             return;
         }
         const Hit h = hit_test(x, y);
-        if (h.kind == Hit::Kind::MenuItem && h.index >= 0 &&
-            static_cast<size_t>(h.index) < menus_[0].items.size()) {
-            const MenuItem item = menus_[0].items[static_cast<size_t>(h.index)];
-            if (!item.enabled)
-                return;
-            if (item.submenu != MenuKind::None) {
-                // Hover may already have opened this submenu; a click keeps it open.
-                if (menus_.size() < 2 || menus_[1].kind != item.submenu)
-                    open_submenu(item.submenu, false, h.index);
+        if ((h.kind == Hit::Kind::MenuItem || h.kind == Hit::Kind::SubMenuItem) && h.index >= 0) {
+            const int level = h.kind == Hit::Kind::MenuItem ? 0 : h.level;
+            if (level >= 0 && static_cast<size_t>(level) < menus_.size() &&
+                static_cast<size_t>(h.index) < menus_[static_cast<size_t>(level)].items.size()) {
+                const MenuItem item = menus_[static_cast<size_t>(level)].items[static_cast<size_t>(h.index)];
+                if (!item.enabled)
+                    return;
+                if (item.submenu != MenuKind::None) {
+                    const bool already = menus_.size() > static_cast<size_t>(level + 1) &&
+                                         menus_[static_cast<size_t>(level + 1)].kind == item.submenu &&
+                                         menus_[static_cast<size_t>(level + 1)].parent_row == h.index;
+                    if (!already)
+                        open_submenu(item.submenu, false, h.index, level);
+                    pending_submenu_kind_ = MenuKind::None;
+                    return;
+                }
+                close_menus();
+                execute_command(item.command, item.data);
                 return;
             }
-            close_menus();
-            execute_command(item.command, item.data);
-            return;
-        }
-        if (h.kind == Hit::Kind::SubMenuItem && h.index >= 0 && menus_.size() > 1 &&
-            static_cast<size_t>(h.index) < menus_[1].items.size()) {
-            const MenuItem item = menus_[1].items[static_cast<size_t>(h.index)];
-            if (!item.enabled)
-                return;
-            close_menus();
-            execute_command(item.command, item.data);
-            return;
         }
         close_menus();
         return;
@@ -891,12 +918,15 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
             return true;
         }
         if (vk == VK_RIGHT) {
-            const size_t which = (hover_.kind == Hit::Kind::SubMenuItem && menus_.size() > 1) ? 1 : 0;
-            if (which == 0 && hover_.kind == Hit::Kind::MenuItem && hover_.index >= 0 &&
-                static_cast<size_t>(hover_.index) < menus_[0].items.size()) {
-                const MenuItem& it = menus_[0].items[static_cast<size_t>(hover_.index)];
-                if (it.enabled && it.submenu != MenuKind::None)
-                    open_submenu(it.submenu, true, hover_.index);
+            if (hover_.kind == Hit::Kind::MenuItem || hover_.kind == Hit::Kind::SubMenuItem) {
+                const int level = hover_.kind == Hit::Kind::MenuItem ? 0 : hover_.level;
+                if (level >= 0 && static_cast<size_t>(level) < menus_.size() && hover_.index >= 0 &&
+                    static_cast<size_t>(hover_.index) < menus_[static_cast<size_t>(level)].items.size()) {
+                    const MenuItem& it =
+                        menus_[static_cast<size_t>(level)].items[static_cast<size_t>(hover_.index)];
+                    if (it.enabled && it.submenu != MenuKind::None)
+                        open_submenu(it.submenu, true, hover_.index, level);
+                }
             }
             return true;
         }

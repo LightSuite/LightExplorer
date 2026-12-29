@@ -337,6 +337,7 @@ struct Hit {
     };
     Kind kind = Kind::None;
     int index = -1;
+    int level = 0;  // menu stack level for menu-item hits (0 = main menu)
 };
 
 // All shell state, layout, painting and input handling. Headless: the Win32 host only forwards
@@ -549,8 +550,8 @@ private:
     void apply_columns_dialog();
     uint64_t menu_clock_now() const;
     double menu_open_progress(const Menu& menu) const;
-    void draw_menu(Canvas& c, const Menu& menu, bool submenu);
-    void draw_menu_content(Canvas& c, const Menu& menu, bool submenu);
+    void draw_menu(Canvas& c, const Menu& menu, int level);
+    void draw_menu_content(Canvas& c, const Menu& menu, int level);
     void draw_item_icon(Canvas& c, const core::FileEntry& e, int x, int y, int px);
     void draw_thumb_or_icon(Canvas& c, const core::FileEntry& e, const RECT& box, int icon_px,
                             bool allow_thumb);
@@ -651,7 +652,7 @@ private:
     void activate_hit(const Hit& hit, bool ctrl, bool shift, bool double_click);
     void open_menu(MenuKind kind, POINT anchor, bool from_context);
     void open_anchored_menu(MenuKind kind);
-    void open_submenu(MenuKind kind, bool focus_first = false, int parent_row = -1);
+    void open_submenu(MenuKind kind, bool focus_first = false, int parent_row = -1, int parent_level = 0);
     void open_context_menu_keyboard();
     void menu_move_focus(int delta);
     bool menu_activate_hover();
@@ -705,6 +706,11 @@ private:
     Hit pressed_;
     POINT mouse_{ -1, -1 };
     std::vector<Menu> menus_;
+    // Hover dwell before opening/switching a submenu (Win11-like generous micro delay).
+    MenuKind pending_submenu_kind_ = MenuKind::None;
+    int pending_submenu_row_ = -1;
+    int pending_submenu_level_ = -1;
+    uint64_t pending_submenu_since_ = 0;
 
     bool path_edit_active_ = false;
     std::wstring path_edit_text_;

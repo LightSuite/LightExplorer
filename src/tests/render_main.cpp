@@ -1029,6 +1029,9 @@ void flow_menus(FlowReport& r)
         const RECT sr = show->rect;
         app.mouse_move(cx(sr), cy(sr));
     }
+    r.check("show_submenu_hover_delay", app.menus().size() == 1 && app.menu_animating());
+    clock_ms += 301;
+    app.animation_tick();
     r.check("show_submenu_hover", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::ShowSub);
     r.check("submenu_animates_from_parent", app.menus().size() == 2 && app.menus()[1].animating &&
                                                 app.menus()[1].anim_dx < 0 && app.menus()[1].anim_dy == 0);
@@ -1142,6 +1145,8 @@ void flow_menus(FlowReport& r)
     r.check("more_menu_open", more_ok);
     if (!app.menus().empty())
         app.mouse_move(cx(app.menus()[0].items[9].rect), cy(app.menus()[0].items[9].rect));
+    clock_ms += 301;
+    app.animation_tick();
     r.check("more_options_submenu", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::MoreOptions &&
                                         app.menus()[1].items.size() == 5);
     app.key_down(VK_ESCAPE, false, false, false);
@@ -1150,6 +1155,8 @@ void flow_menus(FlowReport& r)
     click_rect(app, app.layout().btn_more);
     if (!app.menus().empty())
         app.mouse_move(cx(app.menus()[0].items[9].rect), cy(app.menus()[0].items[9].rect));
+    clock_ms += 301;
+    app.animation_tick();
     const MenuItem* verb = app.menus().size() == 2
                                ? menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu")
                                : nullptr;
@@ -2184,7 +2191,7 @@ void flow_fileops(FlowReport& r)
     fake.dev_flag = true;
     click_rect(app, app.layout().btn_more);
     if (!app.menus().empty())
-        app.mouse_move(cx(app.menus()[0].items[9].rect), cy(app.menus()[0].items[9].rect));
+        click(app, cx(app.menus()[0].items[9].rect), cy(app.menus()[0].items[9].rect));
     const MenuItem* verb = app.menus().size() == 2
                                ? menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu")
                                : nullptr;
@@ -2239,6 +2246,21 @@ void flow_context(FlowReport& r)
         }
         r.check("background_context_win11_layout", bg_ok);
         app.key_down(VK_ESCAPE, false, false, false);
+        // Nested submenu from a context menu: context > View > Show (3 levels).
+        click(app, vp.left + 40, vp.bottom - 30, false, false, true);
+        bool nested = false;
+        if (app.menus().size() == 1) {
+            click_menu_label(app, L"View");
+            if (app.menus().size() == 2 && app.menus()[1].kind == MenuKind::View) {
+                click_menu_label(app, L"Show");
+                nested = app.menus().size() == 3 && app.menus()[2].kind == MenuKind::ShowSub &&
+                         menu_item_by_label(app.menus()[2], L"Item check boxes") != nullptr;
+            }
+        }
+        r.check("context_view_show_nested", nested);
+        app.key_down(VK_ESCAPE, false, false, false);
+        app.key_down(VK_ESCAPE, false, false, false);
+        app.key_down(VK_ESCAPE, false, false, false);
     }
 
     // Add a network location (best-effort shell wizard through the platform seam).
@@ -2291,13 +2313,13 @@ void flow_context(FlowReport& r)
             const MenuItem* ow = menu_item_by_label(app.menus()[0], L"Open with");
             const MenuItem* st = menu_item_by_label(app.menus()[0], L"Send to");
             if (ow) {
-                app.mouse_move(cx(ow->rect), cy(ow->rect));
+                click(app, cx(ow->rect), cy(ow->rect));
                 ow_ok = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::OpenWithSub &&
                         menu_item_by_label(app.menus()[1], L"Choose another app") != nullptr &&
                         menu_item_by_label(app.menus()[1], L"Notepad") != nullptr;
             }
             if (st) {
-                app.mouse_move(cx(st->rect), cy(st->rect));
+                click(app, cx(st->rect), cy(st->rect));
                 st_ok = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::SendToSub;
                 if (st_ok) {
                     const MenuItem* d = menu_item_by_label(app.menus()[1], L"Desktop");
@@ -2321,7 +2343,7 @@ void flow_context(FlowReport& r)
         click_item_by_name(app, L"Welcome.txt", false, false, true);
         const MenuItem* st = !app.menus().empty() ? menu_item_by_label(app.menus()[0], L"Send to") : nullptr;
         if (st)
-            app.mouse_move(cx(st->rect), cy(st->rect));
+            click(app, cx(st->rect), cy(st->rect));
         click_menu_label(app, L"Documents");
         bool docs_copied = false;
         for (const auto& op : fake.ops_log)
@@ -2409,7 +2431,7 @@ void flow_context(FlowReport& r)
         if (app.menus().size() == 1) {
             const MenuItem* ow_item = menu_item_by_label(app.menus()[0], L"Open with");
             if (ow_item) {
-                app.mouse_move(cx(ow_item->rect), cy(ow_item->rect));
+                click(app, cx(ow_item->rect), cy(ow_item->rect));
                 sub_open = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::ShellSub &&
                            menu_item_by_label(app.menus()[1], L"Notepad") != nullptr &&
                            menu_item_by_label(app.menus()[1], L"Broken handler") != nullptr &&
@@ -2634,7 +2656,7 @@ void flow_context(FlowReport& r)
         if (app.menus().size() == 1) {
             const MenuItem* group = menu_item_by_label(app.menus()[0], L"Group by");
             if (group) {
-                app.mouse_move(cx(group->rect), cy(group->rect));
+                click(app, cx(group->rect), cy(group->rect));
                 if (app.menus().size() == 2 && app.menus()[1].kind == MenuKind::GroupSub) {
                     const RECT pr = app.menus()[0].rect;
                     const RECT sr = app.menus()[1].rect;
@@ -2645,7 +2667,7 @@ void flow_context(FlowReport& r)
             }
             const MenuItem* sort = menu_item_by_label(app.menus()[0], L"Sort by");
             if (sort) {
-                app.mouse_move(cx(sort->rect), cy(sort->rect));
+                click(app, cx(sort->rect), cy(sort->rect));
                 switch_ok = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::Sort &&
                             app.menus()[1].parent_row == 1;
             }
@@ -2671,7 +2693,7 @@ void flow_context(FlowReport& r)
         if (app.menus().size() == 1) {
             const MenuItem* group = menu_item_by_label(app.menus()[0], L"Group by");
             if (group) {
-                app.mouse_move(cx(group->rect), cy(group->rect));
+                click(app, cx(group->rect), cy(group->rect));
                 if (app.menus().size() == 2 && app.menus()[1].kind == MenuKind::GroupSub) {
                     const RECT pr = app.menus()[0].rect;
                     const Menu& sm = app.menus()[1];
@@ -2731,7 +2753,7 @@ void flow_context(FlowReport& r)
             small_fit = r.top >= 8 && r.bottom <= 300 - 8 && r.left >= 8 && r.right <= 1200 - 8;
             const MenuItem* view = menu_item_by_label(app.menus()[0], L"View");
             if (view) {
-                app.mouse_move(cx(view->rect), cy(view->rect));
+                click(app, cx(view->rect), cy(view->rect));
                 if (app.menus().size() == 2 && app.menus()[1].kind == MenuKind::View) {
                     const Menu& sm = app.menus()[1];
                     const RECT sr = sm.rect;
