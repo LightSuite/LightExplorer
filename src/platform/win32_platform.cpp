@@ -30,6 +30,7 @@
 #include "search_index.h"
 #include "shell_image.h"
 #include "update.h"
+#include "work_pool.h"
 
 namespace platform {
 
@@ -885,7 +886,7 @@ void Win32Platform::invalidate_search_cache(const std::wstring& path)
 void Win32Platform::request_drives(std::function<void(std::vector<core::DriveInfo>)> done)
 {
     auto shared = shared_;
-    std::thread([shared, done = std::move(done)]() {
+    shared_work_pool().post([shared, done = std::move(done)]() {
         std::vector<core::DriveInfo> drives = list_drives_impl();
         auto deliver = [done = std::move(done), drives = std::move(drives)]() mutable {
             if (done)
@@ -893,7 +894,7 @@ void Win32Platform::request_drives(std::function<void(std::vector<core::DriveInf
         };
         if (shared && shared->dispatch)
             shared->dispatch(std::move(deliver));
-    }).detach();
+    });
 }
 
 namespace {
@@ -1028,13 +1029,13 @@ std::shared_ptr<core::CancelToken> Win32Platform::request_thumb(const std::wstri
     auto shared = shared_;
     const std::wstring cache_dir =
         (paths_valid_ && !data_dir_.empty()) ? core::join_path(data_dir_, L"thumbcache") : std::wstring();
-    std::thread([token, shared, path, px, cache_dir, done = std::move(done)]() {
+    shared_work_pool().post([token, shared, path, px, cache_dir, done = std::move(done)]() {
         core::ThumbResult result;
         const std::wstring cache_file = thumb_cache_file(cache_dir, path, px);
         bool cache_hit = false;
         if (!cache_file.empty() && !token->cancelled.load())
             cache_hit = read_thumb_cache(cache_file, px, result);
-        if (!cache_hit) {
+        if (!cache_hit && !token->cancelled.load()) {
             decode_thumbnail(path, px, token.get(), result);
             if (result.ok && !token->cancelled.load())
                 write_thumb_cache(cache_file, px, result);
@@ -1047,7 +1048,7 @@ std::shared_ptr<core::CancelToken> Win32Platform::request_thumb(const std::wstri
         };
         if (shared && shared->dispatch)
             shared->dispatch(std::move(deliver));
-    }).detach();
+    });
     return token;
 }
 

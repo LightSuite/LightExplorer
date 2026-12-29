@@ -1,10 +1,12 @@
 #pragma once
 
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "core/model.h"
@@ -751,6 +753,8 @@ private:
     void invalidate();
     void invalidate_async();
     void set_notice(const std::wstring& text, bool error = false);
+    void clear_thumb_cache();
+    void trim_thumb_cache();
     const core::ThumbResult* thumb_for(const core::FileEntry& entry, int px);
     void on_thumb_done(const std::wstring& key, core::ThumbResult result);
     void cancel_pending_thumbs();
@@ -896,7 +900,13 @@ private:
     std::wstring notice_;
     bool notice_error_ = false;
 
-    std::map<std::wstring, core::ThumbResult> thumb_cache_;
+    struct ThumbCacheSlot {
+        core::ThumbResult value;
+        std::list<std::wstring>::iterator order_it;
+    };
+    std::unordered_map<std::wstring, ThumbCacheSlot> thumb_cache_;
+    std::list<std::wstring> thumb_order_;
+    size_t thumb_cache_bytes_ = 0;
     std::set<std::wstring> thumb_pending_;
     std::map<std::wstring, std::shared_ptr<core::CancelToken>> thumb_tokens_;
     std::set<std::wstring> icon_requested_;  // keys already asked from the icon provider

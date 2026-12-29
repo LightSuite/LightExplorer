@@ -4,7 +4,6 @@
 #include <list>
 #include <set>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -12,21 +11,28 @@
 
 #include "core/model.h"
 #include "shell_image.h"
+#include "work_pool.h"
 
 namespace platform {
 
 namespace {
 
 constexpr size_t kIconCacheCap = 1024;
+constexpr size_t kExtIconByteBudget = 4u * 1024u * 1024u;
+constexpr size_t kPathIconByteBudget = 8u * 1024u * 1024u;
 constexpr size_t kFailedCap = 2048;
 
-// UI-thread-only bounded LRU cache (map nodes stay valid across inserts/evictions).
+// UI-thread-only bounded LRU cache (map nodes stay valid across inserts/evictions), capped by
+// both entry count and total BGRA bytes so large shell icons/folder previews cannot balloon
+// the working set.
 class IconCache {
 public:
     struct Entry {
         core::IconImage image;
         std::list<std::wstring>::iterator order_it;
     };
+
+    explicit IconCache(size_t byte_budget) : byte_budget_(byte_budget) {}
 
     const core::IconImage* find(const std::wstring& key)
     {
@@ -43,26 +49,48 @@ public:
     {
         auto it = map_.find(key);
         if (it != map_.end()) {
+            bytes_ -= image_bytes(it->second.image);
             it->second.image = std::move(image);
+            bytes_ += image_bytes(it->second.image);
             order_.splice(order_.begin(), order_, it->second.order_it);
-            return &it->second.image;
+        } else {
+            order_.push_front(key);
+            auto inserted = map_.emplace(key, Entry{ std::move(image), order_.begin() });
+            bytes_ += image_bytes(inserted.first->second.image);
         }
-        order_.push_front(key);
-        auto inserted = map_.emplace(key, Entry{ std::move(image), order_.begin() });
-        while (map_.size() > kIconCacheCap) {
-            map_.erase(order_.back());
-            order_.pop_back();
-        }
-        return &inserted.first->second.image;
+        trim();
+        auto found = map_.find(key);
+        return found == map_.end() ? nullptr : &found->second.image;
     }
 
 private:
+    static size_t image_bytes(const core::IconImage& image)
+    {
+        return image.bgra.size() * sizeof(uint32_t);
+    }
+
+    void trim()
+    {
+        while (!map_.empty() && (map_.size() > kIconCacheCap || bytes_ > byte_budget_)) {
+            const std::wstring last = order_.back();
+            order_.pop_back();
+            auto it = map_.find(last);
+            if (it == map_.end())
+                continue;
+            bytes_ -= image_bytes(it->second.image);
+            map_.erase(it);
+        }
+    }
+
+    size_t byte_budget_ = 0;
+    size_t bytes_ = 0;
     std::list<std::wstring> order_;
     std::unordered_map<std::wstring, Entry> map_;
 };
 
 struct ProviderState {
     std::function<void(std::function<void()>)> dispatch;
+    ProviderState() : ext_cache(kExtIconByteBudget), path_cache(kPathIconByteBudget) {}
     IconCache ext_cache;    // ext|px (in-memory system image list)
     IconCache path_cache;   // icon|path|mtime|px (async shell lookup)
     std::set<std::wstring> pending;
@@ -121,10 +149,11 @@ public:
         std::wstring name = entry.name;
         const std::wstring ext = core::extension_lower(entry.name);
         const bool link_overlay = path_based && !entry.is_dir && (ext == L".lnk" || ext == L".url");
-        // Resolve shell extension/path icons on a worker (system image list / shell lookups can
-        // take tens of ms on first use); paint keeps drawing the vector fallback until cached.
-        std::thread([state, key, path_based, path = std::move(path), name = std::move(name), px, link_overlay,
-                     done = std::move(done)]() {
+        // Resolve shell extension/path icons on the bounded shared pool (system image list /
+        // shell lookups can take tens of ms on first use); paint keeps drawing the vector
+        // fallback until cached.
+        shared_work_pool().post([state, key, path_based, path = std::move(path), name = std::move(name), px,
+                                 link_overlay, done = std::move(done)]() {
             core::IconImage image;
             const bool ok = path_based ? load_path_icon_worker(path, px, link_overlay, image)
                                        : load_ext_icon_worker(name, px, image);
@@ -145,7 +174,7 @@ public:
             };
             if (state->dispatch)
                 state->dispatch(std::move(deliver));
-        }).detach();
+        });
         return true;
     }
 

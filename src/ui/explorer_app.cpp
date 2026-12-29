@@ -132,7 +132,7 @@ void ExplorerApp::set_dpi(int dpi)
     dpi_ = dpi;
     fonts_ = make_fonts(dpi_);
     cancel_pending_thumbs();
-    thumb_cache_.clear();
+    clear_thumb_cache();
     thumb_pending_.clear();
     thumb_tokens_.clear();
     icon_requested_.clear();
@@ -1459,7 +1459,7 @@ void ExplorerApp::rotate_selected(bool left)
                                r.error.empty() ? L"Could not rotate the image." : r.error);
         return;
     }
-    thumb_cache_.clear();
+    clear_thumb_cache();
     thumb_pending_.clear();
     set_notice(left ? L"Rotated left." : L"Rotated right.");
     pending_select_.clear();
@@ -3523,14 +3523,52 @@ void ExplorerApp::apply_columns_dialog()
 
 // ---- thumbnails ----
 
+namespace {
+constexpr size_t kThumbCacheMaxEntries = 512;
+constexpr size_t kThumbCacheByteBudget = 24u * 1024u * 1024u;
+constexpr size_t kThumbCacheNewEntryOverhead = 96;  // key string + map/list node
+}  // namespace
+
+void ExplorerApp::clear_thumb_cache()
+{
+    thumb_cache_.clear();
+    thumb_order_.clear();
+    thumb_cache_bytes_ = 0;
+}
+
+void ExplorerApp::trim_thumb_cache()
+{
+    auto evict_one = [&]() {
+        if (thumb_order_.empty())
+            return false;
+        const std::wstring oldest = thumb_order_.back();
+        thumb_order_.pop_back();
+        auto it = thumb_cache_.find(oldest);
+        if (it == thumb_cache_.end())
+            return true;
+        const size_t px_bytes = it->second.value.bgra.size() * sizeof(uint32_t);
+        const size_t slot_bytes = px_bytes + kThumbCacheNewEntryOverhead + oldest.size() * sizeof(wchar_t);
+        thumb_cache_bytes_ = thumb_cache_bytes_ > slot_bytes ? thumb_cache_bytes_ - slot_bytes : 0;
+        thumb_cache_.erase(it);
+        return true;
+    };
+    while (!thumb_cache_.empty() &&
+           (thumb_cache_.size() > kThumbCacheMaxEntries || thumb_cache_bytes_ > kThumbCacheByteBudget)) {
+        if (!evict_one())
+            break;
+    }
+}
+
 const core::ThumbResult* ExplorerApp::thumb_for(const core::FileEntry& entry, int px)
 {
     if (px <= 0 || entry.path.empty())
         return nullptr;
     const std::wstring key = core::thumb_cache_key(entry.path, entry.mtime, px);
     auto it = thumb_cache_.find(key);
-    if (it != thumb_cache_.end())
-        return it->second.ok ? &it->second : nullptr;
+    if (it != thumb_cache_.end()) {
+        thumb_order_.splice(thumb_order_.begin(), thumb_order_, it->second.order_it);
+        return it->second.value.ok ? &it->second.value : nullptr;
+    }
     if (thumb_pending_.count(key))
         return nullptr;
     thumb_pending_.insert(key);
@@ -3540,8 +3578,8 @@ const core::ThumbResult* ExplorerApp::thumb_for(const core::FileEntry& entry, in
     if (thumb_pending_.count(key))
         thumb_tokens_[key] = std::move(token);
     it = thumb_cache_.find(key);
-    if (it != thumb_cache_.end() && it->second.ok)
-        return &it->second;
+    if (it != thumb_cache_.end() && it->second.value.ok)
+        return &it->second.value;
     return nullptr;
 }
 
@@ -3560,11 +3598,23 @@ void ExplorerApp::on_thumb_done(const std::wstring& key, core::ThumbResult resul
     thumb_tokens_.erase(key);
     if (result.cancelled)
         return;
-    if (thumb_cache_.size() >= 512)
-        thumb_cache_.erase(thumb_cache_.begin());
     if (!result.ok || result.bgra.empty())
         result.ok = false;
-    thumb_cache_[key] = std::move(result);
+    auto existing = thumb_cache_.find(key);
+    if (existing != thumb_cache_.end()) {
+        const size_t px_bytes = existing->second.value.bgra.size() * sizeof(uint32_t);
+        const size_t slot_bytes =
+            px_bytes + kThumbCacheNewEntryOverhead + key.size() * sizeof(wchar_t);
+        thumb_cache_bytes_ = thumb_cache_bytes_ > slot_bytes ? thumb_cache_bytes_ - slot_bytes : 0;
+        thumb_order_.erase(existing->second.order_it);
+        thumb_cache_.erase(existing);
+    }
+    const size_t px_bytes = result.bgra.size() * sizeof(uint32_t);
+    const size_t slot_bytes = px_bytes + kThumbCacheNewEntryOverhead + key.size() * sizeof(wchar_t);
+    thumb_order_.push_front(key);
+    thumb_cache_.emplace(key, ThumbCacheSlot{ std::move(result), thumb_order_.begin() });
+    thumb_cache_bytes_ += slot_bytes;
+    trim_thumb_cache();
     invalidate_async();
 }
 
