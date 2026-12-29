@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cwctype>
 
+#include "app_version.h"
+#include "core/update.h"
 #include "metrics.h"
 
 namespace ui {
@@ -229,6 +231,11 @@ void ExplorerApp::shutdown()
         }
     }
     platform_.save_settings(current_settings());
+    // Do not leave a live-looking LightLink snapshot behind (DEV never wrote one).
+    if (!platform_.is_dev() && lightlink_ever_published_)
+        platform_.lightlink_clear_state();
+    lightlink_ever_published_ = false;
+    lightlink_last_state_.clear();
 }
 
 std::wstring ExplorerApp::folder_title() const
@@ -265,6 +272,7 @@ void ExplorerApp::load_tab(int tab_index)
         return;
     TabState& t = tabs_[static_cast<size_t>(tab_index)];
     marquee_active_ = false;
+    marquee_right_ = false;
     marquee_base_.clear();
     marquee_additive_ = false;
     pressed_ = Hit{};
@@ -1299,6 +1307,75 @@ void ExplorerApp::cmd_extract_selected()
     }
 }
 
+void ExplorerApp::cmd_extract_here()
+{
+    if (tabs_.empty() || core::is_this_pc(tab().path))
+        return;
+    const auto entries = selected_entries();
+    if (entries.size() != 1 || entries[0]->is_dir || core::extension_lower(entries[0]->name) != L".zip")
+        return;
+    const core::OpResult r = platform_.extract_archive(entries[0]->path, tab().path);
+    if (r.ok) {
+        set_notice(L"Extracted to the current folder.");
+        pending_select_.clear();
+        load_tab(active_);
+    } else {
+        set_notice(r.error.empty() ? L"Could not extract the archive." : r.error, true);
+    }
+}
+
+void ExplorerApp::cmd_edit_notepad()
+{
+    const auto entries = selected_entries();
+    if (entries.size() != 1 || entries[0]->is_dir)
+        return;
+    platform_.open_in_notepad(entries[0]->path);
+}
+
+void ExplorerApp::cmd_send_to(core::KnownFolder folder)
+{
+    if (tabs_.empty())
+        return;
+    std::vector<std::wstring> paths;
+    for (const auto* e : selected_entries()) {
+        if (!e->is_drive)
+            paths.push_back(e->path);
+    }
+    if (paths.empty())
+        return;
+    const bool desktop = folder == core::KnownFolder::Desktop;
+    const wchar_t* label = desktop ? L"Desktop" : L"Documents";
+    const std::wstring dest = platform_.known_folder(folder);
+    if (dest.empty()) {
+        set_notice(L"Could not find the destination folder.", true);
+        return;
+    }
+    const core::OpResult r = platform_.copy_items(paths, dest, false);
+    if (r.ok) {
+        const std::wstring items = paths.size() == 1 ? L"1 item" : std::to_wstring(paths.size()) + L" items";
+        set_notice(L"Sent " + items + L" to " + label + L".");
+    } else {
+        set_notice(r.error.empty() ? L"Could not send the items." : r.error, true);
+    }
+}
+
+void ExplorerApp::cmd_show_more_options()
+{
+    if (tabs_.empty())
+        return;
+    POINT screen = context_anchor_;
+    if (client_to_screen_)
+        screen = client_to_screen_(screen);
+    std::vector<std::wstring> paths;
+    for (const auto* e : selected_entries()) {
+        if (!e->is_drive)
+            paths.push_back(e->path);
+    }
+    const std::wstring folder = core::is_this_pc(tab().path) ? std::wstring() : tab().path;
+    if (platform_.show_classic_context_menu(paths, folder, screen.x, screen.y))
+        refresh_with_selection();
+}
+
 void ExplorerApp::add_pinned_path(const std::wstring& path)
 {
     if (path.empty() || core::is_this_pc(path))
@@ -1339,15 +1416,23 @@ void ExplorerApp::cmd_copy_path()
 {
     if (tabs_.empty())
         return;
-    std::wstring path;
+    std::wstring text;
     const auto entries = selected_entries();
-    if (entries.size() == 1)
-        path = entries[0]->path;
-    else if (entries.empty() && !core::is_this_pc(tab().path))
-        path = tab().path;
-    if (path.empty())
+    if (entries.size() == 1) {
+        text = entries[0]->path;
+    } else if (!entries.empty()) {
+        // Multi-selection: one path per line (Explorer's "Copy as path").
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (i)
+                text += L"\r\n";
+            text += entries[i]->path;
+        }
+    } else if (!core::is_this_pc(tab().path)) {
+        text = tab().path;
+    }
+    if (text.empty())
         return;
-    if (platform_.set_clipboard_text(path))
+    if (platform_.set_clipboard_text(text))
         set_notice(L"Path copied to clipboard.");
     else
         set_notice(L"Could not copy the path to the clipboard.", true);
@@ -1574,6 +1659,8 @@ void ExplorerApp::open_menu(MenuKind kind, POINT anchor, bool from_context)
     m.kind = kind;
     m.anchor = anchor;
     m.from_context = from_context;
+    if (from_context)
+        context_anchor_ = anchor;
     m.items = build_menu_items(kind);
     // Native-feeling open: dropdowns slide up from the anchor, context menus fade/scale
     // from the cursor position (~150 ms ease-out).
@@ -1659,12 +1746,14 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         it.bold = bold;
         items.push_back(std::move(it));
     };
-    auto add_sub = [&](const wchar_t* label, MenuKind sub, IconId icon = IconId::None) {
+    auto add_sub = [&](const wchar_t* label, MenuKind sub, IconId icon = IconId::None,
+                       bool enabled = true) {
         MenuItem it;
         it.kind = MenuItem::Kind::Item;
         it.label = label;
         it.submenu = sub;
         it.icon = icon;
+        it.enabled = enabled;
         items.push_back(std::move(it));
     };
     auto add_sep = [&]() {
@@ -1756,6 +1845,8 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         add_sep();
         add(L"Properties", Command::MoreProperties, IconId::MoreProperties, false, false, !this_pc || selected > 0);
         add_sub(L"Options", MenuKind::MoreOptions, IconId::MoreOptions);
+        add_sep();
+        add(L"Settings", Command::MoreSettings, IconId::MoreOptions);
         break;
     case MenuKind::MoreOptions: {
         const bool walls_ok = !platform_.is_dev();
@@ -1795,8 +1886,14 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
             add(L"Add a network location", Command::CtxAddNetworkLocation);
             add_sep();
             add(L"Properties", Command::CtxProperties, IconId::None, false, false, !this_pc);
+            add(L"Show more options", Command::CtxShowMoreOptions, IconId::None, false, false,
+                !platform_.is_dev());
             break;
         }
+        // Win11 modern file/folder context menu: bold Open first, contextual type-specific
+        // verbs, then the reference groups (Copy as path / Share / Send to, Cut / Copy,
+        // Create shortcut, Delete / Rename, Properties, Show more options for classic shell
+        // extension verbs through IContextMenu).
         const bool single = entries.size() == 1;
         const core::FileEntry* e = entries[0];
         const bool is_dir = single && e->is_dir;
@@ -1804,54 +1901,65 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         const bool is_image = single && e->is_image && !e->is_dir;
         const bool is_zip = single && !e->is_dir && core::extension_lower(e->name) == L".zip";
         const bool is_exe = single && !e->is_dir && core::extension_lower(e->name) == L".exe";
+        const bool is_text = single && !e->is_dir && (e->is_text || core::is_text_file(e->name));
         const bool any_path = std::any_of(entries.begin(), entries.end(),
                                           [](const core::FileEntry* x) { return !x->is_drive; });
+        const bool can_modify = any_path && !is_drive;
         const bool can_run_elevated = is_exe && !platform_.is_dev();
+        const bool more_options_enabled = !platform_.is_dev();
 
         add(L"Open", Command::CtxOpen, IconId::None, false, false, true, true);
         if (is_dir) {
-            add(L"Open in new tab", Command::CtxOpenNewTab, IconId::ContextOpenNew, false, false, true, true);
-            add(L"Open in new window", Command::CtxOpenNewWindow, IconId::ContextOpenNew, false, false, true, true);
-            add(L"Pin to Quick access", Command::CtxPinFavorite, IconId::ContextPin, false, false, true);
+            add(L"Open in new tab", Command::CtxOpenNewTab);
+            add(L"Open in new window", Command::CtxOpenNewWindow);
+            add(L"Pin to Quick access", Command::CtxPinFavorite);
         }
         if (is_exe)
-            add(L"Run as administrator", Command::CtxRunAsAdmin, IconId::ContextRunAsAdmin, false, false,
-                can_run_elevated);
-        if (single && !e->is_dir)
-            add(L"Open with", Command::CtxOpenWith);
+            add(L"Run as administrator", Command::CtxRunAsAdmin, IconId::None, false, false, can_run_elevated);
+        if (is_text)
+            add(L"Edit in Notepad", Command::CtxEditNotepad);
         if (is_image) {
-            add(L"Set as desktop background", Command::CtxSetBackground, IconId::CmdSetBackground);
-            add_sep();
-            add(L"Rotate right", Command::CtxRotateRight, IconId::CmdRotateRight);
-            add(L"Rotate left", Command::CtxRotateLeft, IconId::CmdRotateLeft);
-        } else if (is_zip) {
-            add_sep();
-            add(L"Extract All...", Command::CtxExtractAll, IconId::CmdExtractAll, false, false, true, true);
+            add(L"Set as desktop background", Command::CtxSetBackground);
+            add(L"Rotate right", Command::CtxRotateRight);
+            add(L"Rotate left", Command::CtxRotateLeft);
         }
+        if (is_zip) {
+            add(L"Extract All...", Command::CtxExtractAll);
+            add(L"Extract here", Command::CtxExtractHere);
+        }
+        if (single && !is_dir)
+            add_sub(L"Open with", MenuKind::OpenWithSub);
         add_sep();
         if (single && !is_dir)
-            add(L"Compress to ZIP file", Command::CtxCompressZip, IconId::MoreZip);
-        add(L"Copy as path", Command::CtxCopyPath, IconId::None, false, false, single);
-        if (single && !e->is_dir)
-            add(L"Share", Command::CtxShare, IconId::ContextShare);
+            add(L"Compress to ZIP file", Command::CtxCompressZip, IconId::None, false, false, true);
+        add(L"Copy as path", Command::CtxCopyPath, IconId::None, false, false, can_modify);
+        add(L"Share", Command::CtxShare, IconId::None, false, false, can_modify);
+        add_sub(L"Send to", MenuKind::SendToSub, IconId::None, can_modify);
         add_sep();
-        add(L"Cut", Command::CtxCut, IconId::None, false, false, any_path);
-        add(L"Copy", Command::CtxCopy, IconId::None, false, false, any_path);
+        add(L"Cut", Command::CtxCut, IconId::None, false, false, can_modify);
+        add(L"Copy", Command::CtxCopy, IconId::None, false, false, can_modify);
         add_sep();
-        add(L"Create shortcut", Command::CtxCreateShortcut, IconId::None, false, false, !this_pc);
-        add(L"Delete", Command::CtxDelete, IconId::None, false, false, any_path);
-        add(L"Rename", Command::CtxRename, IconId::None, false, false, single && any_path);
+        add(L"Create shortcut", Command::CtxCreateShortcut, IconId::None, false, false, can_modify);
         add_sep();
-        add(L"Show in File Explorer", Command::CtxShowInExplorer);
+        add(L"Delete", Command::CtxDelete, IconId::None, false, false, can_modify);
+        add(L"Rename", Command::CtxRename, IconId::None, false, false, single && can_modify);
+        add_sep();
         add(L"Properties", Command::CtxProperties, IconId::None, false, false, single);
-        if (is_drive) {
-            // Drives have no Cut/Delete/Rename.
-            items.erase(std::remove_if(items.begin(), items.end(), [](const MenuItem& it) {
-                return it.kind == MenuItem::Kind::Item &&
-                       (it.label == L"Create shortcut" || it.label == L"Delete" || it.label == L"Rename" ||
-                        it.label == L"Compress to ZIP file");
-            }), items.end());
-        }
+        add(L"Show more options", Command::CtxShowMoreOptions, IconId::None, false, false,
+            more_options_enabled);
+        break;
+    }
+    case MenuKind::OpenWithSub:
+        add(L"Choose another app", Command::CtxOpenWith);
+        add(L"Notepad", Command::CtxEditNotepad);
+        break;
+    case MenuKind::SendToSub: {
+        const auto entries = selected_entries();
+        const bool can_send = std::any_of(entries.begin(), entries.end(),
+                                          [](const core::FileEntry* x) { return !x->is_drive; });
+        add(L"Desktop", Command::CtxSendDesktop, IconId::None, false, false, can_send);
+        add(L"Documents", Command::CtxSendDocuments, IconId::None, false, false, can_send);
+        add(L"Compressed (zipped) folder", Command::CtxSendZip, IconId::None, false, false, can_send);
         break;
     }
     default:
@@ -1987,6 +2095,13 @@ void ExplorerApp::execute_command(Command command)
         break;
     }
     case Command::CtxAddNetworkLocation: platform_.add_network_location(); break;
+    case Command::CtxEditNotepad: cmd_edit_notepad(); break;
+    case Command::CtxExtractHere: cmd_extract_here(); break;
+    case Command::CtxSendDesktop: cmd_send_to(core::KnownFolder::Desktop); break;
+    case Command::CtxSendDocuments: cmd_send_to(core::KnownFolder::Documents); break;
+    case Command::CtxSendZip: cmd_compress_selected(); break;
+    case Command::CtxShowMoreOptions: cmd_show_more_options(); break;
+    case Command::MoreSettings: open_settings(); break;
     default: break;
     }
 }
@@ -2024,6 +2139,304 @@ void ExplorerApp::on_thumb_done(const std::wstring& key, core::ThumbResult resul
         result.ok = false;
     thumb_cache_[key] = std::move(result);
     invalidate();
+}
+
+// ---- Settings (Win11 Fluent overlay) + explicit updates ----
+
+namespace {
+
+std::string utf8_of(const std::wstring& text)
+{
+    if (text.empty())
+        return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0,
+                                      nullptr, nullptr);
+    if (n <= 0)
+        return std::string();
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+const wchar_t* view_mode_name(core::ViewMode view)
+{
+    switch (view) {
+    case core::ViewMode::ExtraLarge: return L"Extra large icons";
+    case core::ViewMode::Large: return L"Large icons";
+    case core::ViewMode::Medium: return L"Medium icons";
+    case core::ViewMode::Small: return L"Small icons";
+    case core::ViewMode::List: return L"List";
+    case core::ViewMode::Details: return L"Details";
+    case core::ViewMode::Tiles: return L"Tiles";
+    case core::ViewMode::Content: return L"Content";
+    default: return L"Tiles";
+    }
+}
+
+}  // namespace
+
+void ExplorerApp::open_settings()
+{
+    close_menus();
+    settings_active_ = true;
+    settings_focus_ = 0;
+    hover_ = Hit{};
+    relayout();
+    invalidate();
+}
+
+void ExplorerApp::close_settings()
+{
+    if (!settings_active_)
+        return;
+    if (update_state_ == UpdateUiState::Downloading)
+        settings_cancel_download();
+    settings_active_ = false;
+    hover_ = Hit{};
+    invalidate();
+}
+
+bool ExplorerApp::settings_update_enabled() const
+{
+    if (platform_.is_dev())
+        return false;
+    return update_state_ != UpdateUiState::Checking && update_state_ != UpdateUiState::Downloading &&
+           update_state_ != UpdateUiState::Installing && update_state_ != UpdateUiState::Installed;
+}
+
+void ExplorerApp::settings_start_check()
+{
+    update_state_ = UpdateUiState::Checking;
+    update_status_ = L"Checking GitHub for the latest release...";
+    update_progress_ = 0;
+    update_error_stage_ = 0;
+    update_available_ = false;
+    invalidate();
+    platform_.check_for_updates([this](core::UpdateCheckResult result) { on_update_checked(std::move(result)); });
+}
+
+void ExplorerApp::settings_start_download()
+{
+    if (!update_available_)
+        return;
+    update_state_ = UpdateUiState::Downloading;
+    update_progress_ = 0;
+    update_status_ = L"Downloading and verifying the update...";
+    update_error_stage_ = 1;
+    invalidate();
+    platform_.download_update([this](int pct) { on_update_progress(pct); },
+                              [this](core::UpdateDownloadResult result) {
+                                  on_update_downloaded(std::move(result));
+                              });
+}
+
+void ExplorerApp::settings_start_install()
+{
+    if (!update_available_)
+        return;
+    update_state_ = UpdateUiState::Installing;
+    update_status_ = L"Installing update. LightExplorer will restart to finish.";
+    update_error_stage_ = 2;
+    invalidate();
+    platform_.install_update([this](core::UpdateInstallResult result) {
+        on_update_installed(std::move(result));
+    });
+}
+
+void ExplorerApp::settings_update_action()
+{
+    if (!settings_update_enabled())
+        return;
+    switch (update_state_) {
+    case UpdateUiState::Available:
+        settings_start_download();
+        break;
+    case UpdateUiState::Error:
+        if (update_error_stage_ == 2 && update_available_)
+            settings_start_install();
+        else if (update_error_stage_ == 1 && update_available_)
+            settings_start_download();
+        else
+            settings_start_check();
+        break;
+    default:
+        settings_start_check();
+        break;
+    }
+}
+
+void ExplorerApp::settings_cancel_download()
+{
+    if (update_state_ != UpdateUiState::Downloading)
+        return;
+    platform_.cancel_update_download();
+}
+
+void ExplorerApp::on_update_checked(core::UpdateCheckResult result)
+{
+    if (update_state_ != UpdateUiState::Checking)
+        return;
+    if (!result.ok) {
+        update_state_ = UpdateUiState::Error;
+        update_error_stage_ = 0;
+        update_available_ = false;
+        update_status_ = result.error.empty() ? L"Could not check for updates." : result.error;
+        invalidate();
+        return;
+    }
+    update_latest_version_ = result.latest_version;
+    update_available_ = result.available;
+    if (!result.available) {
+        update_state_ = UpdateUiState::UpToDate;
+        update_status_ = L"LightExplorer v" LIGHTEXPLORER_VERSION_WIDE L" is up to date.";
+    } else {
+        update_state_ = UpdateUiState::Available;
+        update_status_ = L"Version " + result.latest_version + L" is available.";
+    }
+    settings_clamp_focus();
+    invalidate();
+}
+
+void ExplorerApp::on_update_progress(int pct)
+{
+    if (update_state_ != UpdateUiState::Downloading)
+        return;
+    const int clamped = std::clamp(pct, 0, 100);
+    if (clamped != update_progress_) {
+        update_progress_ = clamped;
+        invalidate();
+    }
+}
+
+void ExplorerApp::on_update_downloaded(core::UpdateDownloadResult result)
+{
+    if (update_state_ != UpdateUiState::Downloading)
+        return;
+    if (result.cancelled) {
+        update_progress_ = 0;
+        update_state_ = UpdateUiState::Available;
+        update_status_ = L"Download cancelled. Version " + update_latest_version_ + L" is still available.";
+        settings_clamp_focus();
+        invalidate();
+        return;
+    }
+    if (!result.ok) {
+        update_state_ = UpdateUiState::Error;
+        update_error_stage_ = 1;
+        update_status_ = result.error.empty() ? L"Could not download the update." : result.error;
+        settings_clamp_focus();
+        invalidate();
+        return;
+    }
+    update_progress_ = 100;
+    settings_start_install();
+}
+
+void ExplorerApp::on_update_installed(core::UpdateInstallResult result)
+{
+    if (update_state_ != UpdateUiState::Installing)
+        return;
+    if (!result.ok) {
+        update_state_ = UpdateUiState::Error;
+        update_error_stage_ = 2;
+        update_status_ = result.error.empty() ? L"Could not install the update." : result.error;
+        settings_clamp_focus();
+        invalidate();
+        return;
+    }
+    update_state_ = UpdateUiState::Installed;
+    update_status_ = L"Update installed. LightExplorer will restart.";
+    update_progress_ = 100;
+    settings_clamp_focus();
+    invalidate();
+    // Real host: close now so the silent setup (waiting on our PID) can replace the exe and
+    // relaunch. In the harness on_close_ is unset, so the Installed state stays inspectable.
+    if (on_close_)
+        on_close_();
+}
+
+void ExplorerApp::settings_clamp_focus()
+{
+    const int count = settings_active_ && update_state_ == UpdateUiState::Downloading ? 3 : 2;
+    if (settings_focus_ < 0 || settings_focus_ >= count)
+        settings_focus_ = 0;
+}
+
+void ExplorerApp::settings_move_focus(int delta)
+{
+    const int count = update_state_ == UpdateUiState::Downloading ? 3 : 2;
+    settings_focus_ = ((settings_focus_ + delta) % count + count) % count;
+    invalidate();
+}
+
+void ExplorerApp::settings_activate_focus()
+{
+    if (settings_focus_ == 1) {
+        platform_.open_url(core::kUpdateRepoUrl);
+        return;
+    }
+    if (settings_focus_ == 2) {
+        if (update_state_ == UpdateUiState::Downloading)
+            settings_cancel_download();
+        return;
+    }
+    settings_update_action();
+}
+
+// ---- LightLink ("explorer") state ----
+
+void ExplorerApp::lightlink_tick()
+{
+    if (platform_.is_dev() || tabs_.empty())
+        return;
+    ++lightlink_tick_;
+    for (const std::string& cmd : platform_.lightlink_poll_commands()) {
+        if (cmd == "show_window" && on_show_window_)
+            on_show_window_();
+    }
+    const TabState& t = tab();
+    std::wstring folder;
+    if (core::is_this_pc(t.path)) {
+        folder = L"This PC";
+    } else {
+        const std::wstring norm = core::normalize_path_lexical(t.path);
+        folder = core::file_name(norm);
+        if (folder.empty()) {
+            std::wstring trimmed = norm;
+            while (!trimmed.empty() && (trimmed.back() == L'\\' || trimmed.back() == L'/'))
+                trimmed.pop_back();
+            folder = trimmed.empty() ? norm : trimmed;
+        }
+    }
+    const bool visible = !window_visible_ || window_visible_();
+    const int selected = static_cast<int>(core::selected_count(t.selected));
+    const int items = static_cast<int>(t.arrangement.items.size());
+    const std::string folder_a = utf8_of(folder);
+    const std::string view_a = utf8_of(view_mode_name(t.view));
+    const std::string visible_a = visible ? "1" : "0";
+    const std::string items_a = std::to_string(items);
+    const std::string selected_a = std::to_string(selected);
+    const std::string dark_a = theme_.dark ? "1" : "0";
+    const std::vector<std::pair<std::string, std::string>> fields = {
+        { "visible", visible_a },      { "folder_name", folder_a }, { "item_count", items_a },
+        { "selected_count", selected_a }, { "view", view_a },        { "dark", dark_a },
+    };
+    std::string serialized;
+    for (const auto& kv : fields) {
+        serialized += kv.first;
+        serialized += '=';
+        serialized += kv.second;
+        serialized += '\n';
+    }
+    const bool dirty = !lightlink_ever_published_ || serialized != lightlink_last_state_;
+    const bool heartbeat = lightlink_tick_ - lightlink_last_publish_tick_ >= 2;
+    if (!dirty && !heartbeat)
+        return;
+    if (platform_.lightlink_publish_state(fields)) {
+        lightlink_ever_published_ = true;
+        lightlink_last_state_ = serialized;
+        lightlink_last_publish_tick_ = lightlink_tick_;
+    }
 }
 
 }  // namespace ui

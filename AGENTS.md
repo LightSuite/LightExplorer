@@ -33,14 +33,14 @@ Read `docs/agents/memory.md` first and update it at task close.
 ## Build, tests, and harness
 
 - Fast iteration: `scripts\build.bat skip-tests` (compile only; app + DEV copy + setup).
-- Full gate: `cmd /c scripts\build.bat` -> `TEST_OK 200 checks`, builds
+- Full gate: `cmd /c scripts\build.bat` -> `TEST_OK 219 checks`, builds
   `LightExplorer.exe`, `LightExplorer-DEV.exe`, `LightExplorerSetup.exe`,
   `LightExplorerRender.exe`, prints `BUILD_OK`. MinGW-w64 UCRT64 required.
 - Harness: `build\LightExplorerRender.exe --render build\qa\renders [screen|all]` (default
   light-96 primary screens; `all` = light/dark x 96/144 matrix; extras incl. `home`,
-  `marquee`, `caption_hover`); `--flows build\qa\flows [flow|all]` (nav, menus, tabs,
-  selection, marquee, icons, theme, fileops, context -> `ASSERT`, `FLOWS_DONE flows=9
-  checks=187`). No `--qa` flag.
+  `marquee`, `caption_hover`, `settings*`); `--flows build\qa\flows [flow|all]` (nav, menus,
+  tabs, selection, marquee, icons, theme, fileops, context, settings, lightlink -> `ASSERT`,
+  `FLOWS_DONE flows=11 checks=274`). No `--qa` flag.
 - Real-file DEV fixtures: `python scripts\make-fixtures.py [--out <dir>]` (default
   `build\qa\fixtures`; dev-only, never packaged). Use it + `LightExplorer-DEV.exe --dev
   --path <folder>` for PrintWindow smoke of real icons/thumbnails/previews/toggles.
@@ -66,7 +66,11 @@ Read `docs/agents/memory.md` first and update it at task close.
 - Shell integration is HKCU-only and reversible: folder/background/drive verb keys and
   `LightExplorer.Open` for the default manager; uninstall restores `none` defaults when
   LightExplorer owned them, and never deletes user settings. Setup is per-user `asInvoker`.
-- No telemetry, no network, no updater. Never write another app's config.
+- Explicit user-requested updater only (GitHub Releases: `releases/latest`, setup/zip + `.sha256`
+  to `%TEMP%\LightExplorer-update`, BCrypt SHA-256, silent per-user setup `--wait-pid ...
+  --relaunch`); no telemetry/background checks, and all network/download/install actions are
+  blocked in DEV. LightLink (`explorer` key) state publishing and `show_window` command polling
+  are no-ops in DEV and cleared on shutdown. Never write another app's config.
 
 ## Invariants
 
@@ -83,8 +87,13 @@ Read `docs/agents/memory.md` first and update it at task close.
   thumbnails resolve on workers (LRU caches keyed by path + mtime + px), extension icons use
   the in-memory system image list, and the vector fallback draws while requests are pending.
 - Marquee: `marquee_rect()` and `update_marquee_selection()` are the single source for paint
-  and hit consistency; the Win32 host captures/ releases the mouse around it and cancels on
-  `WM_CAPTURECHANGED`; navigation resets it in `load_tab()`.
+  and hit consistency; the Win32 host captures/releases the mouse around it and cancels on
+  `WM_CAPTURECHANGED`; navigation resets it in `load_tab()`. Left-drag selects; right-button
+  hold/drag on empty content selects the same way and right release opens the context menu
+  for the current selection (item menu if any, background if none); Esc cancels without menu.
+- Settings/updates: one adaptive primary button + progress bar + Cancel during download; fake
+  updates stay pending in `FakePlatform` so each state is deterministic; DEV blocks requests,
+  downloads, installs and LightLink writes in both UI and platform layers.
 - Integration: default file manager uses HKCU `Directory\shell\LightExplorer.Open` and
   `Drive\shell\LightExplorer.Open` verbs selected as the `Directory\shell`/`Drive\shell`
   defaults; uninstall restores `none` when LightExplorer owned them (DEV rejects changes).
@@ -115,3 +124,5 @@ Read `docs/agents/memory.md` first and update it at task close.
 | DEV identity / walls | `app_identity`, `dev_data_dir_is_isolated`, `Win32Platform::set_as_background`, `set_shell_integration` | `core/model.*`, `platform/win32_platform.cpp`, `main.cpp` | `test_main` |
 | Settings / session | `settings_serialize/parse`, `load_settings`, `save_settings`, `current_settings` | `core/model.*`, `platform/win32_platform.cpp` | `test_main`, `--flows tabs` |
 | Explorer CLI / ON-OFF shortcuts | `parse_explorer_cli_flag`, `run_explorer_integration`, `explorer_start_menu_shortcuts` | `core/explorer_integration.h`, `core/platform.cpp`, `main.cpp`, `setup/setup.cpp` | `test_main` (FakePlatform; never real HKCU) |
+| Settings / updater / LightLink | `open_settings`, `settings_update_action`, `on_update_*`, `lightlink_tick`, `update_check_latest`, `update_download_verified`, `update_launch_installer` | `ui/explorer_app.cpp`, `ui/explorer_input.cpp`, `ui/explorer_paint.cpp`, `ui/explorer_layout.cpp`, `core/update.*`, `platform/update.*`, `platform/lightlink.*`, `platform/win32_platform.cpp`, `setup/setup.cpp` | `--flows settings`, `--flows lightlink`, `--render settings*`, `test_main` |
+| Classic shell context menu | `cmd_show_more_options`, `Win32Platform::show_classic_context_menu`, `handle_menu_message` | `ui/explorer_app.cpp`, `platform/win32_platform.cpp`, `ui/main_window.cpp` | `--flows context` (FakePlatform seam; real popup manual/DEV-blocked) |

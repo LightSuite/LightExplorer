@@ -65,6 +65,20 @@ public:
     void open_new_window(const std::wstring& path) override;
     void open_folder_options() override;
     void add_network_location() override;
+    bool show_classic_context_menu(const std::vector<std::wstring>& paths,
+                                   const std::wstring& folder_path, int screen_x,
+                                   int screen_y) override;
+    void open_in_notepad(const std::wstring& path) override;
+    void open_url(const std::wstring& url) override;
+    void check_for_updates(std::function<void(core::UpdateCheckResult)> done) override;
+    void download_update(std::function<void(int)> progress,
+                         std::function<void(core::UpdateDownloadResult)> done) override;
+    void cancel_update_download() override;
+    void install_update(std::function<void(core::UpdateInstallResult)> done) override;
+    bool lightlink_publish_state(
+        const std::vector<std::pair<std::string, std::string>>& fields) override;
+    std::vector<std::string> lightlink_poll_commands() override;
+    void lightlink_clear_state() override;
 
     core::OpResult set_as_background(const std::wstring& image_path) override;
     core::OpResult run_as_admin(const std::wstring& path) override;
@@ -79,6 +93,35 @@ public:
     void set_settings(const core::Settings& value) { settings = value; have_settings = true; }
 
     // ---- test hooks ----
+    void complete_update_check(core::UpdateCheckResult r)
+    {
+        auto cb = std::move(pending_update_check);
+        pending_update_check = nullptr;
+        if (cb)
+            cb(std::move(r));
+    }
+    void emit_update_progress(int pct)
+    {
+        if (update_progress_cb)
+            update_progress_cb(pct);
+    }
+    void complete_update_download(core::UpdateDownloadResult r)
+    {
+        auto cb = std::move(pending_update_download);
+        pending_update_download = nullptr;
+        update_progress_cb = nullptr;
+        if (update_download_cancelled)
+            r.cancelled = true;
+        if (cb)
+            cb(std::move(r));
+    }
+    void complete_update_install(core::UpdateInstallResult r)
+    {
+        auto cb = std::move(pending_update_install);
+        pending_update_install = nullptr;
+        if (cb)
+            cb(std::move(r));
+    }
     void put_dir(const std::wstring& full_path, uint64_t mtime, bool hidden = false);
     void put_file(const std::wstring& full_path, uint64_t size, uint64_t mtime, bool hidden = false,
                   const std::wstring& preview_text = std::wstring());
@@ -91,6 +134,26 @@ public:
     bool default_manager = false;
     bool fail_integration = false;
     bool have_settings = false;
+    bool invoke_shell_menu = false;  // when true, the fake reports a classic verb was invoked
+    // Update seam: calls stay pending until the harness completes them, so every UI state
+    // (checking / available / downloading / installing / error) can be driven deterministically.
+    std::function<void(core::UpdateCheckResult)> pending_update_check;
+    std::function<void(int)> update_progress_cb;
+    std::function<void(core::UpdateDownloadResult)> pending_update_download;
+    std::function<void(core::UpdateInstallResult)> pending_update_install;
+    int update_check_requests = 0;
+    int update_download_requests = 0;
+    int update_install_requests = 0;
+    int update_cancel_requests = 0;
+    bool update_download_cancelled = false;
+    // LightLink seam (key "explorer"): in-memory snapshots and queued commands.
+    struct LinkPublish {
+        std::vector<std::pair<std::string, std::string>> fields;
+    };
+    std::vector<LinkPublish> lightlink_publishes;
+    std::vector<std::string> lightlink_commands;
+    int lightlink_poll_count = 0;
+    bool lightlink_cleared = false;
     core::Settings settings;
     int save_count = 0;
     mutable int thumb_requests = 0;

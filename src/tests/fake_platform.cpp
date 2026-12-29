@@ -841,6 +841,76 @@ void FakePlatform::open_new_window(const std::wstring& path) { ops_log.push_back
 void FakePlatform::open_folder_options() { ops_log.push_back(L"folder_options"); }
 void FakePlatform::add_network_location() { ops_log.push_back(L"add_network_location"); }
 
+bool FakePlatform::show_classic_context_menu(const std::vector<std::wstring>& paths,
+                                             const std::wstring& folder_path, int screen_x,
+                                             int screen_y)
+{
+    std::wstring line = L"shell_menu:" + folder_path + L"|";
+    for (size_t i = 0; i < paths.size(); ++i) {
+        if (i)
+            line += L";";
+        line += paths[i];
+    }
+    line += L"@" + std::to_wstring(screen_x) + L"," + std::to_wstring(screen_y);
+    ops_log.push_back(line);
+    return invoke_shell_menu;
+}
+
+void FakePlatform::open_in_notepad(const std::wstring& path) { ops_log.push_back(L"notepad:" + path); }
+
+void FakePlatform::open_url(const std::wstring& url) { ops_log.push_back(L"url:" + url); }
+
+void FakePlatform::check_for_updates(std::function<void(core::UpdateCheckResult)> done)
+{
+    ++update_check_requests;
+    pending_update_check = std::move(done);
+}
+
+void FakePlatform::download_update(std::function<void(int)> progress,
+                                   std::function<void(core::UpdateDownloadResult)> done)
+{
+    ++update_download_requests;
+    update_download_cancelled = false;
+    update_progress_cb = std::move(progress);
+    pending_update_download = std::move(done);
+}
+
+void FakePlatform::cancel_update_download()
+{
+    ++update_cancel_requests;
+    update_download_cancelled = true;
+}
+
+void FakePlatform::install_update(std::function<void(core::UpdateInstallResult)> done)
+{
+    ++update_install_requests;
+    pending_update_install = std::move(done);
+}
+
+bool FakePlatform::lightlink_publish_state(const std::vector<std::pair<std::string, std::string>>& fields)
+{
+    if (dev_flag)
+        return false;
+    lightlink_publishes.push_back(LinkPublish{ fields });
+    return true;
+}
+
+std::vector<std::string> FakePlatform::lightlink_poll_commands()
+{
+    ++lightlink_poll_count;
+    if (dev_flag)
+        return {};
+    std::vector<std::string> out;
+    out.swap(lightlink_commands);
+    return out;
+}
+
+void FakePlatform::lightlink_clear_state()
+{
+    if (!dev_flag)
+        lightlink_cleared = true;
+}
+
 core::OpResult FakePlatform::run_as_admin(const std::wstring& path)
 {
     ops_log.push_back(L"run_as_admin:" + path);

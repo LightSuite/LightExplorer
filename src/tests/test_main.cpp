@@ -4,6 +4,8 @@
 #include <vector>
 
 #include "core/model.h"
+#include "core/ui_scale.h"
+#include "core/update.h"
 #include "fake_platform.h"
 
 namespace {
@@ -561,10 +563,71 @@ void test_explorer_integration_cli()
     check(std::wstring(core::explorer_desktop_shortcut_name()) == L"LightExplorer.lnk", "setup.desktop_name");
 }
 
+void test_update_helpers()
+{
+    check(core::compare_versions(L"v0.2.0", L"0.1.9") > 0, "update.compare_newer");
+    check(core::compare_versions(L"0.1.9", L"v0.1.9") == 0, "update.compare_equal");
+    check(core::compare_versions(L"v0.1.8", L"0.1.9") < 0, "update.compare_older");
+    const std::wstring setup_json =
+        L"{\"tag_name\":\"v0.2.0\",\"html_url\":\"https://github.com/LightSuite/LightExplorer/releases/tag/v0.2.0\","
+        L"\"assets\":[{\"name\":\"LightExplorer-v0.2.0-win64-setup.exe\",\"size\":4200000,"
+        L"\"browser_download_url\":\"https://github.com/LightSuite/LightExplorer/releases/download/v0.2.0/LightExplorer-v0.2.0-win64-setup.exe\"},"
+        L"{\"name\":\"LightExplorer-v0.2.0-win64-setup.exe.sha256\",\"size\":80,"
+        L"\"browser_download_url\":\"https://github.com/LightSuite/LightExplorer/releases/download/v0.2.0/LightExplorer-v0.2.0-win64-setup.exe.sha256\"},"
+        L"{\"name\":\"LightExplorer-v0.2.0-win64.zip\",\"size\":4000000,"
+        L"\"browser_download_url\":\"https://github.com/LightSuite/LightExplorer/releases/download/v0.2.0/LightExplorer-v0.2.0-win64.zip\"}]}";
+    const core::UpdateReleaseInfo setup_rel = core::parse_latest_release_json(setup_json);
+    bool is_setup = false;
+    const core::UpdateAsset* setup_asset = core::pick_install_asset(setup_rel, is_setup);
+    check(setup_rel.valid && setup_rel.tag == L"v0.2.0" && is_setup && setup_asset &&
+              setup_asset->name == L"LightExplorer-v0.2.0-win64-setup.exe" &&
+              core::find_checksum_asset(setup_rel, *setup_asset) != nullptr,
+          "update.parse_setup_asset");
+    const std::wstring zip_json =
+        L"{\"tag_name\":\"v0.2.1\",\"html_url\":\"https://github.com/LightSuite/LightExplorer/releases/tag/v0.2.1\","
+        L"\"assets\":[{\"name\":\"LightExplorer-v0.2.1-win64.zip\",\"size\":4000000,"
+        L"\"browser_download_url\":\"https://github.com/LightSuite/LightExplorer/releases/download/v0.2.1/LightExplorer-v0.2.1-win64.zip\"},"
+        L"{\"name\":\"LightExplorer-v0.2.1-win64.zip.sha256\",\"size\":80,"
+        L"\"browser_download_url\":\"https://github.com/LightSuite/LightExplorer/releases/download/v0.2.1/LightExplorer-v0.2.1-win64.zip.sha256\"}]}";
+    const core::UpdateReleaseInfo zip_rel = core::parse_latest_release_json(zip_json);
+    bool zip_is_setup = true;
+    const core::UpdateAsset* zip_asset = core::pick_install_asset(zip_rel, zip_is_setup);
+    check(zip_rel.valid && !zip_is_setup && zip_asset && zip_asset->name == L"LightExplorer-v0.2.1-win64.zip" &&
+              core::find_checksum_asset(zip_rel, *zip_asset) != nullptr,
+          "update.parse_zip_fallback");
+    const std::wstring bad_json =
+        L"{\"tag_name\":\"v9.9.9\",\"html_url\":\"https://github.com/Evil/LightExplorer/releases/tag/v9.9.9\","
+        L"\"assets\":[{\"name\":\"LightExplorer-v9.9.9-win64-setup.exe\","
+        L"\"browser_download_url\":\"https://evil.example/LightExplorer-setup.exe\"}]}";
+    check(!core::parse_latest_release_json(bad_json).valid && !core::is_allowed_update_url(L"https://evil.example/x.exe") &&
+              core::is_allowed_update_url(L"https://github.com/LightSuite/LightExplorer/releases/download/v0.2.0/x.exe"),
+          "update.reject_untrusted_url");
+    const std::wstring hash = L"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    check(core::extract_sha256_hex(L"  " + hash + L"  LightExplorer-v0.2.0-win64-setup.exe\n") == hash &&
+              core::sha256_equal_hex(hash, L"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789ABCDEF") &&
+              !core::sha256_equal_hex(hash, hash.substr(0, 63)) &&
+              core::extract_sha256_hex(L"missing").empty(),
+          "update.sha256_sidecar");
+}
+
+void test_ui_scale()
+{
+    check(core::resolve_ui_dpi(96, 1920, 1040, 1220, 780) == 96, "uiscale.1080p_baseline");
+    check(core::resolve_ui_dpi(96, 2560, 1400, 1220, 780) == 129, "uiscale.1440p");
+    check(core::resolve_ui_dpi(96, 3840, 2120, 1220, 780) == 196, "uiscale.4k_100pct");
+    check(core::resolve_ui_dpi(144, 3840, 2120, 1220, 780) == 196, "uiscale.4k_monitor_dpi");
+    check(core::resolve_ui_dpi(240, 2560, 1400, 1220, 780) == 151, "uiscale.1440p_250pct_fit");
+    check(core::resolve_ui_dpi(96, 1366, 728, 1220, 780) == 80, "uiscale.768p_notebook");
+    check(core::resolve_ui_dpi(0, 1920, 1040, 1220, 780) == 96, "uiscale.zero_dpi_fallback");
+    check(core::resolve_ui_dpi(120, 0, 0, 1220, 780) == 120, "uiscale.no_work_area_fallback");
+    check(core::resolve_ui_dpi(96, 7680, 4240, 1220, 780) == 240, "uiscale.max_clamp");
+}
+
 }  // namespace
 
 int wmain()
 {
+    test_ui_scale();
     test_identity_and_dev();
     test_paths_and_types();
     test_formatting();
@@ -573,6 +636,7 @@ int wmain()
     test_fake_platform();
     test_icon_and_thumb_cache();
     test_explorer_integration_cli();
+    test_update_helpers();
     if (g_fails > 0) {
         std::printf("TEST_FAILED %d/%d\n", g_fails, g_checks);
         return 1;

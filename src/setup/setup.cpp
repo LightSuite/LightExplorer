@@ -31,6 +31,8 @@ struct Options {
     bool no_shortcuts = false;
     bool no_launch = false;
     bool no_shell = false;
+    bool relaunch = false;
+    unsigned long wait_pid = 0;
     std::wstring dir;
 };
 
@@ -210,6 +212,8 @@ Options parse_args()
             else if (arg == L"--no-shortcuts") o.no_shortcuts = true;
             else if (arg == L"--no-launch") o.no_launch = true;
             else if (arg == L"--no-shell") o.no_shell = true;
+            else if (arg == L"--relaunch") o.relaunch = true;
+            else if (arg == L"--wait-pid" && i + 1 < argc) o.wait_pid = wcstoul(argv[++i], nullptr, 10);
             else if (arg == L"--dir" && i + 1 < argc) o.dir = argv[++i];
         }
         LocalFree(argv);
@@ -231,13 +235,28 @@ int do_install(Options& o)
         if (MessageBoxW(nullptr, prompt.c_str(), L"LightExplorer Setup", MB_ICONQUESTION | MB_YESNO) != IDYES)
             return 1;
     }
+    if (o.wait_pid != 0) {
+        // Update flow: wait for the running instance to exit and release the exe lock.
+        HANDLE proc = OpenProcess(SYNCHRONIZE, FALSE, o.wait_pid);
+        if (proc) {
+            WaitForSingleObject(proc, 20000);
+            CloseHandle(proc);
+        }
+    }
     if (SHCreateDirectoryExW(nullptr, o.dir.c_str(), nullptr) != ERROR_SUCCESS &&
         GetFileAttributesW(o.dir.c_str()) == INVALID_FILE_ATTRIBUTES) {
         if (!o.silent)
             MessageBoxW(nullptr, L"Could not create the installation folder.", L"LightExplorer Setup", MB_ICONERROR);
         return 2;
     }
-    if (!write_embedded_exe(exe)) {
+    bool written = write_embedded_exe(exe);
+    if (!written && o.wait_pid != 0) {
+        for (int attempt = 0; attempt < 25 && !written; ++attempt) {
+            Sleep(200);
+            written = write_embedded_exe(exe);
+        }
+    }
+    if (!written) {
         if (!o.silent)
             MessageBoxW(nullptr,
                         L"Could not write LightExplorer.exe. Close any running LightExplorer and try again.",
@@ -279,7 +298,7 @@ int do_install(Options& o)
     reg_set_dw(HKEY_CURRENT_USER, kUninstallKey, L"EstimatedSize", 4096);
 
     console_line(L"SETUP_OK installed=" + exe);
-    if (!o.no_launch && !o.silent) {
+    if ((!o.no_launch && !o.silent) || o.relaunch) {
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
         sei.lpFile = exe.c_str();

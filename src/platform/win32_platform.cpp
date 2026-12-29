@@ -22,9 +22,16 @@
 #include <wincodec.h>
 #include <gdiplus.h>
 
+#include "app_version.h"
+#include "lightlink.h"
 #include "shell_image.h"
+#include "update.h"
 
 namespace platform {
+
+namespace {
+constexpr const char* kLinkKeyExplorer = "explorer";
+}
 
 struct Win32Platform::Shared {
     Dispatch dispatch;
@@ -1319,6 +1326,164 @@ void Win32Platform::add_network_location()
     ShellExecuteExW(&sei);
 }
 
+void Win32Platform::open_in_notepad(const std::wstring& path)
+{
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = L"open";
+    sei.lpFile = L"notepad.exe";
+    const std::wstring params = L"\"" + path + L"\"";
+    sei.lpParameters = params.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei)) {
+        sei.lpFile = path.c_str();
+        sei.lpParameters = nullptr;
+        ShellExecuteExW(&sei);
+    }
+}
+
+bool Win32Platform::handle_menu_message(unsigned int msg, unsigned long long wparam, long long lparam,
+                                        long long* result)
+{
+    if (result)
+        *result = 0;
+    auto* menu2 = static_cast<IContextMenu2*>(active_menu_);
+    if (!menu2)
+        return false;
+    if (msg != WM_DRAWITEM && msg != WM_MEASUREITEM && msg != WM_MENUCHAR &&
+        msg != WM_INITMENUPOPUP)
+        return false;
+    menu2->HandleMenuMsg(msg, static_cast<WPARAM>(wparam), static_cast<LPARAM>(lparam));
+    return true;
+}
+
+bool Win32Platform::show_classic_context_menu(const std::vector<std::wstring>& paths,
+                                              const std::wstring& folder_path, int screen_x,
+                                              int screen_y)
+{
+    // DEV never loads third-party shell extensions; the harness uses FakePlatform instead.
+    if (dev_ || !owner_)
+        return false;
+    const HWND hwnd = static_cast<HWND>(owner_);
+
+    struct Pidl {
+        PIDLIST_ABSOLUTE p = nullptr;
+        ~Pidl()
+        {
+            if (p)
+                CoTaskMemFree(p);
+        }
+        Pidl() = default;
+        Pidl(const Pidl&) = delete;
+        Pidl& operator=(const Pidl&) = delete;
+    };
+    auto parse = [](const std::wstring& path, PIDLIST_ABSOLUTE* out) {
+        *out = nullptr;
+        if (path.empty())
+            return false;
+        SFGAOF attrs = 0;
+        return SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, out, 0, &attrs)) && *out;
+    };
+
+    // COM STA is already initialized on the UI thread; every interface below is released on
+    // all paths so a misbehaving handler cannot leak or keep the popup alive.
+    IContextMenu* menu = nullptr;
+    if (paths.empty()) {
+        // Folder background: IContextMenu for the folder itself with an empty child list.
+        if (folder_path.empty())
+            return false;
+        Pidl folder;
+        if (!parse(folder_path, &folder.p))
+            return false;
+        IShellFolder* sf = nullptr;
+        if (FAILED(SHBindToObject(nullptr, folder.p, nullptr, IID_IShellFolder,
+                                  reinterpret_cast<void**>(&sf))) ||
+            !sf)
+            return false;
+        const HRESULT hr = sf->GetUIObjectOf(hwnd, 0, nullptr, IID_IContextMenu, nullptr,
+                                             reinterpret_cast<void**>(&menu));
+        sf->Release();
+        if (FAILED(hr) || !menu)
+            return false;
+    } else {
+        std::vector<std::unique_ptr<Pidl>> abs;
+        for (const auto& path : paths) {
+            auto pidl = std::make_unique<Pidl>();
+            if (!parse(path, &pidl->p))
+                break;
+            abs.push_back(std::move(pidl));
+        }
+        if (abs.empty())
+            return false;
+        // Items in different folders (e.g. drives) fall back to the first item only.
+        bool same_parent = true;
+        for (size_t i = 1; i < abs.size(); ++i) {
+            if (!core::iequals(core::parent_path(paths[i]), core::parent_path(paths[0]))) {
+                same_parent = false;
+                break;
+            }
+        }
+        if (!same_parent)
+            abs.resize(1);
+        IShellFolder* parent = nullptr;
+        PCUITEMID_CHILD first = nullptr;
+        if (FAILED(SHBindToParent(abs[0]->p, IID_IShellFolder, reinterpret_cast<void**>(&parent),
+                                  &first)) ||
+            !parent)
+            return false;
+        std::vector<PCUITEMID_CHILD> children;
+        children.reserve(abs.size());
+        for (const auto& a : abs) {
+            if (PCUITEMID_CHILD child = ILFindLastID(reinterpret_cast<PCUIDLIST_RELATIVE>(a->p)))
+                children.push_back(child);
+        }
+        HRESULT hr = E_FAIL;
+        if (!children.empty())
+            hr = parent->GetUIObjectOf(hwnd, static_cast<UINT>(children.size()), children.data(),
+                                       IID_IContextMenu, nullptr, reinterpret_cast<void**>(&menu));
+        parent->Release();
+        if (FAILED(hr) || !menu)
+            return false;
+    }
+
+    HMENU popup = CreatePopupMenu();
+    if (!popup) {
+        menu->Release();
+        return false;
+    }
+    bool invoked = false;
+    if (SUCCEEDED(menu->QueryContextMenu(popup, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE))) {
+        // Forward owner-draw/menu messages to the handler so extension items render properly.
+        IContextMenu2* menu2 = nullptr;
+        menu->QueryInterface(IID_IContextMenu2, reinterpret_cast<void**>(&menu2));
+        active_menu_ = menu2;
+        SetForegroundWindow(hwnd);
+        const UINT cmd = static_cast<UINT>(
+            TrackPopupMenuEx(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen_x, screen_y, hwnd, nullptr));
+        active_menu_ = nullptr;
+        if (menu2)
+            menu2->Release();
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        if (cmd >= 1) {
+            CMINVOKECOMMANDINFOEX info{};
+            info.cbSize = sizeof(info);
+            info.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+            info.hwnd = hwnd;
+            info.lpVerb = MAKEINTRESOURCEA(cmd - 1);
+            info.lpVerbW = MAKEINTRESOURCEW(cmd - 1);
+            info.nShow = SW_SHOWNORMAL;
+            info.ptInvoke.x = screen_x;
+            info.ptInvoke.y = screen_y;
+            if (SUCCEEDED(menu->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&info))))
+                invoked = true;
+        }
+    }
+    DestroyMenu(popup);
+    menu->Release();
+    return invoked;
+}
+
 core::OpResult Win32Platform::run_as_admin(const std::wstring& path)
 {
     core::OpResult r;
@@ -1513,6 +1678,184 @@ void Win32Platform::save_settings(const core::Settings& settings)
     if (dev_ && !paths_valid_)
         return;
     write_text_atomic(settings_path(), core::settings_serialize(settings));
+}
+
+void Win32Platform::open_url(const std::wstring& url)
+{
+    if (url.rfind(L"https://", 0) != 0 && url.rfind(L"http://", 0) != 0)
+        return;
+    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+// ---- Explicit in-app updates (GitHub Releases; blocked in DEV) ----
+
+void Win32Platform::check_for_updates(std::function<void(core::UpdateCheckResult)> done)
+{
+    if (dev_) {
+        core::UpdateCheckResult r;
+        r.current_version = LIGHTEXPLORER_VERSION_WIDE;
+        r.error = L"Updates are disabled in DEV mode.";
+        if (done)
+            done(r);
+        return;
+    }
+    auto shared = shared_;
+    auto info = std::make_shared<UpdateDownloadInfo>();
+    update_info_ = info;
+    const std::wstring current = LIGHTEXPLORER_VERSION_WIDE;
+    std::thread([shared, info, current, done]() {
+        core::UpdateCheckResult r;
+        UpdateDownloadInfo detail;
+        const bool ok = update_check_latest(current, r, &detail);
+        if (ok)
+            *info = detail;
+        if (shared && shared->dispatch) {
+            shared->dispatch([done, r]() {
+                if (done)
+                    done(r);
+            });
+        }
+    }).detach();
+}
+
+void Win32Platform::download_update(std::function<void(int)> progress,
+                                    std::function<void(core::UpdateDownloadResult)> done)
+{
+    if (dev_) {
+        core::UpdateDownloadResult r;
+        r.error = L"Updates are disabled in DEV mode.";
+        if (done)
+            done(r);
+        return;
+    }
+    auto info = update_info_;
+    if (!info || info->asset_url.empty()) {
+        core::UpdateDownloadResult r;
+        r.error = L"No update is available to download.";
+        if (done)
+            done(r);
+        return;
+    }
+    auto shared = shared_;
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    download_cancel_ = cancel;
+    auto path = std::make_shared<std::wstring>();
+    downloaded_update_ = path;
+    const UpdateDownloadInfo copy = *info;
+    std::thread([shared, copy, cancel, path, progress, done]() {
+        core::UpdateDownloadResult r;
+        std::wstring out_path;
+        std::wstring error;
+        bool cancelled = false;
+        auto report_progress = [shared, progress](int pct) {
+            if (shared && shared->dispatch) {
+                shared->dispatch([progress, pct]() {
+                    if (progress)
+                        progress(pct);
+                });
+            }
+        };
+        const bool ok = update_download_verified(copy, report_progress, cancel, out_path, cancelled, error);
+        if (ok)
+            *path = out_path;
+        r.ok = ok;
+        r.cancelled = cancelled;
+        r.error = error;
+        if (shared && shared->dispatch) {
+            shared->dispatch([done, r]() {
+                if (done)
+                    done(r);
+            });
+        }
+    }).detach();
+}
+
+void Win32Platform::cancel_update_download()
+{
+    auto cancel = download_cancel_;
+    if (cancel)
+        cancel->store(true);
+}
+
+void Win32Platform::install_update(std::function<void(core::UpdateInstallResult)> done)
+{
+    if (dev_) {
+        core::UpdateInstallResult r;
+        r.error = L"Updates are disabled in DEV mode.";
+        if (done)
+            done(r);
+        return;
+    }
+    auto path = downloaded_update_;
+    auto info = update_info_;
+    if (!path || path->empty() || !info) {
+        core::UpdateInstallResult r;
+        r.error = L"The update has not been downloaded.";
+        if (done)
+            done(r);
+        return;
+    }
+    auto shared = shared_;
+    const std::wstring file = *path;
+    const bool is_setup = info->is_setup;
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+    std::thread([shared, file, is_setup, pid, done]() {
+        core::UpdateInstallResult r;
+        std::wstring error;
+        r.ok = update_launch_installer(file, is_setup, pid, error);
+        r.error = error;
+        if (shared && shared->dispatch) {
+            shared->dispatch([done, r]() {
+                if (done)
+                    done(r);
+            });
+        }
+    }).detach();
+}
+
+// ---- LightLink ("explorer") state publishing; never touches disk in DEV ----
+
+bool Win32Platform::lightlink_publish_state(
+    const std::vector<std::pair<std::string, std::string>>& fields)
+{
+    if (dev_)
+        return false;
+    if (!lightlink_init(kLinkKeyExplorer))
+        return false;
+    LightLinkState st;
+    lightlink_state_clear(&st);
+    for (const auto& kv : fields)
+        lightlink_state_set(&st, kv.first.c_str(), kv.second.c_str());
+    return lightlink_publish(kLinkKeyExplorer, &st) != 0;
+}
+
+std::vector<std::string> Win32Platform::lightlink_poll_commands()
+{
+    std::vector<std::string> out;
+    if (dev_)
+        return out;
+    struct Collector {
+        std::vector<std::string>* out;
+    } collector{ &out };
+    ::lightlink_poll_commands(kLinkKeyExplorer,
+                              [](const char* cmd, const char*, void* user) {
+                                  if (cmd && user)
+                                      static_cast<Collector*>(user)->out->push_back(cmd);
+                              },
+                              &collector);
+    return out;
+}
+
+void Win32Platform::lightlink_clear_state()
+{
+    if (dev_)
+        return;
+    char local[MAX_PATH] = "";
+    const DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", local, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH)
+        return;
+    const std::string path = std::string(local) + "\\LightSuite\\link\\state\\explorer.state";
+    DeleteFileA(path.c_str());
 }
 
 }  // namespace platform

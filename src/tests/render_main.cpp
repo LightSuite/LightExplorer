@@ -21,6 +21,7 @@
 #include <objbase.h>
 #include <wincodec.h>
 
+#include "app_version.h"
 #include "core/model.h"
 #include "fake_platform.h"
 #include "ui/explorer_app.h"
@@ -174,7 +175,7 @@ void click(ExplorerApp& app, int x, int y, bool ctrl = false, bool shift = false
 {
     app.mouse_move(x, y);
     app.mouse_down(x, y, right, ctrl, shift, double_click);
-    app.mouse_up(x, y);
+    app.mouse_up(x, y, right);
 }
 
 void click_rect(ExplorerApp& app, RECT r, bool ctrl = false, bool shift = false, bool right = false)
@@ -319,6 +320,8 @@ bool is_known_screen(const std::wstring& screen)
         L"details", L"details_group", L"context", L"context_bg", L"delete_confirm", L"more_menu",
         L"show_sub", L"tiles", L"list", L"content", L"medium", L"small", L"xl", L"search",
         L"rename", L"group_grid", L"home", L"marquee", L"caption_hover", L"sidebar_resized",
+        L"settings", L"settings_checking", L"settings_uptodate", L"settings_available",
+        L"settings_downloading", L"settings_error", L"settings_installed",
     };
     for (const wchar_t* name : kAll)
         if (screen == name)
@@ -326,8 +329,10 @@ bool is_known_screen(const std::wstring& screen)
     return false;
 }
 
-bool setup_screen(ExplorerApp& app, const std::wstring& screen)
+bool setup_screen(AppFixture& f, const std::wstring& screen)
 {
+    ExplorerApp& app = *f.app;
+    tests::FakePlatform& fake = f.fake;
     const std::wstring home = L"C:\\Users\\Alex";
     if (screen == L"thispc")
         return true;
@@ -481,6 +486,62 @@ bool setup_screen(ExplorerApp& app, const std::wstring& screen)
         app.mouse_up(x + 100, y);
         return app.nav_width() == 322 && app.layout().nav_pane.right == 322;
     }
+    if (screen.rfind(L"settings", 0) == 0) {
+        app.navigate(home + L"\\Documents");
+        app.open_settings();
+        if (screen == L"settings")
+            return app.settings_active() && app.update_state() == UpdateUiState::Idle;
+        auto click_update = [&]() {
+            const RECT b = app.layout().settings_update;
+            click_rect(app, b);
+        };
+        click_update();
+        if (app.update_state() != UpdateUiState::Checking)
+            return false;
+        if (screen == L"settings_checking")
+            return true;
+        auto check_result = [&](bool ok, bool available) {
+            core::UpdateCheckResult r;
+            r.ok = ok;
+            r.available = available;
+            r.current_version = LIGHTEXPLORER_VERSION_WIDE;
+            r.latest_version = available ? L"v0.2.0" : LIGHTEXPLORER_VERSION_WIDE;
+            r.release_url = L"https://github.com/LightSuite/LightExplorer/releases/tag/v0.2.0";
+            r.error = ok ? L"" : L"GitHub refused the request (HTTP 403). The API rate limit may be reached; try again later.";
+            fake.complete_update_check(r);
+        };
+        if (screen == L"settings_uptodate") {
+            check_result(true, false);
+            return app.update_state() == UpdateUiState::UpToDate;
+        }
+        check_result(true, true);
+        if (app.update_state() != UpdateUiState::Available)
+            return false;
+        if (screen == L"settings_available")
+            return true;
+        if (screen == L"settings_error") {
+            click_update();
+            fake.emit_update_progress(37);
+            fake.complete_update_download({ false, false, L"The downloaded update failed SHA-256 verification." });
+            return app.update_state() == UpdateUiState::Error;
+        }
+        click_update();
+        if (app.update_state() != UpdateUiState::Downloading)
+            return false;
+        if (screen == L"settings_downloading") {
+            fake.emit_update_progress(42);
+            return app.update_progress() == 42;
+        }
+        if (screen == L"settings_installed") {
+            fake.emit_update_progress(100);
+            fake.complete_update_download({ true, false, L"" });
+            if (app.update_state() != UpdateUiState::Installing)
+                return false;
+            fake.complete_update_install({ true, L"" });
+            return app.update_state() == UpdateUiState::Installed;
+        }
+        return false;
+    }
     return false;
 }
 
@@ -504,7 +565,7 @@ bool render_screen(const std::filesystem::path& out_dir, const std::wstring& scr
     const int w = MulDiv(1200, dpi, 96);
     const int h = MulDiv(760, dpi, 96);
     boot(f, w, h, dpi, variant.dark ? 2 : 1);
-    if (!setup_screen(*f.app, screen)) {
+    if (!setup_screen(f, screen)) {
         std::printf("RENDER_FAIL setup %ls\n", screen.c_str());
         return false;
     }
@@ -879,7 +940,7 @@ void flow_menus(FlowReport& r)
     // More menu (reference layout) + Options submenu + DEV walls.
     click_rect(app, app.layout().btn_more);
     const bool more_ok = app.menus().size() == 1 && app.menus()[0].kind == MenuKind::More &&
-                         app.menus()[0].items.size() == 10 &&
+                         app.menus()[0].items.size() == 12 &&
                          app.menus()[0].items[0].label == L"Compress to ZIP file" &&
                          app.menus()[0].items[1].label == L"Add to favorites" &&
                          app.menus()[0].items[2].label == L"Copy path" &&
@@ -889,6 +950,10 @@ void flow_menus(FlowReport& r)
                          app.menus()[0].items[8].label == L"Properties" &&
                          app.menus()[0].items[9].label == L"Options" &&
                          app.menus()[0].items[9].submenu == MenuKind::MoreOptions &&
+                         app.menus()[0].items[10].kind == MenuItem::Kind::Separator &&
+                         app.menus()[0].items[11].label == L"Settings" &&
+                         app.menus()[0].items[11].command == Command::MoreSettings &&
+                         app.menus()[0].items[11].icon == IconId::MoreOptions &&
                          !app.menus()[0].items[0].enabled;  // nothing selected yet
     r.check("more_menu_open", more_ok);
     if (!app.menus().empty())
@@ -1128,6 +1193,69 @@ void flow_marquee(FlowReport& r)
     r.check("shift_marquee_additive", app.marquee_active() && core::selected_count(t.selected) == expected + 1);
     app.mouse_up(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6);
 
+    // Right-button hold/drag: same live marquee; release opens the item context menu for the
+    // resulting selection; Esc cancels without a menu; plain right-click stays background.
+    app.mouse_down(ex, ey, true, false, false, false);
+    r.check("right_drag_starts_marquee", app.marquee_active() && app.marquee_from_right() && app.mouse_captured());
+    app.mouse_move(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6);
+    const RECT rmr = app.marquee_rect();
+    r.check("right_marquee_live_selects", rmr.right > rmr.left && rmr.bottom > rmr.top &&
+                                              core::selected_count(t.selected) == expected &&
+                                              t.selected[0] != 0 && t.selected[1] == 0);
+    app.mouse_up(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6, true);
+    const bool right_item_menu =
+        app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context &&
+        menu_item_by_label(app.menus()[0], L"Open") != nullptr &&
+        menu_item_by_label(app.menus()[0], L"Show more options") != nullptr &&
+        menu_item_by_label(app.menus()[0], L"View") == nullptr;
+    r.check("right_drag_release_opens_item_menu", !app.marquee_active() && !app.marquee_from_right() &&
+                                                     core::selected_count(t.selected) == expected &&
+                                                     right_item_menu);
+    app.key_down(VK_ESCAPE, false, false, false);
+
+    app.mouse_down(ex, ey, true, false, false, false);
+    app.mouse_move(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6);
+    app.key_down(VK_ESCAPE, false, false, false);
+    r.check("right_drag_esc_cancels", !app.marquee_active() && core::selected_count(t.selected) == 0);
+    app.mouse_up(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6, true);
+    r.check("right_drag_esc_no_menu", app.menus().empty() && core::selected_count(t.selected) == 0);
+
+    // Plain right-click (no movement) opens the background menu and clears selection.
+    app.mouse_down(ex, ey, true, false, false, false);
+    app.mouse_up(ex, ey, true);
+    r.check("plain_right_click_background_menu",
+            app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context &&
+                menu_item_by_label(app.menus()[0], L"View") != nullptr &&
+                core::selected_count(t.selected) == 0);
+    app.key_down(VK_ESCAPE, false, false, false);
+
+    // Ctrl+right-drag is additive like Ctrl+left-drag and opens the item menu on release.
+    click_item(app, 1);
+    app.mouse_down(ex, ey, true, true, false, false);
+    app.mouse_move(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6);
+    const bool r_ctrl = core::selected_count(t.selected) == expected + 1 && t.selected[1] != 0;
+    app.mouse_up(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6, true);
+    r.check("right_ctrl_marquee_additive",
+            r_ctrl && app.menus().size() == 1 &&
+                menu_item_by_label(app.menus()[0], L"Open") != nullptr &&
+                menu_item_by_label(app.menus()[0], L"View") == nullptr);
+    app.key_down(VK_ESCAPE, false, false, false);
+    app.mouse_down(ex, ey, false, false, false, false);
+    app.mouse_up(ex, ey);
+
+    // Right-press on an item keeps existing behavior: no marquee, item menu immediately.
+    int rx = 0, ry = 0;
+    r.check("item_center_right_ok", item_center(app, 2, rx, ry));
+    app.mouse_down(rx, ry, true, false, false, false);
+    r.check("right_item_press_no_marquee",
+            !app.marquee_active() && app.menus().size() == 1 &&
+                menu_item_by_label(app.menus()[0], L"Open") != nullptr &&
+                menu_item_by_label(app.menus()[0], L"View") == nullptr);
+    app.mouse_up(rx, ry, true);
+    r.check("right_item_stays_item_menu", app.menus().size() == 1 &&
+                                              menu_item_by_label(app.menus()[0], L"Open") != nullptr);
+    app.key_down(VK_ESCAPE, false, false, false);
+
     // Dragging from an item must never start a marquee.
     int ix = 0, iy = 0;
     r.check("item_center_ok", item_center(app, 2, ix, iy));
@@ -1162,6 +1290,19 @@ void flow_marquee(FlowReport& r)
         app.mouse_up(static_cast<int>(v.left) + 18, static_cast<int>(v.top) + 40);
         r.check(vc.name, has_empty && vmr.right > vmr.left && vmr.bottom > vmr.top && vcnt >= 1 &&
                              !app.marquee_active());
+        // Right-button drag uses the same marquee in every view and opens the item menu.
+        app.mouse_down(vx, vy, true, false, false, false);
+        app.mouse_move(static_cast<int>(v.left) + 18, static_cast<int>(v.top) + 40);
+        const bool r_active = app.marquee_active() && app.marquee_from_right();
+        const RECT rmr = app.marquee_rect();
+        app.mouse_up(static_cast<int>(v.left) + 18, static_cast<int>(v.top) + 40, true);
+        const bool r_menu = app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context &&
+                            menu_item_by_label(app.menus()[0], L"Open") != nullptr &&
+                            menu_item_by_label(app.menus()[0], L"View") == nullptr;
+        const std::string right_name = std::string(vc.name) + "_right_drag_menu";
+        r.check(right_name.c_str(), has_empty && r_active && rmr.right > rmr.left &&
+                                        rmr.bottom > rmr.top && r_menu && !app.marquee_active());
+        app.key_down(VK_ESCAPE, false, false, false);
     }
     app.shutdown();
 }
@@ -1472,19 +1613,31 @@ void flow_fileops(FlowReport& r)
     r.check("delete_permanent", !app.dialog_active() && !has_in(documents, L"Project Plan.md") && permanent &&
                                     app.notice().find(L"Permanently") != std::wstring::npos);
 
-    // Context verbs: Open, Open with, Properties, Show in File Explorer.
+    // Context verbs (Win11 modern layout): Open (bold), Edit in Notepad, Open with >,
+    // Send to >, Copy as path, Share, Cut/Copy, Create shortcut, Delete/Rename, Properties,
+    // Show more options. "Show in File Explorer" is no longer part of the file menu.
     click_item_by_name(app, L"Welcome.txt");
     click_item_by_name(app, L"Welcome.txt", false, false, true);
     r.check("context_menu_open", app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context);
-    const bool ctx_labels = app.menus().size() == 1 &&
-                            menu_item_by_label(app.menus()[0], L"Open") != nullptr &&
-                            menu_item_by_label(app.menus()[0], L"Open with") != nullptr &&
+    const MenuItem* open_item = app.menus().size() == 1 ? menu_item_by_label(app.menus()[0], L"Open") : nullptr;
+    const MenuItem* open_with_item =
+        app.menus().size() == 1 ? menu_item_by_label(app.menus()[0], L"Open with") : nullptr;
+    const MenuItem* send_to_item =
+        app.menus().size() == 1 ? menu_item_by_label(app.menus()[0], L"Send to") : nullptr;
+    const bool ctx_labels = app.menus().size() == 1 && open_item && open_item->bold &&
+                            open_with_item && open_with_item->submenu == MenuKind::OpenWithSub &&
+                            send_to_item && send_to_item->submenu == MenuKind::SendToSub &&
+                            menu_item_by_label(app.menus()[0], L"Edit in Notepad") != nullptr &&
+                            menu_item_by_label(app.menus()[0], L"Copy as path") != nullptr &&
+                            menu_item_by_label(app.menus()[0], L"Share") != nullptr &&
                             menu_item_by_label(app.menus()[0], L"Cut") != nullptr &&
                             menu_item_by_label(app.menus()[0], L"Copy") != nullptr &&
+                            menu_item_by_label(app.menus()[0], L"Create shortcut") != nullptr &&
                             menu_item_by_label(app.menus()[0], L"Rename") != nullptr &&
                             menu_item_by_label(app.menus()[0], L"Delete") != nullptr &&
-                            menu_item_by_label(app.menus()[0], L"Show in File Explorer") != nullptr &&
-                            menu_item_by_label(app.menus()[0], L"Properties") != nullptr;
+                            menu_item_by_label(app.menus()[0], L"Properties") != nullptr &&
+                            menu_item_by_label(app.menus()[0], L"Show more options") != nullptr &&
+                            menu_item_by_label(app.menus()[0], L"Show in File Explorer") == nullptr;
     r.check("context_menu_labels", ctx_labels);
     click_menu_label(app, L"Open");
     bool opened = false;
@@ -1494,19 +1647,23 @@ void flow_fileops(FlowReport& r)
     r.check("context_open", opened && app.menus().empty());
     click_item_by_name(app, L"Welcome.txt", false, false, true);
     click_menu_label(app, L"Open with");
+    const bool open_with_sub = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::OpenWithSub &&
+                               menu_item_by_label(app.menus()[1], L"Choose another app") != nullptr &&
+                               menu_item_by_label(app.menus()[1], L"Notepad") != nullptr;
+    click_menu_label(app, L"Choose another app");
+    click_item_by_name(app, L"Welcome.txt", false, false, true);
+    click_menu_label(app, L"Edit in Notepad");
     click_item_by_name(app, L"Welcome.txt", false, false, true);
     click_menu_label(app, L"Properties");
-    click_item_by_name(app, L"Welcome.txt", false, false, true);
-    click_menu_label(app, L"Show in File Explorer");
-    bool open_with = false, props = false, explorer = false;
+    bool open_with = false, props = false, notepad = false;
     for (const auto& op : fake.ops_log) {
         if (op.rfind(L"open_with:", 0) == 0 && op.find(L"Welcome.txt") != std::wstring::npos) open_with = true;
         if (op.rfind(L"properties:", 0) == 0 && op.find(L"Welcome.txt") != std::wstring::npos) props = true;
-        if (op.rfind(L"explorer:", 0) == 0 && op.find(L"Welcome.txt") != std::wstring::npos) explorer = true;
+        if (op.rfind(L"notepad:", 0) == 0 && op.find(L"Welcome.txt") != std::wstring::npos) notepad = true;
     }
-    r.check("context_open_with", open_with);
+    r.check("context_open_with", open_with_sub && open_with && app.menus().empty());
+    r.check("context_edit_notepad", notepad);
     r.check("context_properties", props);
-    r.check("context_explorer", explorer);
 
     // Double-click a file opens it with the default app; double-click a folder navigates.
     click_item_by_name(app, L"Welcome.txt", false, false, false, true);
@@ -1581,9 +1738,10 @@ void flow_context(FlowReport& r)
             const Menu& m = app.menus()[0];
             const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr, L"Paste",
                                           L"Undo Delete", nullptr, L"Add a network location", nullptr,
-                                          L"Properties" };
-            bg_ok = m.items.size() == 11;
-            for (size_t i = 0; bg_ok && i < 11; ++i) {
+                                          L"Properties", L"Show more options" };
+            const size_t count = sizeof(expected) / sizeof(expected[0]);
+            bg_ok = m.items.size() == count;
+            for (size_t i = 0; bg_ok && i < count; ++i) {
                 if (expected[i] == nullptr) {
                     bg_ok = m.items[i].kind == MenuItem::Kind::Separator;
                 } else {
@@ -1595,13 +1753,26 @@ void flow_context(FlowReport& r)
                     m.items[6].command == Command::CtxUndoDelete && !m.items[6].enabled &&
                     m.items[6].shortcut == L"Ctrl+Z" &&
                     m.items[8].command == Command::CtxAddNetworkLocation && m.items[8].enabled &&
+                    m.items[11].command == Command::CtxShowMoreOptions && m.items[11].enabled &&
                     m.items[0].submenu == MenuKind::View && m.items[1].submenu == MenuKind::Sort &&
                     m.items[2].submenu == MenuKind::GroupSub &&
-                    (m.rect.right - m.rect.left) == 238 && (m.rect.bottom - m.rect.top) == 296 &&
+                    (m.rect.right - m.rect.left) == 238 && (m.rect.bottom - m.rect.top) == 328 &&
                     m.anim_scale && m.anim_dy > 0 && app.menu_animating();
         }
         r.check("background_context_win11_layout", bg_ok);
         app.key_down(VK_ESCAPE, false, false, false);
+    }
+
+    // Background "Show more options" invokes the classic shell context menu seam (no paths).
+    {
+        const RECT vp = app.layout().content_viewport;
+        click(app, vp.left + 40, vp.bottom - 30, false, false, true);
+        click_menu_label(app, L"Show more options");
+        bool logged = false;
+        for (const auto& op : fake.ops_log)
+            if (op.rfind(L"shell_menu:" + pictures + L"|@", 0) == 0)
+                logged = true;
+        r.check("background_show_more_options", logged && app.menus().empty());
     }
 
     // Add a network location (best-effort shell wizard through the platform seam).
@@ -1614,6 +1785,192 @@ void flow_context(FlowReport& r)
             if (op == L"add_network_location")
                 network = true;
         r.check("background_add_network_location", network && app.menus().empty());
+    }
+
+    // ---- File context menu: Win11 modern structure, ordering, states and submenus ----
+    const std::wstring docs = L"C:\\Users\\Alex\\Documents";
+    const std::wstring home = L"C:\\Users\\Alex";
+    app.navigate(docs);
+    {
+        click_item_by_name(app, L"Welcome.txt");
+        click_item_by_name(app, L"Welcome.txt", false, false, true);
+        bool ok = false;
+        if (app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context) {
+            const Menu& m = app.menus()[0];
+            const wchar_t* expected[] = { L"Open", L"Edit in Notepad", L"Open with", nullptr,
+                                          L"Compress to ZIP file", L"Copy as path", L"Share",
+                                          L"Send to", nullptr, L"Cut", L"Copy", nullptr,
+                                          L"Create shortcut", nullptr, L"Delete", L"Rename", nullptr,
+                                          L"Properties", L"Show more options" };
+            const size_t count = sizeof(expected) / sizeof(expected[0]);
+            ok = m.items.size() == count;
+            for (size_t i = 0; ok && i < count; ++i) {
+                if (expected[i] == nullptr) {
+                    ok = m.items[i].kind == MenuItem::Kind::Separator;
+                } else {
+                    ok = m.items[i].kind == MenuItem::Kind::Item && m.items[i].label == expected[i] &&
+                         m.items[i].icon == IconId::None;
+                }
+            }
+            ok = ok && m.items[0].bold && m.items[0].enabled &&
+                 m.items[1].command == Command::CtxEditNotepad &&
+                 m.items[2].submenu == MenuKind::OpenWithSub &&
+                 m.items[7].submenu == MenuKind::SendToSub &&
+                 m.items[18].command == Command::CtxShowMoreOptions && m.items[18].enabled &&
+                 (m.rect.right - m.rect.left) == 238 && m.anim_scale;
+        }
+        r.check("file_context_win11_structure", ok);
+        bool ow_ok = false, st_ok = false;
+        if (!app.menus().empty()) {
+            const MenuItem* ow = menu_item_by_label(app.menus()[0], L"Open with");
+            const MenuItem* st = menu_item_by_label(app.menus()[0], L"Send to");
+            if (ow) {
+                app.mouse_move(cx(ow->rect), cy(ow->rect));
+                ow_ok = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::OpenWithSub &&
+                        menu_item_by_label(app.menus()[1], L"Choose another app") != nullptr &&
+                        menu_item_by_label(app.menus()[1], L"Notepad") != nullptr;
+            }
+            if (st) {
+                app.mouse_move(cx(st->rect), cy(st->rect));
+                st_ok = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::SendToSub;
+                if (st_ok) {
+                    const MenuItem* d = menu_item_by_label(app.menus()[1], L"Desktop");
+                    const MenuItem* doc = menu_item_by_label(app.menus()[1], L"Documents");
+                    const MenuItem* z = menu_item_by_label(app.menus()[1], L"Compressed (zipped) folder");
+                    st_ok = d && d->enabled && doc && doc->enabled && z && z->enabled;
+                }
+            }
+        }
+        r.check("open_with_send_to_submenus", ow_ok && st_ok);
+        click_menu_label(app, L"Desktop");
+        bool desktop_copied = false;
+        for (const auto& op : fake.ops_log)
+            if (op.rfind(L"copy_items:" + home + L"\\Desktop", 0) == 0)
+                desktop_copied = true;
+        r.check("send_to_desktop", desktop_copied && app.menus().empty() &&
+                                       app.notice().find(L"Sent 1 item to Desktop") != std::wstring::npos);
+    }
+    {
+        // Send to > Documents + multi-selection enabled/disabled states.
+        click_item_by_name(app, L"Welcome.txt", false, false, true);
+        const MenuItem* st = !app.menus().empty() ? menu_item_by_label(app.menus()[0], L"Send to") : nullptr;
+        if (st)
+            app.mouse_move(cx(st->rect), cy(st->rect));
+        click_menu_label(app, L"Documents");
+        bool docs_copied = false;
+        for (const auto& op : fake.ops_log)
+            if (op.rfind(L"copy_items:" + docs, 0) == 0)
+                docs_copied = true;
+        r.check("send_to_documents", docs_copied && app.notice().find(L"Sent 1 item to Documents") != std::wstring::npos);
+
+        click_item_by_name(app, L"Notes.txt");
+        click_item_by_name(app, L"Welcome.txt", true, false, false);
+        click_item_by_name(app, L"Welcome.txt", false, false, true);
+        bool multi_ok = false;
+        if (app.menus().size() == 1 && core::selected_count(app.tab().selected) == 2) {
+            const Menu& m = app.menus()[0];
+            const MenuItem* open = menu_item_by_label(m, L"Open");
+            const MenuItem* ow = menu_item_by_label(m, L"Open with");
+            const MenuItem* edit = menu_item_by_label(m, L"Edit in Notepad");
+            const MenuItem* cpath = menu_item_by_label(m, L"Copy as path");
+            const MenuItem* share = menu_item_by_label(m, L"Share");
+            const MenuItem* send = menu_item_by_label(m, L"Send to");
+            const MenuItem* cut = menu_item_by_label(m, L"Cut");
+            const MenuItem* copy = menu_item_by_label(m, L"Copy");
+            const MenuItem* cs = menu_item_by_label(m, L"Create shortcut");
+            const MenuItem* del = menu_item_by_label(m, L"Delete");
+            const MenuItem* ren = menu_item_by_label(m, L"Rename");
+            const MenuItem* prop = menu_item_by_label(m, L"Properties");
+            const MenuItem* more = menu_item_by_label(m, L"Show more options");
+            multi_ok = open && open->bold && open->enabled && !ow && !edit &&
+                       cpath && cpath->enabled && share && share->enabled && send && send->enabled &&
+                       cut && cut->enabled && copy && copy->enabled && cs && cs->enabled &&
+                       del && del->enabled && ren && !ren->enabled && prop && !prop->enabled &&
+                       more && more->enabled;
+        }
+        r.check("multi_select_context_states", multi_ok);
+        click_menu_label(app, L"Copy as path");
+        r.check("copy_as_path_multi", fake.clipboard_text == docs + L"\\Notes.txt\r\n" + docs + L"\\Welcome.txt");
+    }
+    {
+        // "Show more options" logs the classic shell IContextMenu request for the selection.
+        click_item_by_name(app, L"Welcome.txt");
+        click_item_by_name(app, L"Welcome.txt", false, false, true);
+        click_menu_label(app, L"Show more options");
+        bool logged = false;
+        for (const auto& op : fake.ops_log)
+            if (op.rfind(L"shell_menu:" + docs + L"|" + docs + L"\\Welcome.txt@", 0) == 0)
+                logged = true;
+        r.check("show_more_options_selection", logged && app.menus().empty());
+    }
+    {
+        // Folder contextual verbs.
+        app.navigate(home);
+        click_item_by_name(app, L"Projects");
+        click_item_by_name(app, L"Projects", false, false, true);
+        bool folder_ok = false;
+        if (app.menus().size() == 1) {
+            const Menu& m = app.menus()[0];
+            const MenuItem* ont = menu_item_by_label(m, L"Open in new tab");
+            const MenuItem* onw = menu_item_by_label(m, L"Open in new window");
+            const MenuItem* pin = menu_item_by_label(m, L"Pin to Quick access");
+            const MenuItem* cut = menu_item_by_label(m, L"Cut");
+            const MenuItem* del = menu_item_by_label(m, L"Delete");
+            const MenuItem* ren = menu_item_by_label(m, L"Rename");
+            const MenuItem* prop = menu_item_by_label(m, L"Properties");
+            const MenuItem* send = menu_item_by_label(m, L"Send to");
+            folder_ok = ont && ont->enabled && onw && onw->enabled && pin && pin->enabled &&
+                        cut && cut->enabled && del && del->enabled && ren && ren->enabled &&
+                        prop && prop->enabled && send && send->enabled &&
+                        menu_item_by_label(m, L"Open with") == nullptr &&
+                        menu_item_by_label(m, L"Edit in Notepad") == nullptr;
+        }
+        r.check("folder_context_verbs", folder_ok);
+        app.key_down(VK_ESCAPE, false, false, false);
+    }
+    {
+        // Archives: Extract All... / Extract here.
+        const std::wstring downloads = home + L"\\Downloads";
+        app.navigate(downloads);
+        click_item_by_name(app, L"Archive.zip", false, false, true);
+        bool zip_menu = false;
+        if (app.menus().size() == 1) {
+            const MenuItem* all = menu_item_by_label(app.menus()[0], L"Extract All...");
+            const MenuItem* here = menu_item_by_label(app.menus()[0], L"Extract here");
+            zip_menu = all && all->enabled && here && here->enabled &&
+                       menu_item_by_label(app.menus()[0], L"Open with") != nullptr &&
+                       menu_item_by_label(app.menus()[0], L"Edit in Notepad") == nullptr;
+        }
+        r.check("zip_context_verbs", zip_menu);
+        click_menu_label(app, L"Extract here");
+        bool extracted = false;
+        for (const auto& op : fake.ops_log)
+            if (op == L"extract_zip:" + downloads + L"\\Archive.zip->" + downloads)
+                extracted = true;
+        r.check("extract_here_zip", extracted && app.notice().find(L"Extracted to the current folder") != std::wstring::npos);
+        app.navigate(docs);
+    }
+    {
+        // Drives (This PC) keep root guards: no Cut/Copy/Create shortcut/Delete/Rename.
+        app.navigate(core::kThisPcPath);
+        click_item(app, 0, false, false, true);
+        bool drive_ok = false;
+        if (app.menus().size() == 1) {
+            const Menu& m = app.menus()[0];
+            const MenuItem* cut = menu_item_by_label(m, L"Cut");
+            const MenuItem* copy = menu_item_by_label(m, L"Copy");
+            const MenuItem* cs = menu_item_by_label(m, L"Create shortcut");
+            const MenuItem* del = menu_item_by_label(m, L"Delete");
+            const MenuItem* ren = menu_item_by_label(m, L"Rename");
+            const MenuItem* prop = menu_item_by_label(m, L"Properties");
+            const MenuItem* more = menu_item_by_label(m, L"Show more options");
+            drive_ok = cut && !cut->enabled && copy && !copy->enabled && cs && !cs->enabled &&
+                       del && !del->enabled && ren && !ren->enabled && prop && prop->enabled &&
+                       more && more->enabled;
+        }
+        r.check("drive_context_guarded", drive_ok);
+        app.key_down(VK_ESCAPE, false, false, false);
+        app.navigate(docs);
     }
 
     // Delete Notes.txt to the Recycle Bin, then Undo Delete from the background menu.
@@ -1680,6 +2037,28 @@ void flow_context(FlowReport& r)
             rotated_left = true;
     r.check("rotate_left_context", rotated_left);
 
+    // DEV disables classic shell "Show more options" on both file and background menus.
+    {
+        fake.dev_flag = true;
+        app.navigate(docs);
+        click_item_by_name(app, L"Welcome.txt", false, false, true);
+        const MenuItem* fm = app.menus().size() == 1
+                                 ? menu_item_by_label(app.menus()[0], L"Show more options")
+                                 : nullptr;
+        const bool file_disabled = fm && !fm->enabled;
+        app.key_down(VK_ESCAPE, false, false, false);
+        app.navigate(pictures);
+        const RECT vp = app.layout().content_viewport;
+        click(app, vp.left + 40, vp.bottom - 30, false, false, true);
+        const MenuItem* bm = app.menus().size() == 1
+                                 ? menu_item_by_label(app.menus()[0], L"Show more options")
+                                 : nullptr;
+        const bool bg_disabled = bm && !bm->enabled;
+        app.key_down(VK_ESCAPE, false, false, false);
+        fake.dev_flag = false;
+        r.check("dev_show_more_options_disabled", file_disabled && bg_disabled);
+    }
+
     // DEV wall blocks changing the desktop background.
     fake.dev_flag = true;
     app.navigate(pictures);
@@ -1704,6 +2083,237 @@ void flow_context(FlowReport& r)
     click_rect(app, app.layout().btn_share);
     r.check("share_notice", app.notice().find(L"Sharing") != std::wstring::npos);
     app.shutdown();
+}
+
+void flow_settings(FlowReport& r)
+{
+    AppFixture f;
+    boot(f);
+    tests::FakePlatform& fake = f.fake;
+    ExplorerApp& app = *f.app;
+    const std::wstring docs = L"C:\\Users\\Alex\\Documents";
+    app.navigate(docs);
+
+    // More > Settings opens the modal overlay and closes the menu.
+    click_rect(app, app.layout().btn_more);
+    click_menu_label(app, L"Settings");
+    const bool opened = app.settings_active() && app.menus().empty() &&
+                        app.layout().settings_rect.right > app.layout().settings_rect.left &&
+                        app.layout().settings_card.bottom > app.layout().settings_card.top &&
+                        app.layout().settings_update.right > app.layout().settings_update.left &&
+                        app.layout().settings_link.right > app.layout().settings_link.left;
+    r.check("more_settings_opens", opened && app.update_state() == UpdateUiState::Idle &&
+                                       app.settings_focus() == 0 && app.settings_update_enabled() &&
+                                       !app.settings_cancel_visible());
+    const size_t selected_before = core::selected_count(app.tab().selected);
+    int ix = 0, iy = 0;
+    if (item_center(app, 0, ix, iy))
+        app.mouse_down(ix, iy, false, false, false, false);
+    r.check("settings_modal_blocks_content", app.settings_active() && app.tab().path == docs &&
+                                                 core::selected_count(app.tab().selected) == selected_before);
+
+    // Idle -> Checking -> Available -> Downloading (progress + cancel) -> Installing -> Installed.
+    click_rect(app, app.layout().settings_update);
+    r.check("update_checking", app.update_state() == UpdateUiState::Checking &&
+                                   fake.update_check_requests == 1 && !app.settings_update_enabled());
+    click_rect(app, app.layout().settings_update);
+    r.check("update_busy_ignored", fake.update_check_requests == 1 &&
+                                       app.update_state() == UpdateUiState::Checking);
+    core::UpdateCheckResult avail;
+    avail.ok = true;
+    avail.available = true;
+    avail.current_version = LIGHTEXPLORER_VERSION_WIDE;
+    avail.latest_version = L"v0.2.0";
+    avail.release_url = L"https://github.com/LightSuite/LightExplorer/releases/tag/v0.2.0";
+    fake.complete_update_check(avail);
+    r.check("update_available", app.update_state() == UpdateUiState::Available &&
+                                    app.update_status().find(L"v0.2.0") != std::wstring::npos &&
+                                    app.settings_update_enabled());
+    click_rect(app, app.layout().settings_update);
+    r.check("update_downloading", app.update_state() == UpdateUiState::Downloading &&
+                                      fake.update_download_requests == 1 && app.settings_cancel_visible());
+    fake.emit_update_progress(42);
+    r.check("update_progress", app.update_progress() == 42);
+    app.key_down(VK_TAB, false, false, false);  // focus -> GitHub link
+    app.key_down(VK_TAB, false, false, false);  // focus -> Cancel while downloading
+    r.check("update_focus_cancel", app.settings_focus() == 2);
+    app.key_down(VK_RETURN, false, false, false);
+    r.check("update_cancel_keyboard", fake.update_cancel_requests == 1 && fake.update_download_cancelled);
+    fake.complete_update_download({ false, false, L"" });
+    r.check("update_cancelled_state", app.update_state() == UpdateUiState::Available &&
+                                          app.update_progress() == 0 && app.settings_focus() == 0 &&
+                                          app.update_status().find(L"cancelled") != std::wstring::npos);
+    click_rect(app, app.layout().settings_update);
+    r.check("update_retry_after_cancel", app.update_state() == UpdateUiState::Downloading &&
+                                             fake.update_download_requests == 2);
+    fake.emit_update_progress(100);
+    fake.complete_update_download({ true, false, L"" });
+    r.check("update_installing", app.update_state() == UpdateUiState::Installing &&
+                                     fake.update_install_requests == 1 && fake.update_check_requests == 1 &&
+                                     fake.update_download_requests == 2);
+    bool close_requested = false;
+    app.set_close_callback([&]() { close_requested = true; });
+    fake.complete_update_install({ true, L"" });
+    r.check("update_installed", app.update_state() == UpdateUiState::Installed && close_requested &&
+                                    !app.settings_update_enabled() && app.update_progress() == 100 &&
+                                    app.update_status().find(L"restart") != std::wstring::npos);
+    app.key_down(VK_ESCAPE, false, false, false);
+    r.check("settings_escape_closes", !app.settings_active());
+    app.open_settings();
+    r.check("settings_reopen_state", app.settings_active() &&
+                                         app.update_state() == UpdateUiState::Installed &&
+                                         fake.update_install_requests == 1);
+    app.key_down(VK_ESCAPE, false, false, false);
+    app.shutdown();
+
+    // Errors + Retry per stage, up-to-date, GitHub link, keyboard focus, DEV fail-closed.
+    AppFixture f2;
+    boot(f2);
+    tests::FakePlatform& fake2 = f2.fake;
+    ExplorerApp& app2 = *f2.app;
+    app2.navigate(docs);
+    app2.open_settings();
+    click_rect(app2, app2.layout().settings_update);
+    core::UpdateCheckResult err;
+    err.ok = false;
+    err.error = L"GitHub refused the request (HTTP 403). The API rate limit may be reached; try again later.";
+    fake2.complete_update_check(err);
+    r.check("update_check_error", app2.update_state() == UpdateUiState::Error &&
+                                      app2.settings_update_enabled() &&
+                                      app2.update_status().find(L"rate limit") != std::wstring::npos);
+    click_rect(app2, app2.layout().settings_update);  // Retry -> check again
+    r.check("update_retry_check", app2.update_state() == UpdateUiState::Checking &&
+                                      fake2.update_check_requests == 2);
+    core::UpdateCheckResult up;
+    up.ok = true;
+    up.available = false;
+    up.current_version = LIGHTEXPLORER_VERSION_WIDE;
+    up.latest_version = LIGHTEXPLORER_VERSION_WIDE;
+    fake2.complete_update_check(up);
+    r.check("update_uptodate", app2.update_state() == UpdateUiState::UpToDate &&
+                                   app2.update_status().find(L"up to date") != std::wstring::npos &&
+                                   app2.settings_update_enabled());
+    click_rect(app2, app2.layout().settings_update);
+    core::UpdateCheckResult avail2;
+    avail2.ok = true;
+    avail2.available = true;
+    avail2.latest_version = L"v0.2.0";
+    fake2.complete_update_check(avail2);
+    click_rect(app2, app2.layout().settings_update);  // download
+    fake2.emit_update_progress(60);
+    fake2.complete_update_download({ false, false, L"The downloaded update failed SHA-256 verification." });
+    r.check("update_download_error", app2.update_state() == UpdateUiState::Error &&
+                                         app2.update_status().find(L"SHA-256") != std::wstring::npos &&
+                                         app2.settings_update_enabled());
+    click_rect(app2, app2.layout().settings_update);  // Retry -> download again
+    r.check("update_retry_download", app2.update_state() == UpdateUiState::Downloading &&
+                                         fake2.update_download_requests == 2 &&
+                                         fake2.update_check_requests == 3);
+    fake2.complete_update_download({ true, false, L"" });
+    fake2.complete_update_install({ false, L"Could not start the update installer." });
+    r.check("update_install_error", app2.update_state() == UpdateUiState::Error &&
+                                        app2.update_status().find(L"installer") != std::wstring::npos);
+    click_rect(app2, app2.layout().settings_update);  // Retry -> install again
+    r.check("update_retry_install", app2.update_state() == UpdateUiState::Installing &&
+                                        fake2.update_install_requests == 2 &&
+                                        fake2.update_download_requests == 2);
+    fake2.complete_update_install({ true, L"" });
+    r.check("update_installed_no_close_cb", app2.update_state() == UpdateUiState::Installed);
+    app2.key_down(VK_ESCAPE, false, false, false);
+    app2.open_settings();
+    click_rect(app2, app2.layout().settings_link);
+    bool url_click = false;
+    for (const auto& op : fake2.ops_log)
+        if (op == L"url:https://github.com/LightSuite/LightExplorer")
+            url_click = true;
+    r.check("settings_github_link_click", url_click && app2.settings_focus() == 1);
+    app2.key_down(VK_RETURN, false, false, false);
+    int url_count = 0;
+    for (const auto& op : fake2.ops_log)
+        if (op == L"url:https://github.com/LightSuite/LightExplorer")
+            ++url_count;
+    r.check("settings_github_link_enter", url_count == 2);
+    app2.key_down(VK_TAB, false, false, false);
+    const int f_a = app2.settings_focus();
+    app2.key_down(VK_TAB, false, false, false);
+    const int f_b = app2.settings_focus();
+    app2.key_down(VK_TAB, false, true, false);
+    const int f_c = app2.settings_focus();
+    r.check("settings_focus_cycle", f_a == 0 && f_b == 1 && f_c == 0);
+    const std::wstring before = app2.tab().path;
+    app2.key_down(VK_ESCAPE, false, false, false);
+    r.check("settings_escape_close", !app2.settings_active() && app2.tab().path == before);
+    app2.shutdown();
+
+    // DEV: updates are clearly disabled and never touch network/state.
+    AppFixture f3;
+    boot(f3, 1200, 760, 96, 1, true, true);
+    ExplorerApp& dev_app = *f3.app;
+    dev_app.open_settings();
+    click_rect(dev_app, dev_app.layout().settings_update);
+    r.check("settings_dev_disabled", dev_app.settings_active() && !dev_app.settings_update_enabled() &&
+                                         f3.fake.update_check_requests == 0 &&
+                                         dev_app.update_state() == UpdateUiState::Idle &&
+                                         dev_app.update_status().empty());
+    dev_app.key_down(VK_ESCAPE, false, false, false);
+    dev_app.shutdown();
+}
+
+void flow_lightlink(FlowReport& r)
+{
+    AppFixture f;
+    boot(f);  // light theme, Large icons view
+    tests::FakePlatform& fake = f.fake;
+    ExplorerApp& app = *f.app;
+    app.navigate(L"C:\\Users\\Alex\\Documents");
+    click_item_by_name(app, L"Welcome.txt");
+    int shown = 0;
+    app.set_show_window_callback([&]() { ++shown; });
+    fake.lightlink_commands.push_back("show_window");
+    app.lightlink_tick();
+    auto field = [](const tests::FakePlatform::LinkPublish& p, const char* key) -> std::string {
+        for (const auto& kv : p.fields)
+            if (kv.first == key)
+                return kv.second;
+        return std::string();
+    };
+    const bool first = fake.lightlink_publishes.size() == 1 &&
+                       field(fake.lightlink_publishes[0], "visible") == "1" &&
+                       field(fake.lightlink_publishes[0], "folder_name") == "Documents" &&
+                       field(fake.lightlink_publishes[0], "item_count") == "5" &&
+                       field(fake.lightlink_publishes[0], "selected_count") == "1" &&
+                       field(fake.lightlink_publishes[0], "view") == "Large icons" &&
+                       field(fake.lightlink_publishes[0], "dark") == "0" && shown == 1 &&
+                       fake.lightlink_commands.empty();
+    r.check("lightlink_publish_fields", first);
+    app.lightlink_tick();
+    r.check("lightlink_dirty_skip", fake.lightlink_publishes.size() == 1);
+    app.lightlink_tick();
+    r.check("lightlink_heartbeat", fake.lightlink_publishes.size() == 2);
+    app.navigate(L"C:\\Users\\Alex\\Pictures");
+    app.lightlink_tick();
+    r.check("lightlink_navigation", fake.lightlink_publishes.size() == 3 &&
+                                        field(fake.lightlink_publishes.back(), "folder_name") == "Pictures" &&
+                                        field(fake.lightlink_publishes.back(), "selected_count") == "0" &&
+                                        field(fake.lightlink_publishes.back(), "item_count") == "6");
+    menu_choose(app, app.layout().btn_view, { L"Details" });
+    app.set_window_visible_provider([]() { return false; });
+    app.lightlink_tick();
+    r.check("lightlink_view_visible", field(fake.lightlink_publishes.back(), "view") == "Details" &&
+                                          field(fake.lightlink_publishes.back(), "visible") == "0");
+    app.navigate(L"C:\\");
+    app.lightlink_tick();
+    r.check("lightlink_root_folder", field(fake.lightlink_publishes.back(), "folder_name") == "C:\\");
+    app.navigate(core::kThisPcPath);
+    app.lightlink_tick();
+    r.check("lightlink_thispc", field(fake.lightlink_publishes.back(), "folder_name") == "This PC");
+    const size_t before = fake.lightlink_publishes.size();
+    fake.dev_flag = true;
+    app.lightlink_tick();
+    r.check("lightlink_dev_disabled", fake.lightlink_publishes.size() == before);
+    fake.dev_flag = false;
+    app.shutdown();
+    r.check("lightlink_cleared_on_exit", fake.lightlink_cleared);
 }
 
 void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
@@ -1738,6 +2348,12 @@ void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
     } else if (name == L"context") {
         report.flow = "context";
         flow_context(report);
+    } else if (name == L"settings") {
+        report.flow = "settings";
+        flow_settings(report);
+    } else if (name == L"lightlink") {
+        report.flow = "lightlink";
+        flow_lightlink(report);
     }
     reports.push_back(report);
 }
@@ -1747,8 +2363,8 @@ int run_flows(const std::filesystem::path& out_dir, const std::wstring& selector
     std::error_code ec;
     std::filesystem::create_directories(out_dir, ec);
     std::vector<FlowReport> reports;
-    const wchar_t* const kFlows[] = { L"nav", L"menus", L"tabs", L"selection", L"marquee", L"icons",
-                                      L"theme", L"fileops", L"context" };
+    const wchar_t* const kFlows[] = { L"nav",     L"menus",  L"tabs",     L"selection", L"marquee", L"icons",
+                                      L"theme",   L"fileops", L"context", L"settings",  L"lightlink" };
     if (selector == L"all" || selector.empty()) {
         for (const wchar_t* flow : kFlows)
             run_flow(flow, reports);

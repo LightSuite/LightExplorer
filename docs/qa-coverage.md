@@ -1,10 +1,12 @@
 # LightExplorer — QA Coverage
 
 Reference map of automated checks. `PASS` means the check ran and passed in
-`build\LightExplorer-tests.exe` or `build\LightExplorerRender.exe` (2026-12-29, v0.1.6
-native Win11 context menu surface/items, resizable nav pane, window/menu animations).
+`build\LightExplorer-tests.exe` or `build\LightExplorerRender.exe` (2026-12-29, v0.1.9
+right-drag marquee + release context menu, Win11 file context menu + classic shell
+"Show more options", in-app GitHub update pipeline, Settings/Updates overlay, LightLink
+`explorer` state).
 
-## Pure core + FakePlatform (`build\LightExplorer-tests.exe`, marker `TEST_OK 203 checks`)
+## Pure core + FakePlatform (`build\LightExplorer-tests.exe`, marker `TEST_OK 219 checks`)
 - Identity and DEV fail-closed validation (production/DEV identity, exe-name DEV, isolated data
   dir valid/invalid cases).
 - Path/type helpers (incl. `is_audio_file`), formatting (size, capacity, item/selection
@@ -25,6 +27,10 @@ native Win11 context menu surface/items, resizable nav pane, window/menu animati
   (ON).lnk` -> `--explorer-on`, `LightExplorer (OFF).lnk` -> `--explorer-off`, empty args for
   main) + Desktop `LightExplorer.lnk`; the same list drives setup creation and uninstall
   cleanup.
+- Update helpers (`core/update`): version compare (`v0.2.0` > `0.1.9`, equal, older), GitHub
+  `releases/latest` JSON parse (setup `.exe` preferred + `.sha256` sidecar, portable win64
+  `.zip` + `.sha256` fallback), untrusted host/repo URL rejection, 64-hex sidecar extraction
+  and case-insensitive SHA-256 comparison.
 - Natural sort, folders-first, Size/Date desc, filter, grouping by Name/Type/Size/Date.
 - New-item names (folder/text/bitmap/shortcut/tabs), selection math.
 - Settings round-trip + clamping: includes `show_nav_pane`, `compact_view`,
@@ -36,11 +42,17 @@ native Win11 context menu surface/items, resizable nav pane, window/menu animati
   on/off, sync enum, 4:3 thumbnails, archive logs (compress/extract, new window, folder
   options, add network location).
 
-## Windowless harness flows (`--flows build\qa\flows`, `FLOWS_DONE flows=9 checks=209 failures=0`)
-- `nav`, `menus`, `tabs`, `selection`, `marquee`, `icons`, `theme`, `fileops`, `context`
-  (0.1.6 adds nav-divider drag/clamp/reset/persist checks to `nav`, native menu surface/
-  radius/outline plus wallpaper tint checks to `theme`, and Undo Delete / network-location
-  checks to `context`).
+## Windowless harness flows (`--flows build\qa\flows`, `FLOWS_DONE flows=11 checks=274 failures=0`)
+- `nav`, `menus`, `tabs`, `selection`, `marquee`, `icons`, `theme`, `fileops`, `context`,
+  `settings`, `lightlink`.
+- `marquee` (36 checks): left-drag marquee + Ctrl/Shift additive/Esc restore/no marquee from
+  item drag in Tiles/List/Details/Content/Medium icons, plus right-button hold/drag uses the
+  same live marquee (`marquee_from_right`), right release opens the selected item context
+  menu (or background menu for a plain right click), Esc cancels without opening a menu,
+  Ctrl+right-drag is additive, right-press on an item stays the immediate item menu, and
+  every view runs the right-drag release menu check.
+- `menus`: View/Show/Sort/New/More/Options + DEV walls; More menu now ends with separator +
+  `Settings` (gear icon, `MoreSettings`).
 - `nav` (34 checks): adds sidebar resize: divider hit zone (wins over row/content edges),
   mouse capture, live drag relayout (pane/content/divider rects), release without row click,
   clamp 160..420 logical, double-click reset to 222, persistence through saved
@@ -56,21 +68,46 @@ native Win11 context menu surface/items, resizable nav pane, window/menu animati
   hairline outline contrast 8..40, small-radius corner pixel, derived selection fill, dark
   content); caption hit rects 46x32 logical, close rightmost, centered in 40 px strip,
   `hit_test` returns CaptionClose/CaptionMax/CaptionMin on centers.
-- `menus` (36 checks): adds `menu_open_animates` (150 ms duration, slide-up, fade, no scale),
-  `menu_animation_settles` (injected clock past duration), `submenu_animates_from_parent`
-  (rightward slide), and `view_menu_escape` clears animating menus. All existing View/Show/
-  Sort/New/More/Options/DEV checks still pass.
-- `context` (14 checks): `background_context_win11_layout` for the empty-background folder
-  menu: exact 11-row Win11 sequence (View / Sort by / Group by / Refresh / sep / disabled
-  Paste / sep / Undo Delete (`Ctrl+Z`, disabled until a delete) / sep / Add a network
-  location / sep / Properties), icon-less rows, 238x296 logical panel (24 px text start,
-  16 px sep inset, 8/8 pad), context scale+slide animation state; `background_add_network_
-  location` logs the shell seam; delete-to-Recycle-Bin then Undo Delete enabled -> restore
-  (file back, ops log) -> disabled after undo; existing image verbs, rotate, DEV wall,
-  background, Share pass.
-- `marquee`: drag from empty content starts marquee + visible rect, live selection of
-  intersecting items, release ends/keeps selection, Ctrl/Shift additive, Esc cancels/restores,
-  no marquee on item drag, works in Tiles/List/Details/Content/Medium.
+- `context` (27 checks): background menu exact 12-row Win11 sequence (View / Sort by / Group
+  by / Refresh / sep / disabled Paste / sep / Undo Delete Ctrl+Z / sep / Add a network
+  location / sep / Properties / Show more options), icon-less rows, 238x328 logical panel,
+  scale+slide animation; background Show more options logs the classic shell seam; file
+  context exact ordering for a text file (bold Open / Edit in Notepad / Open with > / sep /
+  Compress to ZIP file / Copy as path / Share / Send to > / sep / Cut / Copy / sep / Create
+  shortcut / sep / Delete / Rename / sep / Properties / Show more options) with icon-less
+  rows and 238 width; Open with > (Choose another app / Notepad) and Send to > (Desktop /
+  Documents / Compressed (zipped) folder) submenus; Send to Desktop/Documents copy via
+  platform seam; multi-select states (Open/Cut/Copy/Create shortcut/Delete/Copy as path/
+  Share/Send to/Show more options enabled, Rename/Properties disabled, no single-only
+  entries) and multi-line Copy as path; Show more options logs selected paths + folder;
+  folder verbs (Open in new tab/window, Pin to Quick access, no Open with/Edit in Notepad);
+  archive verbs (Extract All... / Extract here) with extract-here platform seam; This PC
+  drive guard (Cut/Copy/Create shortcut/Delete/Rename disabled, Properties/Show more options
+  enabled); DEV disables Show more options on file + background; Undo Delete and network
+  location; image verbs, rotate, DEV background wall, Share notice.
+- `fileops` (38 checks): context menu labels now assert bold Open, Open with > and Send to >
+  submenus, Edit in Notepad, Copy as path, Share, Cut/Copy, Create shortcut, Delete/Rename,
+  Properties, Show more options, and absence of Show in File Explorer; Open with > Choose
+  another app logs `open_with`; Edit in Notepad logs `notepad`; Properties/delete/copy/etc.
+  unchanged.
+- `settings` (28 checks): More > Settings opens the modal overlay (blocks content clicks);
+  Updates card Idle -> Checking (busy clicks ignored) -> Available v0.2.0 -> Downloading
+  with progress 42% and Cancel visible -> keyboard Tab focus cycle + Enter cancels ->
+  cancelled returns to Available -> retry download -> Installing -> Installed (`on_close_`
+  restart request); Escape closes/reopen preserves Installed; fresh fixture covers HTTP 403
+  check error + Retry, up-to-date, download SHA-256 error + Retry download, installer launch
+  error + Retry install, installed without close callback; GitHub link click/Enter logs
+  `url:https://github.com/LightSuite/LightExplorer`; keyboard focus cycle; Escape leaves the
+  view untouched; DEV fixture shows disabled button, no requests, Idle state.
+- `lightlink` (9 checks): `lightlink_tick` publishes key `explorer` fields `visible=1`,
+  `folder_name=Documents` (basename only, not full path), `item_count=5`,
+  `selected_count=1`, `view=Large icons`, `dark=0`; unchanged state skips within heartbeat
+  and republishes on heartbeat; navigation updates folder/counts; view switch + hidden
+  window updates `view`/`visible`; drive root folder `C:\`; This PC folder `This PC`;
+  `show_window` command invokes callback and is drained; DEV publishes/polls nothing;
+  `shutdown` clears the state.
+- `nav`, `theme`, `tabs`, `selection`, `icons`: existing flows remain green (theme keeps
+  native flyout surface/wallpaper tint checks).
 - `icons`: path icon requests/dedup/cache/no re-request; folder previews + image thumbnail
   cache dedup.
 
@@ -78,11 +115,19 @@ native Win11 context menu surface/items, resizable nav pane, window/menu animati
 - Primary light-96: `thispc`, `folder`, `view_menu`, `sort_menu`, `pictures_preview`,
   `new_menu` — `RENDER_OK images=6`.
 - `all` matrix: 24 PNGs (light/dark x 96/144) — `RENDER_OK images=24`.
-- Extras: `details`, `details_group`, `group_grid`, `context`, `context_bg` (empty-background
-  Win11 context menu), `delete_confirm`, `more_menu`, `show_sub`, `tiles`, `list`, `content`,
-  `medium`, `small`, `xl`, `search`, `rename`, `home`, `marquee`, `caption_hover` (close red
-  hover + white X), `sidebar_resized` (nav pane dragged to 322 logical px). Selector supports
-  `screen@variant` (e.g. `context_bg@dark-96`).
+- Extras: `details`, `details_group`, `group_grid`, `context` (richer Win11 file menu),
+  `context_bg` (empty-background Win11 context menu), `delete_confirm`, `more_menu`,
+  `show_sub`, `tiles`, `list`, `content`, `medium`, `small`, `xl`, `search`, `rename`,
+  `home`, `marquee`, `caption_hover`, `sidebar_resized`, and Settings/Updates states:
+  `settings` (idle), `settings_checking`, `settings_uptodate`, `settings_available`,
+  `settings_downloading` (42% progress + Cancel), `settings_error`, `settings_installed`.
+  Selector supports `screen@variant` (e.g. `context_bg@dark-96`, `settings@dark-96`).
+- Inspected 0.1.9 (targeted): `context` light-96 + dark-96 (bold Open, text-only rows,
+  accent submenu chevrons Open with/Send to, 19-item order including Show more options, soft
+  shadow/hairline border), `settings` light-96 + dark-96 (idle), `settings_available`
+  dark-96, `settings_downloading` light-96 (42% progress bar + Cancel), `settings_error`
+  dark-96 (SHA-256 message in red), `settings_installed` light-96 (full bar + disabled
+  Update installed).
 - Inspected 0.1.4 (targeted light-96 + dark-96): folder, thispc, view_menu, sort_menu,
   more_menu, context_bg, pictures_preview light; folder, view_menu, context_bg dark.
   Palette is system-accent-tinted near-white/soft-dark; context menu is text-only; More
@@ -138,8 +183,23 @@ native Win11 context menu surface/items, resizable nav pane, window/menu animati
   command dispatch.
 - Real-window DWM minimize/maximize/restore animation, close alpha fade and hover cursor
   (`IDC_SIZEWE`) were not captured from a live DEV window; verified by code + build only.
-- Recursive search, shell `IContextMenu`, Share flyout, drag & drop, zip browsing, Office New
-  templates, marquee auto-scroll remain pending (`docs/pending.md`).
+- Real `Show more options` classic `IContextMenu` popup (query/invoke, owner-draw
+  `IContextMenu2` forwarding, third-party shell extensions like WinRAR/7-Zip/VS Code) was not
+  executed live in this pass: POSIX shell/GitHub CI can't exercise it and the harness uses
+  the FakePlatform seam + DEV wall. Code is STA COM on the UI thread, releases interfaces on
+  all paths, and refuses in DEV.
+- Live GitHub update check/download/install (WinHTTP GET releases/latest, `%TEMP%\LightExplorer-update`,
+  BCrypt SHA-256 sidecar verification, silent setup `--wait-pid ... --relaunch`, portable zip
+  tar fallback) was not executed against the real network in this pass; pure parsing/
+  version/checksum helpers are unit-tested and the UI state machine is covered with the
+  FakePlatform pending-update seam. Setup `--wait-pid`/`--relaunch` compilation and flag
+  parsing are covered by build only; live silent install waits for parent/UAT.
+- Real LightLink file publishing under `%LOCALAPPDATA%\LightSuite\link\state\explorer.state`
+  and `show_window` command consumption were not executed against a live LightSuite hub;
+  FakePlatform covers publishing fields, dirty skip + heartbeat, command drain, DEV no-op
+  and clear-on-exit. `shutdown` removes `explorer.state`; Suite also treats dead PIDs stale.
+- Recursive search, Share flyout, drag & drop, zip browsing, Office New templates, marquee
+  auto-scroll remain pending (`docs/pending.md`).
 - `expref/02_fixture_default.png` was not present in this environment; caption metrics were
   matched to the transcribed Win11 reference (46x32 hit rect, ~10 px glyphs, 1 px stroke).
 - Dark-144 and several extra renders were generated in the matrix but not individually

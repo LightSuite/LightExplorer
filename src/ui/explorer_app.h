@@ -27,6 +27,8 @@ enum class MenuKind {
     MoreSort,
     GroupSub,
     MoreOptions,
+    OpenWithSub,
+    SendToSub,
 };
 
 enum class Command {
@@ -106,6 +108,25 @@ enum class Command {
     CtxRotateRight,
     CtxUndoDelete,
     CtxAddNetworkLocation,
+    CtxEditNotepad,
+    CtxExtractHere,
+    CtxSendDesktop,
+    CtxSendDocuments,
+    CtxSendZip,
+    CtxShowMoreOptions,
+    MoreSettings,
+};
+
+// Settings > Updates card state machine (one adaptive primary button + progress bar).
+enum class UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Installing,
+    Installed,
+    Error,
 };
 
 struct TabState {
@@ -210,6 +231,10 @@ struct Layout {
     RECT status_details_toggle{}, status_preview_toggle{};
 
     RECT dialog_rect{}, dialog_delete{}, dialog_cancel{};
+
+    // Settings overlay (Win11 Fluent panel rendered in-window like the delete dialog).
+    RECT settings_rect{}, settings_card{}, settings_close{}, settings_link{};
+    RECT settings_update{}, settings_cancel{}, settings_progress{};
 };
 
 struct MenuItem {
@@ -276,6 +301,7 @@ struct Hit {
         NavChevron, NavRow, NavDivider, DetailHeader, Item,
         StatusDetails, StatusPreview,
         MenuItem, SubMenuItem, DialogDelete, DialogCancel,
+        SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink,
     };
     Kind kind = Kind::None;
     int index = -1;
@@ -300,15 +326,22 @@ public:
 
     void set_invalidate_callback(std::function<void()> cb) { on_invalidate_ = std::move(cb); }
     void set_close_callback(std::function<void()> cb) { on_close_ = std::move(cb); }
+    // Host maps client points to screen points (classic shell context menu popup position).
+    void set_client_to_screen_callback(std::function<POINT(POINT)> cb) { client_to_screen_ = std::move(cb); }
     // 0 = minimize, 1 = toggle maximize, 2 = close (wired by the Win32 host).
     void set_window_command_callback(std::function<void(int)> cb) { on_window_cmd_ = std::move(cb); }
+    // LightLink "show_window" command -> restore/focus the host window.
+    void set_show_window_callback(std::function<void()> cb) { on_show_window_ = std::move(cb); }
+    // Host reports whether the main window is visible and not minimized (LightLink `visible`).
+    void set_window_visible_provider(std::function<bool()> cb) { window_visible_ = std::move(cb); }
 
     // ---- input ----
     Hit hit_test(int x, int y) const;
     void mouse_move(int x, int y);
     void mouse_leave();
     void mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click);
-    void mouse_up(int x, int y);
+    // `right` selects the right-button release path (held right-drag marquee then menu).
+    void mouse_up(int x, int y, bool right = false);
     void mouse_wheel(int delta);
     bool key_down(int vk, bool ctrl, bool shift, bool alt);
     void char_input(wchar_t ch);
@@ -334,6 +367,23 @@ public:
     void set_window_state(int x, int y, int w, int h, bool maximized);
     core::Settings current_settings() const;
 
+    // ---- Settings / updates ----
+    void open_settings();
+    void close_settings();
+    bool settings_active() const { return settings_active_; }
+    UpdateUiState update_state() const { return update_state_; }
+    const std::wstring& update_status() const { return update_status_; }
+    int update_progress() const { return update_progress_; }
+    int settings_focus() const { return settings_focus_; }
+    bool settings_update_enabled() const;
+    bool settings_cancel_visible() const { return settings_active_ && update_state_ == UpdateUiState::Downloading; }
+    // Drives the Updates card (primary adaptive action / cancel / focus activation).
+    void settings_update_action();
+    void settings_cancel_download();
+
+    // LightLink ("explorer") state: call once per second from the host timer (headless-safe).
+    void lightlink_tick();
+
     // ---- accessors (tests / harness) ----
     size_t tab_count() const { return tabs_.size(); }
     int active_tab_index() const { return active_; }
@@ -353,6 +403,8 @@ public:
     bool preview_pane() const { return preview_pane_; }
     bool details_pane() const { return details_pane_; }
     bool marquee_active() const { return marquee_active_; }
+    // True while the active marquee was started by holding the right mouse button.
+    bool marquee_from_right() const { return marquee_active_ && marquee_right_; }
     // True while a mouse press owns capture (rubber band, caption button press, nav resize).
     bool mouse_captured() const
     {
@@ -397,6 +449,7 @@ private:
     void relayout_nav_pane();
     void layout_visuals();
     void layout_dialog();
+    void layout_settings();
     void compute_crumbs();
     std::vector<Crumb> build_crumbs(const std::wstring& path) const;
     std::wstring drive_display_for(const std::wstring& root) const;
@@ -424,6 +477,7 @@ private:
     void paint_rename_overlay(Canvas& c);
     void paint_menus(Canvas& c);
     void paint_dialog(Canvas& c);
+    void paint_settings(Canvas& c);
     uint64_t menu_clock_now() const;
     double menu_open_progress(const Menu& menu) const;
     void draw_menu(Canvas& c, const Menu& menu, bool submenu);
@@ -487,6 +541,20 @@ private:
     void cmd_new_archive();
     void cmd_compress_selected();
     void cmd_extract_selected();
+    void cmd_extract_here();
+    void cmd_edit_notepad();
+    void cmd_send_to(core::KnownFolder folder);
+    void cmd_show_more_options();
+    void settings_start_check();
+    void settings_start_download();
+    void settings_start_install();
+    void on_update_checked(core::UpdateCheckResult result);
+    void on_update_progress(int pct);
+    void on_update_downloaded(core::UpdateDownloadResult result);
+    void on_update_installed(core::UpdateInstallResult result);
+    void settings_move_focus(int delta);
+    void settings_activate_focus();
+    void settings_clamp_focus();
     void cmd_add_favorite();
     void cmd_copy_path();
     void cmd_select_none();
@@ -576,10 +644,12 @@ private:
     int nav_resize_start_w_ = 222;
 
     bool marquee_active_ = false;
+    bool marquee_right_ = false;  // marquee started by the right button (menu opens on release)
     POINT marquee_start_{};
     POINT marquee_end_{};
     bool marquee_additive_ = false;
     std::vector<char> marquee_base_;
+    POINT context_anchor_{};  // client point where the open context menu was requested
 
     bool confirm_active_ = false;
     std::vector<std::wstring> confirm_paths_;
@@ -596,8 +666,25 @@ private:
     std::set<std::wstring> thumb_pending_;
     std::vector<std::wstring> pending_select_;
 
+    bool settings_active_ = false;
+    int settings_focus_ = 0;  // 0 = adaptive update button, 1 = GitHub link, 2 = Cancel (downloading)
+    UpdateUiState update_state_ = UpdateUiState::Idle;
+    std::wstring update_status_;
+    std::wstring update_latest_version_;
+    int update_progress_ = 0;
+    int update_error_stage_ = 0;  // 0 = check, 1 = download, 2 = install (Retry target)
+    bool update_available_ = false;
+
+    uint64_t lightlink_tick_ = 0;
+    uint64_t lightlink_last_publish_tick_ = 0;
+    bool lightlink_ever_published_ = false;
+    std::string lightlink_last_state_;
+
     std::function<void()> on_invalidate_;
     std::function<void()> on_close_;
+    std::function<POINT(POINT)> client_to_screen_;
+    std::function<void()> on_show_window_;
+    std::function<bool()> window_visible_;
     std::function<void(int)> on_window_cmd_;
     std::function<uint64_t()> animation_clock_;
     bool close_requested_ = false;

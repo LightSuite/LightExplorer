@@ -16,7 +16,7 @@ New-Item -ItemType Directory -Force -Path $objDir | Out-Null
 $cxxflags = @('-std=c++17','-O2','-Wall','-Wextra','-DUNICODE','-D_UNICODE',
     '-D_WIN32_WINNT=0x0A00','-DWINVER=0x0A00','-Isrc')
 $libs = @('-lgdi32','-lgdiplus','-luser32','-lshell32','-lshlwapi','-lole32','-loleaut32','-luuid',
-    '-ladvapi32','-ldwmapi','-lcomctl32','-lwindowscodecs','-ldwrite','-lversion')
+    '-ladvapi32','-ldwmapi','-lcomctl32','-lwindowscodecs','-ldwrite','-lversion','-lwinhttp','-lbcrypt')
 $linkCommon = @('-std=c++17','-O2','-municode','-mwindows',
     '-specs=scripts\no-default-manifest.specs','-static')
 $specs = 'scripts\no-default-manifest.specs'

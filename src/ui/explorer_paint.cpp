@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "app_version.h"
 #include "metrics.h"
 
 namespace ui {
@@ -164,6 +165,7 @@ void ExplorerApp::paint(Canvas& c)
     paint_rename_overlay(c);
     paint_menus(c);
     paint_dialog(c);
+    paint_settings(c);
 }
 
 void ExplorerApp::paint_tab_strip(Canvas& c)
@@ -1502,6 +1504,157 @@ void ExplorerApp::paint_dialog(Canvas& c)
         const COLORREF fill = hovered ? theme_.accent_pressed : theme_.accent;
         c.boxed(del.left, del.top, del.right, del.bottom, S(4), fill, fill);
         c.text(fonts_.body_strong, L"Delete", del, DT_CENTER | DT_END_ELLIPSIS, theme_.on_accent);
+    }
+}
+
+void ExplorerApp::paint_settings(Canvas& c)
+{
+    if (!settings_active_)
+        return;
+    const RECT r = layout_.settings_rect;
+    if (rect_empty(r))
+        return;
+    // Soft shadow + Win11 dialog surface (same local treatment as the delete dialog).
+    c.round_fill(r.left - S(4), r.top, r.right + S(4), r.bottom + S(8), S(13), theme_.menu_shadow_outer);
+    c.round_fill(r.left - S(2), r.top + S(1), r.right + S(2), r.bottom + S(5), S(11), theme_.menu_shadow_inner);
+    c.boxed(r.left, r.top, r.right, r.bottom, S(kSettingsRadius), theme_.dialog_bg, theme_.dialog_border);
+
+    const int l = r.left;
+    const int t = r.top;
+
+    // Header: title + close button.
+    c.text(fonts_.heading, L"Settings",
+           RECT{ l + S(kSettingsPad), t + S(14), layout_.settings_close.left - S(8), t + S(48) },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
+    if (!rect_empty(layout_.settings_close)) {
+        if (hover_.kind == Hit::Kind::SettingsClose)
+            c.round_fill(layout_.settings_close.left, layout_.settings_close.top, layout_.settings_close.right,
+                         layout_.settings_close.bottom, S(4), theme_.cmd_hover);
+        draw_glyph(c, fonts_.glyph_small, glyph::Cancel, layout_.settings_close, theme_.menu_text);
+    }
+
+    // App identity: folder tile + name/version/tagline.
+    const RECT tile{ l + S(kSettingsPad), t + S(58), l + S(kSettingsPad) + S(40), t + S(58) + S(40) };
+    c.round_fill(tile.left, tile.top, tile.right, tile.bottom, S(8),
+                 blend_color(theme_.accent, theme_.dialog_bg, 0.82));
+    draw_icon(c, IconId::NewFolder, tile.left + S(9), tile.top + S(9), S(22), theme_.accent, theme_.accent,
+              &fonts_);
+    const int text_l = tile.right + S(12);
+    c.text(fonts_.display, L"LightExplorer", RECT{ text_l, t + S(54), r.right - S(kSettingsPad), t + S(76) },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
+    c.text(fonts_.small, L"Version " LIGHTEXPLORER_VERSION_WIDE,
+           RECT{ text_l, t + S(78), r.right - S(kSettingsPad), t + S(94) },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
+    c.text(fonts_.small, L"Native Windows 11 file manager",
+           RECT{ text_l, t + S(94), r.right - S(kSettingsPad), t + S(110) },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
+
+    // GitHub link (clickable/focusable).
+    const RECT link = layout_.settings_link;
+    const bool link_hot = hover_.kind == Hit::Kind::SettingsLink || settings_focus_ == 1;
+    if (hover_.kind == Hit::Kind::SettingsLink && !rect_empty(link))
+        c.round_fill(link.left - S(4), link.top, link.right + S(4), link.bottom, S(4),
+                     blend_color(theme_.accent, theme_.dialog_bg, 0.9));
+    c.text(fonts_.body, L"github.com/LightSuite/LightExplorer", link,
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.accent);
+    if (link_hot && !rect_empty(link)) {
+        const int tw = static_cast<int>(text_measure(fonts_.body, L"github.com/LightSuite/LightExplorer").cx);
+        c.fill_rect(link.left, link.bottom - S(6), std::min(static_cast<int>(link.right), static_cast<int>(link.left) + tw),
+                    link.bottom - S(5), theme_.accent);
+    }
+    if (settings_focus_ == 1 && !rect_empty(link))
+        stroke_rect(c, RECT{ link.left - S(3), link.top - S(1), link.right + S(3), link.bottom + S(1) },
+                    std::max(1, S(1)), theme_.focus_border);
+
+    // Updates card.
+    const RECT card = layout_.settings_card;
+    if (rect_empty(card))
+        return;
+    c.boxed(card.left, card.top, card.right, card.bottom, S(6), theme_.card, theme_.card_border);
+    const int inner_l = card.left + S(kSettingsCardPad);
+    const int inner_r = card.right - S(kSettingsCardPad);
+    c.text(fonts_.body_strong, L"Updates", RECT{ inner_l, card.top + S(12), inner_r, card.top + S(34) },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.menu_text);
+    std::wstring status = update_status_;
+    if (status.empty())
+        status = platform_.is_dev()
+                     ? L"Updates are disabled in DEV sandbox."
+                     : L"Current version v" LIGHTEXPLORER_VERSION_WIDE
+                       L". Check GitHub for the latest release.";
+    const COLORREF status_color =
+        update_state_ == UpdateUiState::Error ? theme_.caption_close_hover : theme_.text_secondary;
+    const auto lines = wrap_text(c, fonts_.body, status, std::max(S(80), inner_r - inner_l), 2);
+    int sy = card.top + S(36);
+    for (const auto& line : lines) {
+        c.text(fonts_.body, line, RECT{ inner_l, sy, inner_r, sy + S(20) },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, status_color);
+        sy += S(20);
+    }
+    const bool show_progress = update_state_ == UpdateUiState::Downloading ||
+                               update_state_ == UpdateUiState::Installing ||
+                               update_state_ == UpdateUiState::Installed;
+    const RECT track = layout_.settings_progress;
+    if (show_progress && !rect_empty(track)) {
+        c.round_fill(track.left, track.top, track.right, track.bottom, S(3), theme_.drive_track);
+        const int pct = update_state_ == UpdateUiState::Downloading ? std::clamp(update_progress_, 0, 100) : 100;
+        const int full = static_cast<int>(track.right - track.left);
+        const int fill_w = static_cast<int>(static_cast<long long>(full) * pct / 100);
+        if (fill_w > 0)
+            c.round_fill(track.left, track.top, track.left + std::max(S(6), fill_w), track.bottom, S(3),
+                         theme_.accent);
+    }
+    const std::wstring note =
+        L"Updates come from GitHub Releases, are verified with SHA-256 and installed per user without "
+        L"administrator rights. LightExplorer restarts after installing. No telemetry; updates are only "
+        L"fetched when you ask.";
+    const auto note_lines = wrap_text(c, fonts_.small, note, std::max(S(80), inner_r - inner_l), 3);
+    int ny = card.top + S(104);
+    for (const auto& line : note_lines) {
+        c.text(fonts_.small, line, RECT{ inner_l, ny, inner_r, ny + S(18) },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
+        ny += S(18);
+    }
+
+    // One adaptive primary button whose label/state changes with the update state.
+    std::wstring label = L"Check for updates";
+    switch (update_state_) {
+    case UpdateUiState::Checking: label = L"Checking..."; break;
+    case UpdateUiState::Available: label = L"Download & install"; break;
+    case UpdateUiState::Downloading: label = L"Downloading..."; break;
+    case UpdateUiState::Installing: label = L"Installing..."; break;
+    case UpdateUiState::Installed: label = L"Update installed"; break;
+    case UpdateUiState::Error: label = L"Retry"; break;
+    default: break;
+    }
+    const RECT btn = layout_.settings_update;
+    const bool enabled = settings_update_enabled();
+    if (!rect_empty(btn)) {
+        if (enabled) {
+            const COLORREF fill = hover_.kind == Hit::Kind::SettingsUpdate ? theme_.accent_pressed : theme_.accent;
+            c.boxed(btn.left, btn.top, btn.right, btn.bottom, S(4), fill, fill);
+            c.text(fonts_.body_strong, label, btn,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.on_accent);
+        } else {
+            c.boxed(btn.left, btn.top, btn.right, btn.bottom, S(4), theme_.field_fill, theme_.card_border);
+            c.text(fonts_.body_strong, label, btn,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_disabled);
+        }
+        if (settings_focus_ == 0 && enabled) {
+            stroke_rect(c, RECT{ btn.left - S(3), btn.top - S(3), btn.right + S(3), btn.bottom + S(3) },
+                        std::max(1, S(2)), theme_.focus_border);
+        }
+    }
+    if (settings_cancel_visible()) {
+        const RECT cb = layout_.settings_cancel;
+        if (!rect_empty(cb)) {
+            const COLORREF fill = hover_.kind == Hit::Kind::SettingsCancel ? theme_.cmd_hover : theme_.card;
+            c.boxed(cb.left, cb.top, cb.right, cb.bottom, S(4), fill, theme_.dialog_border);
+            c.text(fonts_.body_strong, L"Cancel", cb,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
+            if (settings_focus_ == 2)
+                stroke_rect(c, RECT{ cb.left - S(3), cb.top - S(3), cb.right + S(3), cb.bottom + S(3) },
+                            std::max(1, S(2)), theme_.focus_border);
+        }
     }
 }
 

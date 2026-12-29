@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "core/update.h"
 #include "metrics.h"
 
 namespace ui {
@@ -59,6 +60,17 @@ RECT ExplorerApp::rename_edit_rect() const
 
 Hit ExplorerApp::hit_test(int x, int y) const
 {
+    if (settings_active_) {
+        if (pt_in(layout_.settings_close, x, y))
+            return Hit{ Hit::Kind::SettingsClose, -1 };
+        if (update_state_ == UpdateUiState::Downloading && pt_in(layout_.settings_cancel, x, y))
+            return Hit{ Hit::Kind::SettingsCancel, -1 };
+        if (settings_update_enabled() && pt_in(layout_.settings_update, x, y))
+            return Hit{ Hit::Kind::SettingsUpdate, -1 };
+        if (pt_in(layout_.settings_link, x, y))
+            return Hit{ Hit::Kind::SettingsLink, -1 };
+        return Hit{};
+    }
     if (confirm_active_) {
         if (pt_in(layout_.dialog_delete, x, y))
             return Hit{ Hit::Kind::DialogDelete, -1 };
@@ -209,6 +221,7 @@ void ExplorerApp::cancel_marquee()
     }
     marquee_base_.clear();
     marquee_additive_ = false;
+    marquee_right_ = false;
     invalidate();
 }
 
@@ -267,6 +280,14 @@ void ExplorerApp::update_marquee_selection()
 void ExplorerApp::mouse_move(int x, int y)
 {
     mouse_ = { x, y };
+    if (settings_active_) {
+        const Hit h = hit_test(x, y);
+        if (h.kind != hover_.kind || h.index != hover_.index) {
+            hover_ = h;
+            invalidate();
+        }
+        return;
+    }
     if (nav_resize_active_) {
         const int delta = MulDiv(x - nav_resize_start_x_, 96, dpi_);
         const int max_logic = std::max(kNavMinW, std::min(kNavMaxW, MulDiv(client_w_ / 2, 96, dpi_)));
@@ -333,6 +354,25 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
 {
     mouse_ = { x, y };
     pressed_ = Hit{};
+    if (settings_active_) {
+        const Hit h = hit_test(x, y);
+        if (h.kind == Hit::Kind::SettingsClose) {
+            close_settings();
+        } else if (h.kind == Hit::Kind::SettingsUpdate) {
+            settings_focus_ = 0;
+            invalidate();
+            settings_update_action();
+        } else if (h.kind == Hit::Kind::SettingsCancel) {
+            settings_focus_ = 2;
+            invalidate();
+            settings_cancel_download();
+        } else if (h.kind == Hit::Kind::SettingsLink) {
+            settings_focus_ = 1;
+            invalidate();
+            platform_.open_url(core::kUpdateRepoUrl);
+        }
+        return;
+    }
     if (confirm_active_) {
         const Hit h = hit_test(x, y);
         if (h.kind == Hit::Kind::DialogDelete)
@@ -400,15 +440,26 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             return;
         }
         if (pt_in(layout_.content_viewport, x, y) && !pt_in(layout_.details_header, x, y)) {
-            if (!ctrl) {
-                TabState& t = tab();
+            // Win11 behavior: holding the right button on empty content starts the same
+            // marquee as left-drag (Ctrl additive); releasing it opens the context menu for
+            // the resulting selection. A plain right click opens the background menu on
+            // release with no drag. Esc cancels without opening any menu.
+            TabState& t = tab();
+            marquee_active_ = true;
+            marquee_right_ = true;
+            marquee_start_ = { x, y };
+            marquee_end_ = { x, y };
+            marquee_additive_ = ctrl;
+            if (!marquee_additive_) {
                 std::fill(t.selected.begin(), t.selected.end(), 0);
                 t.anchor = -1;
                 update_preview_text();
+                relayout();
             }
-            relayout();
-            hover_ = hit_test(x, y);
-            open_menu(MenuKind::Context, POINT{ x, y }, true);
+            marquee_base_ = t.selected;
+            hover_ = Hit{};
+            t.hover_item = -1;
+            invalidate();
             return;
         }
         return;
@@ -470,6 +521,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         !pt_in(layout_.details_header, x, y)) {
         TabState& t = tab();
         marquee_active_ = true;
+        marquee_right_ = false;
         marquee_start_ = { x, y };
         marquee_end_ = { x, y };
         marquee_additive_ = ctrl || shift;
@@ -488,16 +540,18 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
     activate_hit(h, ctrl, shift, double_click);
 }
 
-void ExplorerApp::mouse_up(int x, int y)
+void ExplorerApp::mouse_up(int x, int y, bool right)
 {
-    if (nav_resize_active_) {
+    if (settings_active_)
+        return;
+    if (nav_resize_active_ && !right) {
         nav_resize_active_ = false;
         hover_ = hit_test(x, y);
         platform_.save_settings(current_settings());  // persist the new nav_pane_width
         invalidate();
         return;
     }
-    if (pressed_.kind != Hit::Kind::None) {
+    if (pressed_.kind != Hit::Kind::None && !right) {
         const Hit p = pressed_;
         pressed_ = Hit{};
         if (hit_test(x, y).kind == p.kind)
@@ -505,20 +559,31 @@ void ExplorerApp::mouse_up(int x, int y)
         invalidate();
         return;
     }
-    if (!marquee_active_)
+    // Only the button that started the marquee ends it.
+    if (!marquee_active_ || right != marquee_right_)
         return;
     mouse_ = { x, y };
     marquee_end_ = { x, y };
     update_marquee_selection();
+    const bool was_right = marquee_right_;
     marquee_active_ = false;
+    marquee_right_ = false;
     marquee_base_.clear();
     marquee_additive_ = false;
+    if (was_right) {
+        // Right-button release opens the context menu for the current selection: file/folder
+        // verbs when the marquee selected items, background verbs when it selected none.
+        hover_ = hit_test(x, y);
+        if (!tabs_.empty())
+            open_menu(MenuKind::Context, POINT{ x, y }, true);
+        return;
+    }
     invalidate();
 }
 
 void ExplorerApp::mouse_wheel(int delta)
 {
-    if (tabs_.empty() || confirm_active_ || !menus_.empty() || delta == 0)
+    if (tabs_.empty() || confirm_active_ || settings_active_ || !menus_.empty() || delta == 0)
         return;
     TabState& t = tab();
     int step = S(kRowH) * 3;
@@ -543,6 +608,20 @@ void ExplorerApp::mouse_wheel(int delta)
 
 bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
 {
+    if (settings_active_) {
+        if (vk == VK_ESCAPE) {
+            close_settings();
+        } else if (vk == VK_TAB) {
+            settings_move_focus(shift ? -1 : 1);
+        } else if (vk == VK_RETURN || vk == VK_SPACE) {
+            settings_activate_focus();
+        } else if (vk == VK_LEFT || vk == VK_UP) {
+            settings_move_focus(-1);
+        } else if (vk == VK_RIGHT || vk == VK_DOWN) {
+            settings_move_focus(1);
+        }
+        return true;
+    }
     if (confirm_active_) {
         if (vk == VK_ESCAPE)
             cancel_dialog();
@@ -660,7 +739,7 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
 
 void ExplorerApp::char_input(wchar_t ch)
 {
-    if (confirm_active_ || !menus_.empty())
+    if (confirm_active_ || settings_active_ || !menus_.empty())
         return;
     if (rename_active_) {
         if (ch == L'\b') {

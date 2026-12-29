@@ -48,6 +48,8 @@ MenuStyle ExplorerApp::menu_style(MenuKind kind)
         s.width = 324; s.icon_x = 22; s.icon_size = 18; s.text_x = 44; s.chevron_right = 12;
         break;
     case MenuKind::Context:
+    case MenuKind::OpenWithSub:
+    case MenuKind::SendToSub:
         // Win11 modern context menu: icon-less text rows, native 24 px text start, 32 px rows,
         // 16 px inset separators and thin accent-colored trailing chevrons.
         s.width = 238; s.row_h = 32; s.sep_h = 8; s.pad_y = 4;
@@ -86,6 +88,7 @@ void ExplorerApp::relayout()
     relayout_nav_pane();
     layout_visuals();
     layout_dialog();
+    layout_settings();
     position_menus();
 }
 
@@ -673,13 +676,56 @@ void ExplorerApp::layout_dialog()
                               layout_.dialog_cancel.left - S(8), btn_y + btn_h };
 }
 
+void ExplorerApp::layout_settings()
+{
+    layout_.settings_rect = {};
+    layout_.settings_card = {};
+    layout_.settings_close = {};
+    layout_.settings_link = {};
+    layout_.settings_update = {};
+    layout_.settings_cancel = {};
+    layout_.settings_progress = {};
+    if (!settings_active_)
+        return;
+    const int w = std::min(S(kSettingsW), std::max(S(420), client_w_ - S(32)));
+    const int h = std::min(S(kSettingsH), std::max(S(380), client_h_ - S(32)));
+    const int l = (client_w_ - w) / 2;
+    const int t = (client_h_ - h) / 2;
+    layout_.settings_rect = { l, t, l + w, t + h };
+    layout_.settings_close = { l + w - S(kSettingsPad) - S(32), t + S(16), l + w - S(kSettingsPad),
+                               t + S(16) + S(32) };
+    const int link_w =
+        static_cast<int>(text_measure(fonts_.body, L"github.com/LightSuite/LightExplorer").cx) + S(8);
+    layout_.settings_link = { l + S(kSettingsPad), t + S(120), l + S(kSettingsPad) + link_w,
+                              t + S(120) + S(24) };
+    layout_.settings_card = { l + S(kSettingsPad), t + S(kSettingsCardTop), l + w - S(kSettingsPad),
+                              t + h - S(kSettingsPad) };
+    const RECT card = layout_.settings_card;
+    const int inner_l = card.left + S(kSettingsCardPad);
+    const int inner_r = card.right - S(kSettingsCardPad);
+    layout_.settings_progress = { inner_l, card.top + S(86), inner_r, card.top + S(86) + S(6) };
+    static const wchar_t* const kLabels[] = { L"Check for updates", L"Download & install", L"Checking...",
+                                              L"Downloading...",    L"Installing...",       L"Update installed",
+                                              L"Retry" };
+    int bw = S(120);
+    for (const wchar_t* label : kLabels)
+        bw = std::max(bw, static_cast<int>(text_measure(fonts_.body_strong, label).cx) + S(kButtonPadX) * 2);
+    const int btn_top = card.bottom - S(kSettingsCardPad) - S(kButtonH);
+    layout_.settings_update = { inner_r - bw, btn_top, inner_r, btn_top + S(kButtonH) };
+    const int cw = std::max(S(72), static_cast<int>(text_measure(fonts_.body_strong, L"Cancel").cx) +
+                                     S(kButtonPadX) * 2);
+    layout_.settings_cancel = { layout_.settings_update.left - S(8) - cw, btn_top,
+                                layout_.settings_update.left - S(8), btn_top + S(kButtonH) };
+}
+
 void ExplorerApp::position_menus()
 {
     for (size_t mi = 0; mi < menus_.size(); ++mi) {
         Menu& m = menus_[mi];
         const MenuStyle st = menu_style(m.kind);
         int w = S(st.width);
-        if (m.kind == MenuKind::Context) {
+        if (m.kind == MenuKind::Context || m.kind == MenuKind::OpenWithSub ||
+            m.kind == MenuKind::SendToSub) {
             // Fit text + shortcut/chevron with the context insets; keep the 238 logical floor.
             for (const auto& it : m.items) {
                 if (it.kind != MenuItem::Kind::Item)

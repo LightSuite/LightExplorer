@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/explorer_integration.h"
@@ -37,6 +38,28 @@ struct ThumbResult {
 struct OpResult {
     bool ok = false;
     std::wstring path;
+    std::wstring error;
+};
+
+// In-app update results (GitHub Releases; network/download/install blocked in DEV).
+struct UpdateCheckResult {
+    bool ok = false;
+    bool available = false;
+    std::wstring current_version;
+    std::wstring latest_version;
+    std::wstring release_url;
+    std::wstring asset_name;
+    std::wstring error;
+};
+
+struct UpdateDownloadResult {
+    bool ok = false;
+    bool cancelled = false;
+    std::wstring error;
+};
+
+struct UpdateInstallResult {
+    bool ok = false;
     std::wstring error;
 };
 
@@ -103,6 +126,34 @@ public:
     virtual void open_folder_options() = 0;
     // Opens the Windows "Add a network location" wizard (best-effort shell dialog).
     virtual void add_network_location() = 0;
+    // Opens the native classic shell context menu (IContextMenu, including third-party
+    // extension verbs) at the given screen point for `paths`, or for the background of
+    // `folder_path` when `paths` is empty. Returns true when a verb was invoked. DEV/harness
+    // never touches the real shell (real platform refuses in DEV; fake records the request).
+    virtual bool show_classic_context_menu(const std::vector<std::wstring>& paths,
+                                           const std::wstring& folder_path, int screen_x,
+                                           int screen_y) = 0;
+    // Opens a file in Notepad (context menu "Edit in Notepad" / "Open with > Notepad").
+    virtual void open_in_notepad(const std::wstring& path) = 0;
+    // Opens an https URL in the default browser (GitHub project link in Settings).
+    virtual void open_url(const std::wstring& url) = 0;
+
+    // Explicit in-app updates (GitHub Releases; WinHTTP + BCrypt SHA-256; per-user setup).
+    // Workers never block the UI; completions/progress run on the UI thread. DEV fails closed.
+    virtual void check_for_updates(std::function<void(UpdateCheckResult)> done) = 0;
+    // Downloads the asset from the last successful check, verifies its SHA-256 sidecar and
+    // reports 0..100 progress. `cancel_update_download` aborts a running download.
+    virtual void download_update(std::function<void(int)> progress,
+                                 std::function<void(UpdateDownloadResult)> done) = 0;
+    virtual void cancel_update_download() = 0;
+    // Launches the verified per-user setup silently (waits for this process to exit, then
+    // installs and relaunches) or the portable zip fallback. Completion runs on the UI thread.
+    virtual void install_update(std::function<void(UpdateInstallResult)> done) = 0;
+
+    // LightLink ("explorer") state publishing; DEV never touches the real LightSuite folder.
+    virtual bool lightlink_publish_state(const std::vector<std::pair<std::string, std::string>>& fields) = 0;
+    virtual std::vector<std::string> lightlink_poll_commands() = 0;
+    virtual void lightlink_clear_state() = 0;
 
     // Global side effects: blocked in DEV by the platform implementation.
     virtual OpResult set_as_background(const std::wstring& image_path) = 0;

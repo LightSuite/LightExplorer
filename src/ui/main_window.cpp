@@ -6,6 +6,7 @@
 
 #include "app_version.h"
 #include "core/model.h"
+#include "core/ui_scale.h"
 #include "explorer_app.h"
 #include "gfx.h"
 #include "icons.h"
@@ -22,6 +23,8 @@ constexpr UINT kAnimationFrameMs = 15;  // ~66 fps for the 150 ms popup open ani
 constexpr UINT_PTR kCloseFadeTimerId = 2;
 constexpr UINT kCloseFadeFrameMs = 15;
 constexpr int kCloseFadeMs = 140;       // short Win11-style close fade (120-150 ms)
+constexpr UINT_PTR kLightLinkTimerId = 3;
+constexpr UINT kLightLinkIntervalMs = 1000;  // LightLink publish tick (dirty-checked + 2 s heartbeat)
 
 bool system_animations_enabled()
 {
@@ -44,6 +47,24 @@ void frame_insets_for_dpi(int dpi, int& fx, int& fy)
     };
     fx = metric(SM_CXFRAME) + metric(SM_CXPADDEDBORDER);
     fy = metric(SM_CYFRAME) + metric(SM_CXPADDEDBORDER);
+}
+
+// Work area of the monitor nearest to the window (falls back to the primary monitor).
+bool work_area_for_window(HWND hwnd, HMONITOR& mon_out, RECT& work)
+{
+    mon_out = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon_out && GetMonitorInfoW(mon_out, &mi)) {
+        work = mi.rcWork;
+        return work.right > work.left && work.bottom > work.top;
+    }
+    mon_out = nullptr;
+    work = {};
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
+        return work.right > work.left && work.bottom > work.top;
+    work = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    return work.right > work.left && work.bottom > work.top;
 }
 
 bool point_in_client_border(HWND hwnd, int x, int y, int border, LRESULT& hit)
@@ -120,6 +141,7 @@ bool MainWindow::create()
             delete task;
     };
     platform_ = std::make_unique<platform::Win32Platform>(dev_, dispatch);
+    platform_->set_owner_window(hwnd_);
     if (dev_ && !platform_->paths_valid()) {
         MessageBoxW(hwnd_,
                     L"LightExplorer DEV could not resolve its isolated data folder. Aborting instead of "
@@ -131,9 +153,15 @@ bool MainWindow::create()
     }
 
     icons_ = platform::create_shell_icon_provider(dispatch);
-    dpi_ = static_cast<int>(GetDpiForWindow(hwnd_));
-    if (dpi_ <= 0)
-        dpi_ = 96;
+    monitor_dpi_ = static_cast<int>(GetDpiForWindow(hwnd_));
+    if (monitor_dpi_ <= 0)
+        monitor_dpi_ = 96;
+    HMONITOR mon = nullptr;
+    RECT work{};
+    work_area_for_window(hwnd_, mon, work);
+    monitor_ = mon;
+    monitor_work_ = work;
+    dpi_ = core::resolve_ui_dpi(monitor_dpi_, work.right - work.left, work.bottom - work.top, 1220, 780);
 
     app_ = std::make_unique<ui::ExplorerApp>(*platform_, icons_.get());
     app_->set_dpi(dpi_);
@@ -150,6 +178,20 @@ bool MainWindow::create()
             PostMessageW(hwnd_, WM_CLOSE, 0, 0);
     });
     app_->set_window_command_callback([this](int command) { handle_window_command(command); });
+    app_->set_client_to_screen_callback([this](POINT pt) {
+        if (hwnd_)
+            ClientToScreen(hwnd_, &pt);
+        return pt;
+    });
+    app_->set_window_visible_provider([this]() {
+        return hwnd_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
+    });
+    app_->set_show_window_callback([this]() {
+        if (!hwnd_)
+            return;
+        ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(hwnd_);
+    });
 
     // Read the saved window placement before the app falls back to defaults.
     const core::Settings saved = platform_->load_settings();
@@ -164,11 +206,10 @@ bool MainWindow::create()
     h = std::clamp(h, MulDiv(480, dpi_, 96), 16384);
     int x = saved.window_x;
     int y = saved.window_y;
-    const int work_w = GetSystemMetrics(SM_CXSCREEN);
-    const int work_h = GetSystemMetrics(SM_CYSCREEN);
+    const int work_w = work.right > work.left ? work.right - work.left : GetSystemMetrics(SM_CXSCREEN);
+    const int work_h = work.bottom > work.top ? work.bottom - work.top : GetSystemMetrics(SM_CYSCREEN);
     if (x < -10000 || y < -10000 || x > 30000 || y > 30000 || (saved.window_x < 0)) {
-        RECT wa{};
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        const RECT wa = work.right > work.left ? work : RECT{ 0, 0, work_w, work_h };
         x = wa.left + std::max(0, (static_cast<int>(wa.right - wa.left) - w) / 2);
         y = wa.top + std::max(0, (static_cast<int>(wa.bottom - wa.top) - h) / 2);
     } else {
@@ -181,6 +222,8 @@ bool MainWindow::create()
     SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     ShowWindow(hwnd_, saved.maximized ? SW_MAXIMIZE : SW_SHOWNORMAL);
     UpdateWindow(hwnd_);
+    app_->lightlink_tick();
+    SetTimer(hwnd_, kLightLinkTimerId, kLightLinkIntervalMs, nullptr);
     return true;
 }
 
@@ -244,6 +287,69 @@ void MainWindow::sync_window_state()
     app_->set_window_state(wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top, false);
 }
 
+void MainWindow::sync_resolution_scale(int monitor_dpi, const RECT* suggested)
+{
+    if (monitor_dpi <= 0) {
+        if (hwnd_ && IsWindow(hwnd_))
+            monitor_dpi = static_cast<int>(GetDpiForWindow(hwnd_));
+        if (monitor_dpi <= 0)
+            monitor_dpi = monitor_dpi_ > 0 ? monitor_dpi_ : 96;
+    }
+    HMONITOR mon = nullptr;
+    RECT work{};
+    work_area_for_window(hwnd_, mon, work);
+    monitor_ = mon;
+    monitor_work_ = work;
+    monitor_dpi_ = monitor_dpi;
+
+    const int old_dpi = dpi_ > 0 ? dpi_ : 96;
+    const int new_dpi = core::resolve_ui_dpi(monitor_dpi_, work.right - work.left,
+                                             work.bottom - work.top, 1220, 780);
+    const bool changed = new_dpi != dpi_;
+    dpi_ = new_dpi;
+    if (app_ && changed)
+        app_->set_dpi(dpi_);
+
+    if (!hwnd_ || !IsWindow(hwnd_) || work.right <= work.left || work.bottom <= work.top)
+        return;
+    if (IsIconic(hwnd_)) {
+        if (changed)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    if (IsZoomed(hwnd_)) {
+        // Maximized content follows the work area; only repaint at the new effective DPI.
+        if (changed)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    RECT cur{};
+    GetWindowRect(hwnd_, &cur);
+    int w = cur.right - cur.left;
+    int h = cur.bottom - cur.top;
+    // Preserve the logical window size when the effective scale changes.
+    if (changed && old_dpi > 0) {
+        w = MulDiv(w, dpi_, old_dpi);
+        h = MulDiv(h, dpi_, old_dpi);
+    }
+    const int work_w = work.right - work.left;
+    const int work_h = work.bottom - work.top;
+    w = std::clamp(w, std::min(MulDiv(640, dpi_, 96), work_w), work_w);
+    h = std::clamp(h, std::min(MulDiv(480, dpi_, 96), work_h), work_h);
+    int x = cur.left;
+    int y = cur.top;
+    if (suggested) {
+        x = suggested->left;
+        y = suggested->top;
+    }
+    x = std::clamp<int>(x, work.left, std::max<int>(work.left, work.right - w));
+    y = std::clamp<int>(y, work.top, std::max<int>(work.top, work.bottom - h));
+    if (x != cur.left || y != cur.top || w != cur.right - cur.left || h != cur.bottom - cur.top)
+        SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 void MainWindow::paint(HDC hdc)
 {
     if (!app_)
@@ -289,7 +395,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             if (IsZoomed(hwnd_)) {
                 auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
                 int fx = 0, fy = 0;
-                frame_insets_for_dpi(dpi_ > 0 ? dpi_ : 96, fx, fy);
+                frame_insets_for_dpi(monitor_dpi_ > 0 ? monitor_dpi_ : 96, fx, fy);
                 params->rgrc[0].left += fx;
                 params->rgrc[0].right -= fx;
                 params->rgrc[0].top += fy;
@@ -327,12 +433,12 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
         ScreenToClient(hwnd_, &pt);
         if (!IsZoomed(hwnd_)) {
-            const int border = std::max(4, MulDiv(6, dpi_, 96));
+            const int border = std::max(4, MulDiv(6, monitor_dpi_, 96));
             LRESULT hit = HTCLIENT;
             if (point_in_client_border(hwnd_, pt.x, pt.y, border, hit))
                 return hit;
         }
-        if (!app_->menus().empty() || app_->dialog_active())
+        if (!app_->menus().empty() || app_->dialog_active() || app_->settings_active())
             return HTCLIENT;
         if (pt.y < MulDiv(ui::metrics::kTabStripH, dpi_, 96)) {
             const ui::Hit h = app_->hit_test(pt.x, pt.y);
@@ -360,17 +466,25 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
-    case WM_MOVE:
+    case WM_MOVE: {
         sync_window_state();
+        // Monitor switches with the same monitor DPI do not send WM_DPICHANGED.
+        if (hwnd_) {
+            HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+            RECT work{};
+            if (work_area_for_window(hwnd_, mon, work) &&
+                (mon != monitor_ || work.left != monitor_work_.left || work.top != monitor_work_.top ||
+                 work.right != monitor_work_.right || work.bottom != monitor_work_.bottom)) {
+                sync_resolution_scale(0, nullptr);
+            }
+        }
+        return 0;
+    }
+    case WM_DISPLAYCHANGE:
+        sync_resolution_scale(0, nullptr);
         return 0;
     case WM_DPICHANGED: {
-        dpi_ = HIWORD(wparam);
-        if (app_)
-            app_->set_dpi(dpi_);
-        const RECT* suggested = reinterpret_cast<const RECT*>(lparam);
-        if (suggested)
-            SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
-                         suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        sync_resolution_scale(HIWORD(wparam), reinterpret_cast<const RECT*>(lparam));
         apply_theme();
         InvalidateRect(hwnd_, nullptr, TRUE);
         return 0;
@@ -395,6 +509,11 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             }
             return 0;
         }
+        if (wparam == kLightLinkTimerId) {
+            if (app_)
+                app_->lightlink_tick();
+            return 0;
+        }
         if (wparam == kCloseFadeTimerId) {
             const uint64_t elapsed = GetTickCount64() - close_fade_start_;
             if (elapsed >= static_cast<uint64_t>(kCloseFadeMs)) {
@@ -409,6 +528,11 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         }
         break;
     case WM_SETTINGCHANGE:
+        if (wparam == SPI_SETWORKAREA ||
+            (lparam && wcscmp(reinterpret_cast<const wchar_t*>(lparam), L"WorkArea") == 0)) {
+            sync_resolution_scale(0, nullptr);
+        }
+        [[fallthrough]];
     case WM_THEMECHANGED:
     case WM_DWMCOLORIZATIONCOLORCHANGED:
         // ImmersiveColorSet / ColorizationColor / DWM colorization changes: re-derive the
@@ -469,12 +593,31 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             app_->mouse_capture_lost();
         return 0;
     case WM_RBUTTONDOWN:
-        if (app_)
+        if (app_) {
             app_->mouse_down(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), true,
                              (wparam & MK_CONTROL) != 0, (wparam & MK_SHIFT) != 0, false);
+            // Held right-drag on empty content owns the mouse until release/Esc.
+            if (app_->mouse_captured())
+                SetCapture(hwnd_);
+        }
         return 0;
     case WM_RBUTTONUP:
+        if (app_)
+            app_->mouse_up(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), true);
+        if (GetCapture() == hwnd_)
+            ReleaseCapture();
         return 0;
+    case WM_DRAWITEM:
+    case WM_MEASUREITEM:
+    case WM_MENUCHAR:
+    case WM_INITMENUPOPUP: {
+        // Classic shell context menu (Show more options) owner-draw/menu messages.
+        long long result = 0;
+        if (platform_ && platform_->handle_menu_message(msg, static_cast<unsigned long long>(wparam),
+                                                        static_cast<long long>(lparam), &result))
+            return static_cast<LRESULT>(result);
+        break;
+    }
     case WM_MOUSEWHEEL: {
         if (app_) {
             POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
@@ -553,6 +696,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             KillTimer(hwnd_, kCloseFadeTimerId);
             close_timer_ = 0;
         }
+        KillTimer(hwnd_, kLightLinkTimerId);
         if (channel_)
             channel_->store(nullptr);
         hwnd_ = nullptr;

@@ -9,6 +9,8 @@
 
 namespace platform {
 
+struct UpdateDownloadInfo;
+
 // Real Windows implementation of the core::Platform seam. All async completions are posted
 // through the dispatcher supplied by the window host, so the UI code only ever runs on the
 // window thread.
@@ -20,6 +22,12 @@ public:
     // False when DEV mode could not prove its isolated data directory; the host aborts.
     bool paths_valid() const { return paths_valid_; }
     const std::wstring& data_dir() const { return data_dir_; }
+    // Owner window for modal shell UI (IContextMenu popups) on the UI thread.
+    void set_owner_window(void* hwnd) { owner_ = hwnd; }
+    // Routes WM_DRAWITEM / WM_MEASUREITEM / WM_MENUCHAR / WM_INITMENUPOPUP to the active
+    // classic shell menu (IContextMenu2) while its popup is open. Returns true if handled.
+    bool handle_menu_message(unsigned int msg, unsigned long long wparam, long long lparam,
+                             long long* result);
 
     bool is_dev() const override { return dev_; }
     core::AppIdentity identity() const override { return id_; }
@@ -71,6 +79,22 @@ public:
     void open_new_window(const std::wstring& path) override;
     void open_folder_options() override;
     void add_network_location() override;
+    bool show_classic_context_menu(const std::vector<std::wstring>& paths,
+                                   const std::wstring& folder_path, int screen_x,
+                                   int screen_y) override;
+    void open_in_notepad(const std::wstring& path) override;
+    void open_url(const std::wstring& url) override;
+
+    void check_for_updates(std::function<void(core::UpdateCheckResult)> done) override;
+    void download_update(std::function<void(int)> progress,
+                         std::function<void(core::UpdateDownloadResult)> done) override;
+    void cancel_update_download() override;
+    void install_update(std::function<void(core::UpdateInstallResult)> done) override;
+
+    bool lightlink_publish_state(
+        const std::vector<std::pair<std::string, std::string>>& fields) override;
+    std::vector<std::string> lightlink_poll_commands() override;
+    void lightlink_clear_state() override;
 
     core::OpResult set_as_background(const std::wstring& image_path) override;
     core::OpResult run_as_admin(const std::wstring& path) override;
@@ -100,6 +124,11 @@ private:
     // Last recycle-bin delete performed through this app (undo restores those items).
     std::vector<std::wstring> last_delete_paths_;
     bool last_delete_undoable_ = false;
+    void* owner_ = nullptr;
+    void* active_menu_ = nullptr;  // IContextMenu2* during the classic popup, else null
+    std::shared_ptr<UpdateDownloadInfo> update_info_;
+    std::shared_ptr<std::wstring> downloaded_update_;
+    std::shared_ptr<std::atomic<bool>> download_cancel_;
 };
 
 }  // namespace platform

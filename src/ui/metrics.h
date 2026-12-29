@@ -83,6 +83,14 @@ constexpr int kDialogPad = 24;
 constexpr int kButtonH = 32;
 constexpr int kButtonPadX = 18;
 
+// Settings overlay (Win11 Fluent card panel; shared by layout_settings and paint_settings).
+constexpr int kSettingsW = 560;
+constexpr int kSettingsH = 432;
+constexpr int kSettingsPad = 24;
+constexpr int kSettingsCardTop = 152;
+constexpr int kSettingsCardPad = 16;
+constexpr int kSettingsRadius = 8;
+
 constexpr int kTileCellW = 250;
 constexpr int kTileH = 52;
 constexpr int kTileGap = 4;

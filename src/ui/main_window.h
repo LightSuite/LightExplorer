@@ -37,6 +37,7 @@ private:
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
     LRESULT handle(UINT msg, WPARAM wparam, LPARAM lparam);
     void handle_window_command(int command);
+    void sync_resolution_scale(int monitor_dpi, const RECT* suggested);
     void sync_window_state();
     void sync_animation_timer();
     void paint(HDC hdc);
@@ -51,7 +52,11 @@ private:
     std::unique_ptr<ui::ExplorerApp> app_;
     // Shared with worker threads: the window handle tasks are posted to (null once destroyed).
     std::shared_ptr<std::atomic<HWND>> channel_;
+    // Real monitor DPI for native frame metrics; effective UI DPI for layout/fonts/canvas.
+    int monitor_dpi_ = 96;
     int dpi_ = 96;
+    HMONITOR monitor_ = nullptr;
+    RECT monitor_work_{};
     UINT_PTR animation_timer_ = 0;
     UINT_PTR close_timer_ = 0;
     uint64_t close_fade_start_ = 0;
