@@ -636,6 +636,27 @@ bool reg_key_exists(HKEY root, const wchar_t* subkey)
     return false;
 }
 
+bool reg_value_exists(HKEY root, const wchar_t* subkey, const wchar_t* name)
+{
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &key) != ERROR_SUCCESS)
+        return false;
+    DWORD type = 0;
+    const LONG r = RegQueryValueExW(key, name, nullptr, &type, nullptr, nullptr);
+    RegCloseKey(key);
+    return r == ERROR_SUCCESS;
+}
+
+bool reg_delete_default(HKEY root, const wchar_t* subkey)
+{
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
+        return true;
+    const LONG r = RegDeleteValueW(key, nullptr);
+    RegCloseKey(key);
+    return r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND;
+}
+
 bool reg_set_string(HKEY root, const wchar_t* subkey, const wchar_t* name, const wchar_t* value)
 {
     HKEY key = nullptr;
@@ -704,14 +725,15 @@ bool run_tar(const std::vector<std::wstring>& args)
 const wchar_t* kFolderVerbKey = L"Software\\Classes\\Directory\\shell\\LightExplorer";
 const wchar_t* kFolderVerbBgKey = L"Software\\Classes\\Directory\\Background\\shell\\LightExplorer";
 const wchar_t* kDriveVerbKey = L"Software\\Classes\\Drive\\shell\\LightExplorer";
-// Default file manager: the Directory/Drive ProgIDs pick their default verb from the
-// `shell` key's default value, which must name a verb subkey under that same `shell` key.
-const wchar_t* kDefaultManagerVerb = L"LightExplorer.Open";
-const wchar_t* kDefaultManagerDirVerbKey = L"Software\\Classes\\Directory\\shell\\LightExplorer.Open";
-const wchar_t* kDefaultManagerDirCmdKey = L"Software\\Classes\\Directory\\shell\\LightExplorer.Open\\command";
-const wchar_t* kDefaultManagerDriveVerbKey = L"Software\\Classes\\Drive\\shell\\LightExplorer.Open";
-const wchar_t* kDefaultManagerDriveCmdKey = L"Software\\Classes\\Drive\\shell\\LightExplorer.Open\\command";
-const wchar_t* kDefaultManagerLegacyClass = L"Software\\Classes\\LightExplorer.Open";
+// Real per-user takeover (HKCU\Software\Classes; Windows Explorer defaults stay in HKLM).
+// Directory + Drive folder opens go to LightExplorer through the standard `open` verb with an
+// empty DelegateExecute (suppresses the inherited Explorer COM handler); Win+E uses the Home
+// CLSID handler; an explicit "Open in File Explorer" verb keeps Explorer one click away.
+const wchar_t* kClassesDirShellKey = L"Software\\Classes\\Directory\\shell";
+const wchar_t* kClassesDriveShellKey = L"Software\\Classes\\Drive\\shell";
+const wchar_t* kWinEHomeClsidKey =
+    L"Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
+const wchar_t* kExplorerOpenDelegate = L"{11dbb47c-a525-400b-9e80-a54615a090c0}";
 
 }  // namespace
 
@@ -1944,10 +1966,23 @@ bool Win32Platform::shell_folder_verb_registered() const
 
 bool Win32Platform::shell_default_manager() const
 {
-    return reg_get_string(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", nullptr) ==
-               kDefaultManagerVerb &&
-           !reg_get_string(HKEY_CURRENT_USER, kDefaultManagerDirCmdKey, nullptr).empty() &&
-           !reg_get_string(HKEY_CURRENT_USER, kDefaultManagerDriveCmdKey, nullptr).empty();
+    const std::wstring exe = exe_path();
+    const std::wstring quoted = L"\"" + exe + L"\"";
+    const std::wstring open_cmd = quoted + L" \"%1\"";
+    const std::wstring dir_open = std::wstring(kClassesDirShellKey) + L"\\open\\command";
+    const std::wstring drive_open = std::wstring(kClassesDriveShellKey) + L"\\open\\command";
+    const std::wstring home_new = std::wstring(kWinEHomeClsidKey) + L"\\shell\\opennewwindow\\command";
+    return reg_get_string(HKEY_CURRENT_USER, kClassesDirShellKey, nullptr) == L"open" &&
+           reg_get_string(HKEY_CURRENT_USER, kClassesDriveShellKey, nullptr) == L"open" &&
+           reg_get_string(HKEY_CURRENT_USER, dir_open.c_str(), nullptr) == open_cmd &&
+           reg_get_string(HKEY_CURRENT_USER, dir_open.c_str(), L"DelegateExecute").empty() &&
+           reg_value_exists(HKEY_CURRENT_USER, dir_open.c_str(), L"DelegateExecute") &&
+           reg_get_string(HKEY_CURRENT_USER, drive_open.c_str(), nullptr) == open_cmd &&
+           reg_get_string(HKEY_CURRENT_USER, drive_open.c_str(), L"DelegateExecute").empty() &&
+           reg_value_exists(HKEY_CURRENT_USER, drive_open.c_str(), L"DelegateExecute") &&
+           reg_get_string(HKEY_CURRENT_USER, home_new.c_str(), nullptr) == quoted &&
+           reg_get_string(HKEY_CURRENT_USER, home_new.c_str(), L"DelegateExecute").empty() &&
+           reg_value_exists(HKEY_CURRENT_USER, home_new.c_str(), L"DelegateExecute");
 }
 
 core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool default_manager)
@@ -1959,6 +1994,7 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
     }
     const std::wstring exe = exe_path();
     const std::wstring quoted = L"\"" + exe + L"\"";
+    const std::wstring default_cmd = quoted + L" \"%1\"";
     bool ok = true;
     const wchar_t* const verb_keys[] = { kFolderVerbKey, kFolderVerbBgKey, kDriveVerbKey };
     if (folder_verb) {
@@ -1977,26 +2013,108 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         }
     }
 
-    const std::wstring default_cmd = quoted + L" \"%1\"";
+    auto is_ours = [](const std::wstring& cmd) {
+        return !cmd.empty() && cmd.find(L"LightExplorer") != std::wstring::npos;
+    };
+    auto install_shell = [&](const wchar_t* shell_key, const std::wstring& cmd) {
+        bool good = reg_set_string(HKEY_CURRENT_USER, shell_key, nullptr, L"open");
+        const std::wstring open = std::wstring(shell_key) + L"\\open";
+        const std::wstring open_cmd = open + L"\\command";
+        good = good && reg_set_string(HKEY_CURRENT_USER, open.c_str(), L"DelegateExecute", L"");
+        good = good && reg_set_string(HKEY_CURRENT_USER, open_cmd.c_str(), nullptr, cmd.c_str());
+        good = good && reg_set_string(HKEY_CURRENT_USER, open_cmd.c_str(), L"DelegateExecute", L"");
+        const std::wstring nw = std::wstring(shell_key) + L"\\opennewwindow";
+        const std::wstring nw_cmd = nw + L"\\command";
+        good = good && reg_set_string(HKEY_CURRENT_USER, nw.c_str(), L"DelegateExecute", L"");
+        good = good && reg_set_string(HKEY_CURRENT_USER, nw_cmd.c_str(), nullptr, cmd.c_str());
+        good = good && reg_set_string(HKEY_CURRENT_USER, nw_cmd.c_str(), L"DelegateExecute", L"");
+        return good;
+    };
+    auto remove_shell = [&](const wchar_t* shell_key) {
+        bool good = true;
+        const std::wstring open = std::wstring(shell_key) + L"\\open";
+        const std::wstring open_cmd = open + L"\\command";
+        const std::wstring cur = reg_get_string(HKEY_CURRENT_USER, open_cmd.c_str(), nullptr);
+        if (cur.empty() || is_ours(cur)) {
+            if (reg_key_exists(HKEY_CURRENT_USER, open.c_str()) &&
+                RegDeleteTreeW(HKEY_CURRENT_USER, open.c_str()) != ERROR_SUCCESS)
+                good = false;
+            const std::wstring nw = std::wstring(shell_key) + L"\\opennewwindow";
+            if (reg_key_exists(HKEY_CURRENT_USER, nw.c_str()) &&
+                RegDeleteTreeW(HKEY_CURRENT_USER, nw.c_str()) != ERROR_SUCCESS)
+                good = false;
+            if (reg_get_string(HKEY_CURRENT_USER, shell_key, nullptr) == L"open")
+                good = good && reg_delete_default(HKEY_CURRENT_USER, shell_key);
+        }
+        const std::wstring open_in = std::wstring(shell_key) + L"\\OpenInExplorer";
+        if (reg_key_exists(HKEY_CURRENT_USER, open_in.c_str()) &&
+            RegDeleteTreeW(HKEY_CURRENT_USER, open_in.c_str()) != ERROR_SUCCESS)
+            good = false;
+        return good;
+    };
+
     if (default_manager) {
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, kDefaultManagerDirVerbKey, nullptr, L"Open in LightExplorer");
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, kDefaultManagerDirCmdKey, nullptr, default_cmd.c_str());
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, kDefaultManagerDriveVerbKey, nullptr, L"Open in LightExplorer");
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, kDefaultManagerDriveCmdKey, nullptr, default_cmd.c_str());
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", nullptr, kDefaultManagerVerb);
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell", nullptr, kDefaultManagerVerb);
+        const std::wstring dir_cur =
+            reg_get_string(HKEY_CURRENT_USER, (std::wstring(kClassesDirShellKey) + L"\\open\\command").c_str(), nullptr);
+        const std::wstring drive_cur =
+            reg_get_string(HKEY_CURRENT_USER, (std::wstring(kClassesDriveShellKey) + L"\\open\\command").c_str(), nullptr);
+        const std::wstring home_open_cur =
+            reg_get_string(HKEY_CURRENT_USER, (std::wstring(kWinEHomeClsidKey) + L"\\shell\\open\\command").c_str(), nullptr);
+        const std::wstring home_new_cur =
+            reg_get_string(HKEY_CURRENT_USER, (std::wstring(kWinEHomeClsidKey) + L"\\shell\\opennewwindow\\command").c_str(), nullptr);
+        if ((!dir_cur.empty() && !is_ours(dir_cur)) || (!drive_cur.empty() && !is_ours(drive_cur)) ||
+            (!home_open_cur.empty() && !is_ours(home_open_cur)) ||
+            (!home_new_cur.empty() && !is_ours(home_new_cur))) {
+            r.error = L"Another default file manager is already configured for this user.";
+            return r;
+        }
+        ok = ok && install_shell(kClassesDirShellKey, default_cmd);
+        ok = ok && install_shell(kClassesDriveShellKey, default_cmd);
+        const std::wstring home = kWinEHomeClsidKey;
+        const std::wstring home_open = home + L"\\shell\\open";
+        const std::wstring home_open_cmd = home_open + L"\\command";
+        const std::wstring home_new = home + L"\\shell\\opennewwindow";
+        const std::wstring home_new_cmd = home_new + L"\\command";
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, home_open.c_str(), L"DelegateExecute", L"");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, home_open_cmd.c_str(), nullptr, default_cmd.c_str());
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, home_open_cmd.c_str(), L"DelegateExecute", L"");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, home_new.c_str(), L"DelegateExecute", L"");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, home_new_cmd.c_str(), nullptr, quoted.c_str());
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, home_new_cmd.c_str(), L"DelegateExecute", L"");
+        const wchar_t* const shells[] = { kClassesDirShellKey, kClassesDriveShellKey };
+        for (const wchar_t* shell_key : shells) {
+            const std::wstring verb = std::wstring(shell_key) + L"\\OpenInExplorer";
+            const std::wstring cmd = verb + L"\\command";
+            ok = ok && reg_set_string(HKEY_CURRENT_USER, verb.c_str(), nullptr, L"Open in File Explorer");
+            ok = ok && reg_set_string(HKEY_CURRENT_USER, verb.c_str(), L"Icon", L"%SystemRoot%\\explorer.exe");
+            ok = ok && reg_set_string(HKEY_CURRENT_USER, cmd.c_str(), nullptr, L"%SystemRoot%\\explorer.exe \"%1\"");
+            ok = ok && reg_set_string(HKEY_CURRENT_USER, cmd.c_str(), L"DelegateExecute", kExplorerOpenDelegate);
+        }
     } else {
-        const std::wstring current_dir = reg_get_string(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", nullptr);
-        if (current_dir == kDefaultManagerVerb)
-            ok = ok && reg_set_string(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", nullptr, L"none");
-        const std::wstring current_drive = reg_get_string(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell", nullptr);
-        if (current_drive == kDefaultManagerVerb)
-            ok = ok && reg_set_string(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell", nullptr, L"none");
-        RegDeleteTreeW(HKEY_CURRENT_USER, kDefaultManagerDirVerbKey);
-        RegDeleteTreeW(HKEY_CURRENT_USER, kDefaultManagerDriveVerbKey);
+        ok = ok && remove_shell(kClassesDirShellKey);
+        ok = ok && remove_shell(kClassesDriveShellKey);
+        const std::wstring home = kWinEHomeClsidKey;
+        const std::wstring home_open_cmd = home + L"\\shell\\open\\command";
+        const std::wstring home_new_cmd = home + L"\\shell\\opennewwindow\\command";
+        const std::wstring cur_open = reg_get_string(HKEY_CURRENT_USER, home_open_cmd.c_str(), nullptr);
+        const std::wstring cur_new = reg_get_string(HKEY_CURRENT_USER, home_new_cmd.c_str(), nullptr);
+        if ((cur_open.empty() || is_ours(cur_open)) && (cur_new.empty() || is_ours(cur_new))) {
+            if (reg_key_exists(HKEY_CURRENT_USER, home.c_str()) &&
+                RegDeleteTreeW(HKEY_CURRENT_USER, home.c_str()) != ERROR_SUCCESS)
+                ok = false;
+        }
     }
-    // Remove the v0.1.1 ProgID layout (unused now that verbs live under Directory/Drive shell).
-    RegDeleteTreeW(HKEY_CURRENT_USER, kDefaultManagerLegacyClass);
+    // Remove the legacy v0.1.x default-manager verb layout.
+    const wchar_t* const legacy[] = {
+        L"Software\\Classes\\Directory\\shell\\LightExplorer.Open",
+        L"Software\\Classes\\Drive\\shell\\LightExplorer.Open",
+        L"Software\\Classes\\LightExplorer.Open",
+    };
+    for (const wchar_t* key : legacy) {
+        if (reg_key_exists(HKEY_CURRENT_USER, key) &&
+            RegDeleteTreeW(HKEY_CURRENT_USER, key) != ERROR_SUCCESS)
+            ok = false;
+    }
     if (!ok) {
         r.error = L"Could not update the Explorer integration.";
         return r;
