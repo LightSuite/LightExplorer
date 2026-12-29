@@ -156,6 +156,7 @@ struct TabState {
     int hover_item = -1;
     bool loading = false;
     bool loaded = false;
+    bool entries_dirty = false;  // progressive enum batches appended, arrange on next paint
     uint64_t generation = 0;
     std::wstring enum_error;
     std::shared_ptr<core::CancelToken> enum_token;
@@ -359,6 +360,9 @@ public:
     void relayout();
 
     void set_invalidate_callback(std::function<void()> cb) { on_invalidate_ = std::move(cb); }
+    // Optional coalesced invalidation for async worker completions (icons/thumbnails). When set,
+    // the host may batch them into one frame instead of repainting per completed item.
+    void set_async_invalidate_callback(std::function<void()> cb) { on_invalidate_async_ = std::move(cb); }
     void set_close_callback(std::function<void()> cb) { on_close_ = std::move(cb); }
     // Host maps client points to screen points (classic shell context menu popup position).
     void set_client_to_screen_callback(std::function<POINT(POINT)> cb) { client_to_screen_ = std::move(cb); }
@@ -550,6 +554,7 @@ private:
     void draw_item_icon(Canvas& c, const core::FileEntry& e, int x, int y, int px);
     void draw_thumb_or_icon(Canvas& c, const core::FileEntry& e, const RECT& box, int icon_px,
                             bool allow_thumb);
+    void request_icon_async(const core::FileEntry& e, int px);
     void draw_field(Canvas& c, const RECT& r, bool focused);
     void draw_separator_v(Canvas& c, int x, int y0, int y1);
     std::vector<std::wstring> wrap_text(Canvas& c, const UiFont& font, const std::wstring& text,
@@ -562,7 +567,7 @@ private:
     void load_tab(int tab_index);
     void on_enum_done(int tab_index, uint64_t generation, core::EnumResult result);
     void on_drives_done(int tab_index, uint64_t generation, std::vector<core::DriveInfo> drives);
-    void rebuild_items(int tab_index, bool keep_selection);
+    void rebuild_items(int tab_index, bool keep_selection, bool partial = false);
     void update_preview_text();
     void refresh_with_selection();
     std::vector<std::wstring> selected_paths() const;
@@ -655,9 +660,11 @@ private:
     void position_menus();
     void execute_command(Command command, int data = -1);
     void invalidate();
+    void invalidate_async();
     void set_notice(const std::wstring& text, bool error = false);
     const core::ThumbResult* thumb_for(const core::FileEntry& entry, int px);
     void on_thumb_done(const std::wstring& key, core::ThumbResult result);
+    void cancel_pending_thumbs();
 
     core::Platform& platform_;
     core::IconProvider* icons_ = nullptr;
@@ -755,6 +762,8 @@ private:
 
     std::map<std::wstring, core::ThumbResult> thumb_cache_;
     std::set<std::wstring> thumb_pending_;
+    std::map<std::wstring, std::shared_ptr<core::CancelToken>> thumb_tokens_;
+    std::set<std::wstring> icon_requested_;  // keys already asked from the icon provider
     std::vector<std::wstring> pending_select_;
 
     bool settings_active_ = false;
@@ -772,6 +781,7 @@ private:
     std::string lightlink_last_state_;
 
     std::function<void()> on_invalidate_;
+    std::function<void()> on_invalidate_async_;
     std::function<void()> on_close_;
     std::function<POINT(POINT)> client_to_screen_;
     std::function<void()> on_show_window_;

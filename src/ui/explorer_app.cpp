@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cwctype>
+#include <iterator>
 
 #include "app_version.h"
 #include "core/update.h"
@@ -126,8 +127,11 @@ void ExplorerApp::set_dpi(int dpi)
         return;
     dpi_ = dpi;
     fonts_ = make_fonts(dpi_);
+    cancel_pending_thumbs();
     thumb_cache_.clear();
     thumb_pending_.clear();
+    thumb_tokens_.clear();
+    icon_requested_.clear();
     relayout();
     invalidate();
 }
@@ -243,6 +247,7 @@ void ExplorerApp::shutdown()
             t.enum_token.reset();
         }
     }
+    cancel_pending_thumbs();
     platform_.save_settings(current_settings());
     // Do not leave a live-looking LightLink snapshot behind (DEV never wrote one).
     if (!platform_.is_dev() && lightlink_ever_published_)
@@ -268,6 +273,28 @@ void ExplorerApp::invalidate()
 {
     if (on_invalidate_)
         on_invalidate_();
+}
+
+void ExplorerApp::invalidate_async()
+{
+    if (on_invalidate_async_) {
+        on_invalidate_async_();
+        return;
+    }
+    invalidate();
+}
+
+void ExplorerApp::request_icon_async(const core::FileEntry& e, int px)
+{
+    if (!icons_ || px <= 0)
+        return;
+    const std::wstring key = core::icon_path_based(e) ? core::path_icon_cache_key(e.path, e.mtime, px)
+                                                      : core::ext_icon_cache_key(e.name, px);
+    if (!icon_requested_.insert(key).second)
+        return;
+    // Keep the key until navigation/resize so failed or pending lookups are not re-requested
+    // on every paint while the worker resolves it (provider cache still drives the draw).
+    icons_->request_icon(e, px, [this]() { invalidate_async(); });
 }
 
 void ExplorerApp::set_notice(const std::wstring& text, bool error)
@@ -304,10 +331,12 @@ void ExplorerApp::load_tab(int tab_index)
         platform_.cancel_enum(t.enum_token);
         t.enum_token.reset();
     }
+    cancel_pending_thumbs();
     const uint64_t gen = next_generation_++;
     t.generation = gen;
     t.loading = true;
     t.loaded = false;
+    t.entries_dirty = false;
     t.enum_error.clear();
     t.all_entries.clear();
     t.entries.clear();
@@ -319,6 +348,7 @@ void ExplorerApp::load_tab(int tab_index)
     t.preview_text.clear();
     t.preview_text_path.clear();
     t.drives.clear();
+    icon_requested_.clear();
 
     if (core::is_this_pc(t.path)) {
         platform_.request_drives([this, tab_index, gen](std::vector<core::DriveInfo> d) {
@@ -350,16 +380,29 @@ void ExplorerApp::on_enum_done(int tab_index, uint64_t generation, core::EnumRes
     TabState& t = tabs_[static_cast<size_t>(tab_index)];
     if (t.generation != generation || result.cancelled)
         return;
+    if (result.partial) {
+        if (!t.loading)
+            return;
+        t.all_entries.insert(t.all_entries.end(), std::make_move_iterator(result.entries.begin()),
+                             std::make_move_iterator(result.entries.end()));
+        t.entries_dirty = true;
+        // Coalesce bursts of progressive batches into one arrange + repaint (arrange happens at
+        // the start of paint so a burst of queued batches costs a single O(n log n) pass).
+        invalidate_async();
+        return;
+    }
     t.loading = false;
     t.loaded = true;
+    t.entries_dirty = false;
     if (!result.error.empty()) {
         t.enum_error = result.error;
         t.all_entries.clear();
     } else {
         t.enum_error.clear();
-        t.all_entries = std::move(result.entries);
+        t.all_entries.insert(t.all_entries.end(), std::make_move_iterator(result.entries.begin()),
+                             std::make_move_iterator(result.entries.end()));
     }
-    rebuild_items(tab_index, false);
+    rebuild_items(tab_index, pending_select_.empty(), false);
 }
 
 void ExplorerApp::on_drives_done(int tab_index, uint64_t generation, std::vector<core::DriveInfo> drives)
@@ -391,7 +434,7 @@ void ExplorerApp::on_drives_done(int tab_index, uint64_t generation, std::vector
         invalidate();
 }
 
-void ExplorerApp::rebuild_items(int tab_index, bool keep_selection)
+void ExplorerApp::rebuild_items(int tab_index, bool keep_selection, bool partial)
 {
     if (tab_index < 0 || static_cast<size_t>(tab_index) >= tabs_.size())
         return;
@@ -444,11 +487,12 @@ void ExplorerApp::rebuild_items(int tab_index, bool keep_selection)
         }
         t.anchor = first;
     }
-    if (tab_index == active_) {
+    if (tab_index == active_ && !partial) {
         update_preview_text();
         relayout();
     }
-    invalidate();
+    if (!partial)
+        invalidate();
 }
 
 std::vector<std::wstring> ExplorerApp::selected_paths() const
@@ -2692,18 +2736,30 @@ const core::ThumbResult* ExplorerApp::thumb_for(const core::FileEntry& entry, in
     if (thumb_pending_.count(key))
         return nullptr;
     thumb_pending_.insert(key);
-    platform_.request_thumb(entry.path, px, [this, key](core::ThumbResult r) {
+    auto token = platform_.request_thumb(entry.path, px, [this, key](core::ThumbResult r) {
         on_thumb_done(key, std::move(r));
     });
+    if (thumb_pending_.count(key))
+        thumb_tokens_[key] = std::move(token);
     it = thumb_cache_.find(key);
     if (it != thumb_cache_.end() && it->second.ok)
         return &it->second;
     return nullptr;
 }
 
+void ExplorerApp::cancel_pending_thumbs()
+{
+    for (auto& kv : thumb_tokens_) {
+        if (kv.second)
+            platform_.cancel_thumb(kv.second);
+    }
+    thumb_tokens_.clear();
+}
+
 void ExplorerApp::on_thumb_done(const std::wstring& key, core::ThumbResult result)
 {
     thumb_pending_.erase(key);
+    thumb_tokens_.erase(key);
     if (result.cancelled)
         return;
     if (thumb_cache_.size() >= 512)
@@ -2711,7 +2767,7 @@ void ExplorerApp::on_thumb_done(const std::wstring& key, core::ThumbResult resul
     if (!result.ok || result.bgra.empty())
         result.ok = false;
     thumb_cache_[key] = std::move(result);
-    invalidate();
+    invalidate_async();
 }
 
 // ---- Settings (Win11 Fluent overlay) + explicit updates ----
