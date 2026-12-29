@@ -2044,6 +2044,11 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         good = good && reg_set_string(HKEY_CURRENT_USER, nw.c_str(), L"DelegateExecute", L"");
         good = good && reg_set_string(HKEY_CURRENT_USER, nw_cmd.c_str(), nullptr, cmd.c_str());
         good = good && reg_set_string(HKEY_CURRENT_USER, nw_cmd.c_str(), L"DelegateExecute", L"");
+        const std::wstring explore = std::wstring(shell_key) + L"\\explore";
+        const std::wstring explore_cmd = explore + L"\\command";
+        good = good && reg_set_string(HKEY_CURRENT_USER, explore.c_str(), L"DelegateExecute", L"");
+        good = good && reg_set_string(HKEY_CURRENT_USER, explore_cmd.c_str(), nullptr, cmd.c_str());
+        good = good && reg_set_string(HKEY_CURRENT_USER, explore_cmd.c_str(), L"DelegateExecute", L"");
         return good;
     };
     auto remove_shell = [&](const wchar_t* shell_key) {
@@ -2058,6 +2063,10 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
             const std::wstring nw = std::wstring(shell_key) + L"\\opennewwindow";
             if (reg_key_exists(HKEY_CURRENT_USER, nw.c_str()) &&
                 RegDeleteTreeW(HKEY_CURRENT_USER, nw.c_str()) != ERROR_SUCCESS)
+                good = false;
+            const std::wstring explore = std::wstring(shell_key) + L"\\explore";
+            if (reg_key_exists(HKEY_CURRENT_USER, explore.c_str()) &&
+                RegDeleteTreeW(HKEY_CURRENT_USER, explore.c_str()) != ERROR_SUCCESS)
                 good = false;
             if (reg_get_string(HKEY_CURRENT_USER, shell_key, nullptr) == L"open")
                 good = good && reg_delete_default(HKEY_CURRENT_USER, shell_key);
@@ -2177,6 +2186,21 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
     if (!ok) {
         r.error = L"Could not update the Explorer integration.";
         return r;
+    }
+    if (default_manager) {
+        // Win11 26H2 caches the taskbar Explorer icon target per session; clear it so the next
+        // click goes through the registry folder handler like Win+E already does.
+        DWORD session = 0;
+        if (ProcessIdToSessionId(GetCurrentProcessId(), &session)) {
+            const std::wstring direct =
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SessionInfo\\" +
+                std::to_wstring(session) + L"\\DirectLaunchHandlers";
+            HKEY key = nullptr;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, direct.c_str(), 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+                RegDeleteValueW(key, L"microsoft.windows.explorer");
+                RegCloseKey(key);
+            }
+        }
     }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     r.ok = true;

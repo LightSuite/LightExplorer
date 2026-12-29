@@ -1,4 +1,5 @@
 #include <string>
+#include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -9,7 +10,9 @@
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shobjidl.h>
+#include <knownfolders.h>
 
 #include "app_version.h"
 #include "core/explorer_integration.h"
@@ -96,6 +99,109 @@ void notify_cli_result(const std::wstring& text, bool is_error, bool silent)
                 (is_error ? MB_ICONERROR : MB_ICONINFORMATION) | MB_OK);
 }
 
+std::wstring ascii_lower(std::wstring s)
+{
+    for (wchar_t& c : s)
+        if (c >= L'A' && c <= L'Z')
+            c = static_cast<wchar_t>(c + 32);
+    return s;
+}
+
+std::wstring known_folder_path(REFKNOWNFOLDERID id)
+{
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    PWSTR p = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &p)) && p)
+        out = p;
+    if (p)
+        CoTaskMemFree(p);
+    if (SUCCEEDED(hr))
+        CoUninitialize();
+    return out;
+}
+
+bool launch_real_explorer(const std::wstring& arg)
+{
+    wchar_t windir[MAX_PATH]{};
+    const UINT n = GetWindowsDirectoryW(windir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH)
+        return false;
+    const std::wstring exe = std::wstring(windir, n) + L"\\explorer.exe";
+    std::wstring cmd = L"\"" + exe + L"\"";
+    if (!arg.empty())
+        cmd += L" \"" + arg + L"\"";
+    std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
+    mutable_cmd.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE, 0,
+                                   nullptr, nullptr, &si, &pi);
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    return ok != FALSE;
+}
+
+// Resolves shell namespace names / CLSIDs passed by Folder\\shell\\open to real folders this
+// app can navigate (This PC, Desktop, Documents, Downloads, user profile, known libraries).
+// Anything else (Control Panel, AppsFolder, special CLSIDs) is handed back to real Explorer.
+// Returns 1 when already handled by Explorer (caller exits).
+int resolve_shell_start(std::wstring& path)
+{
+    if (path.size() >= 2 && path.front() == L'"' && path.back() == L'"')
+        path = path.substr(1, path.size() - 2);
+    const std::wstring lower = ascii_lower(path);
+    if (lower.rfind(L"shell:", 0) != 0 && lower.rfind(L"::", 0) != 0 &&
+        lower.find(L"{20d04fe0-3aea-1069-a2d8-08002b30309d}") == std::wstring::npos &&
+        lower.find(L"{59031a47-3f72-44a7-89c5-5595fe6b30ee}") == std::wstring::npos &&
+        lower.find(L"{b4bfcc3a-db2c-424c-b029-7fe99a87c641}") == std::wstring::npos &&
+        lower.find(L"{a8cdff1c-4878-43be-b5fd-f8091c1c60d0}") == std::wstring::npos &&
+        lower.find(L"{fdd39ad0-238f-46af-adb4-6c85480369c7}") == std::wstring::npos &&
+        lower.find(L"{088e3905-0323-4b02-9826-5d99428e115f}") == std::wstring::npos &&
+        lower.find(L"{24ad3ad4-a569-4530-98e1-ab02f9417aa8}") == std::wstring::npos &&
+        lower.find(L"{3dfdf296-dbec-4fb4-85e7-64b5f3b4e49d}") == std::wstring::npos &&
+        lower.find(L"{18989b1d-99b5-455b-841c-ab7c74e4ddfc}") == std::wstring::npos &&
+        lower.find(L"{645ff040-5081-101b-9f08-00aa002f954e}") == std::wstring::npos)
+        return 0;
+
+    std::wstring resolved;
+    if (lower == L"shell:mycomputerfolder" ||
+        lower.find(L"{20d04fe0-3aea-1069-a2d8-08002b30309d}") != std::wstring::npos)
+        resolved = core::kThisPcPath;
+    else if (lower == L"shell:desktop" ||
+             lower.find(L"{b4bfcc3a-db2c-424c-b029-7fe99a87c641}") != std::wstring::npos)
+        resolved = known_folder_path(FOLDERID_Desktop);
+    else if (lower == L"shell:downloads" ||
+             lower.find(L"{088e3905-0323-4b02-9826-5d99428e115f}") != std::wstring::npos)
+        resolved = known_folder_path(FOLDERID_Downloads);
+    else if (lower == L"shell:documents" || lower == L"shell:mydocuments" ||
+             lower.find(L"{a8cdff1c-4878-43be-b5fd-f8091c1c60d0}") != std::wstring::npos ||
+             lower.find(L"{fdd39ad0-238f-46af-adb4-6c85480369c7}") != std::wstring::npos)
+        resolved = known_folder_path(FOLDERID_Documents);
+    else if (lower == L"shell:pictures" || lower == L"shell:mypictures" ||
+             lower.find(L"{24ad3ad4-a569-4530-98e1-ab02f9417aa8}") != std::wstring::npos)
+        resolved = known_folder_path(FOLDERID_Pictures);
+    else if (lower == L"shell:music" || lower == L"shell:mymusic" ||
+             lower.find(L"{3dfdf296-dbec-4fb4-85e7-64b5f3b4e49d}") != std::wstring::npos)
+        resolved = known_folder_path(FOLDERID_Music);
+    else if (lower == L"shell:videos" || lower == L"shell:myvideo" ||
+             lower.find(L"{18989b1d-99b5-455b-841c-ab7c74e4ddfc}") != std::wstring::npos)
+        resolved = known_folder_path(FOLDERID_Videos);
+    else if (lower == L"shell:usersfilesfolder" || lower == L"shell:profile" ||
+             lower.find(L"{59031a47-3f72-44a7-89c5-5595fe6b30ee}") != std::wstring::npos)
+        resolved = known_folder_path(FOLDERID_Profile);
+
+    if (resolved.empty()) {
+        launch_real_explorer(path);
+        return 1;
+    }
+    path = resolved;
+    return 0;
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
@@ -166,17 +272,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 if (!target.empty())
                     start_path = target;
             } else if (!arg.empty() && arg[0] != L'-' && start_path.empty()) {
-                std::wstring lower;
-                for (wchar_t c : arg)
-                    lower.push_back((c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : c);
-                if (lower == L"shell:mycomputerfolder" ||
-                    lower.find(L"{20d04fe0-3aea-1069-a2d8-08002b30309d}") != std::wstring::npos)
-                    start_path = core::kThisPcPath;
-                else if (lower.rfind(L"shell:", 0) != 0 && lower.rfind(L"shell:::", 0) != 0)
-                    start_path = arg;
+                start_path = arg;
             }
         }
         LocalFree(argv);
+    }
+    if (!start_path.empty()) {
+        if (resolve_shell_start(start_path) == 1)
+            return 0;
     }
 
     const core::AppIdentity identity = core::app_identity(dev_mode);
