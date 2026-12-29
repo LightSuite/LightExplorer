@@ -129,8 +129,51 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 start_path = argv[++i];
             } else if (arg.rfind(L"--path=", 0) == 0) {
                 start_path = arg.substr(7);
+            } else if (!arg.empty() && arg[0] == L'/') {
+                // Explorer-style switches when invoked through App Paths (e.g. /select,<file>).
+                std::wstring lower;
+                lower.reserve(arg.size());
+                for (wchar_t c : arg)
+                    lower.push_back((c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : c);
+                auto tail_after = [&](const wchar_t* marker) -> std::wstring {
+                    const size_t pos = lower.find(marker);
+                    if (pos == std::wstring::npos)
+                        return std::wstring();
+                    return arg.substr(pos + std::wcslen(marker));
+                };
+                std::wstring target;
+                bool select = false;
+                if (lower.find(L"/select,") != std::wstring::npos) {
+                    select = true;
+                    target = tail_after(L"/select,");
+                } else if (lower.find(L"/root,") != std::wstring::npos) {
+                    target = tail_after(L"/root,");
+                } else if (lower.find(L"/e,") != std::wstring::npos) {
+                    target = tail_after(L"/e,");
+                }
+                if (select && target.empty() && i + 1 < argc)
+                    target = argv[++i];
+                while (target.size() >= 2 && target.front() == L'"' && target.back() == L'"')
+                    target = target.substr(1, target.size() - 2);
+                if (select && !target.empty()) {
+                    const DWORD attrs = GetFileAttributesW(target.c_str());
+                    if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                        const size_t slash = target.find_last_of(L"\\/");
+                        if (slash != std::wstring::npos && slash > 2)
+                            target = target.substr(0, slash);
+                    }
+                }
+                if (!target.empty())
+                    start_path = target;
             } else if (!arg.empty() && arg[0] != L'-' && start_path.empty()) {
-                start_path = arg;
+                std::wstring lower;
+                for (wchar_t c : arg)
+                    lower.push_back((c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : c);
+                if (lower == L"shell:mycomputerfolder" ||
+                    lower.find(L"{20d04fe0-3aea-1069-a2d8-08002b30309d}") != std::wstring::npos)
+                    start_path = core::kThisPcPath;
+                else if (lower.rfind(L"shell:", 0) != 0 && lower.rfind(L"shell:::", 0) != 0)
+                    start_path = arg;
             }
         }
         LocalFree(argv);
@@ -206,6 +249,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     }
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS && !new_window) {
         if (HWND existing = FindWindowW(identity.window_class, nullptr)) {
+            if (!start_path.empty() && start_path.size() < 32000) {
+                COPYDATASTRUCT cds{};
+                cds.dwData = 0x4C454E41UL;  // 'LENA'
+                cds.cbData = static_cast<DWORD>((start_path.size() + 1) * sizeof(wchar_t));
+                cds.lpData = const_cast<wchar_t*>(start_path.c_str());
+                DWORD_PTR result = 0;
+                SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                    SMTO_ABORTIFHUNG, 1500, &result);
+            }
             ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
             SetForegroundWindow(existing);
         }

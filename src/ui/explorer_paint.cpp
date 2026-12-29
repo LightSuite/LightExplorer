@@ -1535,7 +1535,7 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, bool submenu)
         // The parent row that owns the open submenu stays highlighted while the submenu is up.
         const bool parent_active = !submenu && menus_.size() > 1 && menus_[1].parent_row == static_cast<int>(i);
         const bool hovered = it.enabled && (current || parent_active);
-        const int hy = S(st.row_h >= 30 ? 3 : 2);
+        const int hy = S(st.row_h >= 30 ? 3 : 0);
         if (hovered)
             c.round_fill(it.rect.left + S(4), it.rect.top + hy, it.rect.right - S(4), it.rect.bottom - hy, S(4),
                          theme_.menu_hover);

@@ -23,6 +23,8 @@ constexpr UINT kAnimationFrameMs = 15;  // ~66 fps for the 150 ms popup open ani
 constexpr UINT_PTR kCloseFadeTimerId = 2;
 constexpr UINT kCloseFadeFrameMs = 15;
 constexpr int kCloseFadeMs = 140;       // short Win11-style close fade (120-150 ms)
+constexpr UINT_PTR kOpenFadeTimerId = 3;
+constexpr int kOpenFadeMs = 150;        // Win11-style open fade-in after first painted frame
 constexpr UINT_PTR kLightLinkTimerId = 3;
 constexpr UINT kLightLinkIntervalMs = 1000;  // LightLink publish tick (dirty-checked + 2 s heartbeat)
 constexpr UINT_PTR kCoalesceInvalidateTimerId = 4;
@@ -247,12 +249,24 @@ bool MainWindow::create()
     // Cold start: keep the window out of DWM composition until ShowWindow and
     // UpdateWindow have synchronously painted the first theme frame, then
     // reveal the already-rendered window (no empty frame/background flash).
+    // With system animations on, reveal it through a short Win11-style fade-in.
+    const bool animate_open = system_animations_enabled();
+    if (animate_open) {
+        const LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+        if (!(ex & WS_EX_LAYERED))
+            SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        SetLayeredWindowAttributes(hwnd_, 0, 0, LWA_ALPHA);
+    }
     const bool cloaked = apply_window_cloak(hwnd_, true);
     InvalidateRect(hwnd_, nullptr, FALSE);
     ShowWindow(hwnd_, saved.maximized ? SW_MAXIMIZE : SW_SHOWNORMAL);
     UpdateWindow(hwnd_);
     if (cloaked)
         apply_window_cloak(hwnd_, false);
+    if (animate_open) {
+        open_fade_start_ = GetTickCount64();
+        open_timer_ = SetTimer(hwnd_, kOpenFadeTimerId, kCloseFadeFrameMs, nullptr);
+    }
     app_->lightlink_tick();
     SetTimer(hwnd_, kLightLinkTimerId, kLightLinkIntervalMs, nullptr);
     return true;
@@ -556,6 +570,25 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
                 InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
+        if (wparam == kOpenFadeTimerId) {
+            const uint64_t elapsed = GetTickCount64() - open_fade_start_;
+            if (elapsed >= static_cast<uint64_t>(kOpenFadeMs)) {
+                KillTimer(hwnd_, kOpenFadeTimerId);
+                open_timer_ = 0;
+                SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
+                const LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+                if (ex & WS_EX_LAYERED)
+                    SetWindowLongPtrW(hwnd_, GWL_EXSTYLE,
+                                      ex & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
+                RedrawWindow(hwnd_, nullptr, nullptr,
+                             RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
+                return 0;
+            }
+            const int alpha =
+                std::clamp(static_cast<int>(elapsed * 255 / kOpenFadeMs), 0, 255);
+            SetLayeredWindowAttributes(hwnd_, 0, static_cast<BYTE>(alpha), LWA_ALPHA);
+            return 0;
+        }
         if (wparam == kCloseFadeTimerId) {
             const uint64_t elapsed = GetTickCount64() - close_fade_start_;
             if (elapsed >= static_cast<uint64_t>(kCloseFadeMs)) {
@@ -698,6 +731,11 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_CLOSE:
         if (closing_)
             return 0;
+        if (open_timer_) {
+            KillTimer(hwnd_, kOpenFadeTimerId);
+            open_timer_ = 0;
+            SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
+        }
         sync_window_state();
         if (app_ && !shutdown_done_) {
             app_->shutdown();
@@ -726,6 +764,10 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (close_timer_) {
             KillTimer(hwnd_, kCloseFadeTimerId);
             close_timer_ = 0;
+        }
+        if (open_timer_) {
+            KillTimer(hwnd_, kOpenFadeTimerId);
+            open_timer_ = 0;
         }
         if (coalesce_timer_) {
             KillTimer(hwnd_, kCoalesceInvalidateTimerId);

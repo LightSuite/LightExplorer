@@ -59,6 +59,8 @@ private:
     RECT monitor_work_{};
     UINT_PTR animation_timer_ = 0;
     UINT_PTR close_timer_ = 0;
+    UINT_PTR open_timer_ = 0;
+    uint64_t open_fade_start_ = 0;
     UINT_PTR coalesce_timer_ = 0;
     uint64_t last_async_paint_ms_ = 0;
     uint64_t close_fade_start_ = 0;
