@@ -313,8 +313,9 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
         t.sel_border_multi = accent;
         t.sel_inactive_fill = RGB(52, 52, 52);
         t.sel_inactive_border = RGB(92, 92, 92);
-        t.nav_selected = blend_color(RGB(56, 58, 61), system_accent, 0.12);
-        t.nav_selected_border = blend_color(t.nav_selected, system_accent, 0.25);
+        // Sidebar selection: subtle neutral gray fill + neutral hairline border (no accent tint).
+        t.nav_selected = RGB(58, 58, 58);
+        t.nav_selected_border = RGB(92, 92, 92);
         t.nav_sel_fill = t.nav_selected;
         t.nav_sel_border = t.nav_selected_border;
         t.tab_hover = blend_color(RGB(47, 49, 52), system_accent, 0.08);
@@ -457,8 +458,9 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
     t.selected_border = t.sel_border_multi;
     t.sel_inactive_fill = RGB(230, 230, 230);
     t.sel_inactive_border = RGB(191, 191, 191);
-    t.nav_selected = blend_color(RGB(232, 233, 235), system_accent, 0.14);
-    t.nav_selected_border = blend_color(t.nav_selected, system_accent, 0.18);
+    // Sidebar selection: light neutral gray fill + neutral hairline border (Explorer capture).
+    t.nav_selected = RGB(217, 217, 217);
+    t.nav_selected_border = RGB(148, 148, 148);
     t.nav_sel_fill = t.nav_selected;
     t.nav_sel_border = t.nav_selected_border;
 

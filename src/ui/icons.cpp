@@ -408,11 +408,6 @@ void draw_icon(Canvas& c, IconId id, int x, int y, int size, COLORREF color, COL
         }
         a.disc(8.0f, 8.0f, 1.8f, accent);
         break;
-    case IconId::CmdNew:
-        a.cring(8.0f, 8.0f, 6.2f, 1.3f, accent);
-        a.ln(8.0f, 5.2f, 8.0f, 10.8f, 1.4f, accent);
-        a.ln(5.2f, 8.0f, 10.8f, 8.0f, 1.4f, accent);
-        break;
     case IconId::CmdSort:
         a.ln(5.4f, 12.2f, 5.4f, 4.0f, 1.4f, color);
         a.ln(3.2f, 6.2f, 5.4f, 4.0f, 1.4f, color);
@@ -421,54 +416,11 @@ void draw_icon(Canvas& c, IconId id, int x, int y, int size, COLORREF color, COL
         a.ln(8.4f, 9.8f, 10.6f, 12.0f, 1.4f, accent);
         a.ln(12.8f, 9.8f, 10.6f, 12.0f, 1.4f, accent);
         break;
-    case IconId::CmdView:
-        rout(a, 2.6f, 3.6f, 6.6f, 7.0f, 1.0f, 1.2f, color);
-        rout(a, 2.6f, 9.0f, 6.6f, 12.4f, 1.0f, 1.2f, color);
-        a.ln(8.4f, 5.2f, 13.4f, 5.2f, 1.3f, color);
-        a.ln(8.4f, 10.8f, 13.4f, 10.8f, 1.3f, color);
-        break;
     case IconId::CmdMore:
         a.disc(3.8f, 8.0f, 1.5f, color);
         a.disc(8.0f, 8.0f, 1.5f, color);
         a.disc(12.2f, 8.0f, 1.5f, color);
         break;
-    case IconId::CmdPreview:
-        rout(a, 2.2f, 3.2f, 13.8f, 12.8f, 1.8f, th, color);
-        a.ln(8.9f, 3.6f, 8.9f, 12.4f, 1.1f, color);
-        a.rr(9.6f, 4.3f, 12.8f, 11.7f, 0.9f, accent);
-        break;
-    case IconId::CmdSetBackground:
-        a.rr(3.2f, 2.8f, 12.8f, 11.4f, 2.0f, accent);
-        a.disc(10.2f, 5.4f, 1.2f, kWhite);
-        a.ln(4.2f, 10.2f, 6.8f, 7.6f, 1.4f, kWhite);
-        a.ln(6.8f, 7.6f, 9.0f, 9.8f, 1.4f, kWhite);
-        a.ln(8.2f, 9.4f, 9.8f, 8.0f, 1.2f, kWhite);
-        a.ln(9.8f, 8.0f, 11.6f, 10.0f, 1.2f, kWhite);
-        a.ln(2.4f, 13.6f, 13.6f, 13.6f, 1.4f, color);
-        a.ln(2.4f, 12.4f, 2.4f, 13.6f, 1.2f, color);
-        a.ln(13.6f, 12.4f, 13.6f, 13.6f, 1.2f, color);
-        break;
-    case IconId::CmdRotateLeft:
-        rout(a, 3.2f, 4.8f, 13.2f, 13.2f, 1.6f, th, color);
-        a.ln(5.4f, 11.0f, 7.2f, 9.2f, 1.1f, color);
-        a.ln(7.2f, 9.2f, 8.8f, 10.8f, 1.1f, color);
-        a.ln(8.8f, 10.8f, 10.0f, 9.6f, 1.1f, color);
-        a.ln(10.0f, 9.6f, 11.4f, 11.0f, 1.1f, color);
-        a.ln(10.0f, 2.0f, 5.4f, 2.6f, 1.4f, accent);
-        a.ln(5.4f, 2.6f, 3.2f, 4.8f, 1.4f, accent);
-        a.ln(3.2f, 4.8f, 4.4f, 6.2f, 1.4f, accent);
-        break;
-    case IconId::CmdRotateRight:
-        rout(a, 2.8f, 4.8f, 12.8f, 13.2f, 1.6f, th, color);
-        a.ln(5.0f, 11.0f, 6.6f, 9.4f, 1.1f, color);
-        a.ln(6.6f, 9.4f, 8.0f, 10.8f, 1.1f, color);
-        a.ln(8.0f, 10.8f, 9.4f, 9.4f, 1.1f, color);
-        a.ln(9.4f, 9.4f, 11.0f, 11.0f, 1.1f, color);
-        a.ln(6.0f, 2.0f, 10.6f, 2.6f, 1.4f, accent);
-        a.ln(10.6f, 2.6f, 12.8f, 4.8f, 1.4f, accent);
-        a.ln(12.8f, 4.8f, 11.6f, 6.2f, 1.4f, accent);
-        break;
-    case IconId::CmdExtractAll:
     case IconId::ContextExtract:
         a.ln(2.0f, 5.6f, 2.0f, 13.0f, 1.3f, color);
         a.ln(2.0f, 5.6f, 6.2f, 5.6f, 1.3f, color);

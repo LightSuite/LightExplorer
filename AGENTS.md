@@ -3,6 +3,21 @@
 Extends global (`~/.config/opencode/AGENTS.md`) and workspace (`windows_tools/AGENTS.md`).
 Read `docs/agents/memory.md` first and update it at task close.
 
+## UI look (mandatory)
+
+**UI look**: read `windows_tools/UI-STANDARD.md` before any UI edit; it overrides older style wording.
+Known visual gaps (confirmed in code; fix only when that view is in scope):
+- Command bar glyphs are monochrome Segoe Fluent Icons where the capture shows two-tone system
+  icons (View/Preview/Extract use the closest Fluent glyphs to the newer SVG icon set).
+- Settings overlay still uses the legacy 16 px header + 12 px body roles instead of the full
+  App ramp subtitle/title scale (out of the Lote 1 scope).
+- Details header select-all checkbox/first-column shift assumes Name stays the leftmost column.
+- Context menu (curated classic popup) reads a few px shorter/squashed than real Win11 and its
+  hover fill is more rounded (our radius vs tighter Win11 corner); compare
+  `docs/ui-ref/explorer-context-menu-win11.png` vs `docs/ui-ref/lightexplorer-context-menu.png`
+  (Daniel feedback 2026-12-29). Note UI-STANDARD still lists classic context rows 24/12px —
+  reconcile with the real capture before changing menu metrics.
+
 ## UI layout & columns contract (mandatory)
 
 Follow the workspace contract in `windows_tools/AGENTS.md` ("UI layout & columns contract")
@@ -68,7 +83,7 @@ verbatim for this repo. Summary of non-negotiables:
   `shell_context`, `caption_hover{_min,_max,_restore}`);
   `--flows build\qa\flows [flow|all]` (nav, menus, tabs, selection, marquee, icons, theme,
   fileops, context, delete, settings, lightlink, columns -> `ASSERT`,
-  `FLOWS_DONE flows=13 checks=344`). No `--qa` flag.
+  `FLOWS_DONE flows=13 checks=354`). No `--qa` flag.
 - Real-file DEV fixtures: `python scripts\make-fixtures.py [--out <dir>]` (default
   `build\qa\fixtures`; dev-only, never packaged). Use it + `LightExplorer-DEV.exe --dev
   --path <folder>` for PrintWindow smoke of real icons/thumbnails/previews/toggles.

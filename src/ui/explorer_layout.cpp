@@ -15,19 +15,22 @@ int ExplorerApp::S(int logical) const
 
 MenuStyle ExplorerApp::menu_style(MenuKind kind)
 {
+    // Command-bar dropdowns (View/Sort/New/More and their submenus) are Win11 flyouts:
+    // 32 px rows, 14 px text, 8 px radius, full-width 4 px separator blocks, 2 px top/bottom pad.
+    // Classic shell context menus and the column-header menu override below.
     MenuStyle s;
     switch (kind) {
     case MenuKind::View:
-        s.width = 187; s.mark_x = 21; s.icon_x = 50; s.icon_size = 18; s.text_x = 71;
-        s.chevron_right = 18; s.bullet_marks = true; s.bullet_style = true; s.icons = true;
+        s.width = 189; s.mark_x = 21; s.icon_x = 51; s.icon_size = 18; s.text_x = 71;
+        s.chevron_right = 22; s.bullet_marks = true; s.bullet_style = true; s.icons = true;
         break;
     case MenuKind::ShowSub:
         s.width = 216; s.mark_x = 21; s.icon_x = 51; s.icon_size = 18; s.text_x = 71;
         s.chevron_right = 14; s.check_marks = true; s.icons = true;
         break;
     case MenuKind::Sort:
-        s.width = 152; s.mark_x = 20; s.text_x = 43; s.chevron_right = 20;
-        s.full_sep = true; s.bullet_marks = true; s.bullet_style = true;
+        s.width = 154; s.mark_x = 20; s.text_x = 43; s.chevron_right = 22;
+        s.bullet_marks = true; s.bullet_style = true;
         break;
     case MenuKind::MoreSort:
         s.width = 152; s.mark_x = 20; s.text_x = 43; s.chevron_right = 14;
@@ -48,8 +51,9 @@ MenuStyle ExplorerApp::menu_style(MenuKind kind)
         s.width = 324; s.icon_x = 22; s.icon_size = 18; s.text_x = 44; s.chevron_right = 12;
         break;
     case MenuKind::ColumnHeader:
+        s.flyout = false;
         s.width = 240; s.row_h = 32; s.sep_h = 8; s.pad_top = 4; s.pad_bottom = 4;
-        s.mark_x = 18; s.text_x = 36; s.chevron_right = 14; s.sep_inset = 8;
+        s.mark_x = 18; s.text_x = 36; s.chevron_right = 14; s.sep_inset = 8; s.full_sep = false;
         s.check_marks = true;
         break;
     case MenuKind::Context:
@@ -60,6 +64,7 @@ MenuStyle ExplorerApp::menu_style(MenuKind kind)
         // blocks with 4 px horizontal margin, 4 px top/bottom padding, text at 36 px leaving a
         // 16 px icon slot at 10 px for shell/third-party items (standard rows stay text-only),
         // thin neutral chevrons (not accent blue).
+        s.flyout = false;
         s.width = 238; s.row_h = 24; s.sep_h = 8; s.pad_y = 4;
         s.pad_top = 4; s.pad_bottom = 4;
         s.icon_x = 18; s.icon_size = 16;
@@ -452,6 +457,7 @@ void ExplorerApp::relayout_content_frame()
     layout_.scrollbar_thumb = {};
 
     layout_.details_header = {};
+    layout_.details_select_all = {};
     layout_.detail_cols.clear();
     layout_.detail_total_w = 0;
     layout_.detail_h_scroll = 0;
@@ -510,6 +516,8 @@ void ExplorerApp::relayout_content_frame()
             x += v.w;
         }
         layout_.details_header = { vp_l, vp_t, vp_r, vp_t + S(kDetailsHeaderH) };
+        if (item_check_boxes_)
+            layout_.details_select_all = item_checkbox_rect(layout_.details_header, true);
     }
 }
 
@@ -531,6 +539,14 @@ void ExplorerApp::relayout_nav_pane()
         row.kind = kind;
         row.label = label;
         row.path = path;
+        // Shell namespace parsing names for the real shell icons (IShellItemImageFactory);
+        // ordinary rows use their filesystem path. Vector icons draw only as fallback.
+        switch (kind) {
+        case NavRow::Kind::ThisPc: row.icon_path = L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"; break;
+        case NavRow::Kind::Network: row.icon_path = L"::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"; break;
+        case NavRow::Kind::Recycle: row.icon_path = L"::{645FF040-5081-101B-9F08-00AA002F954E}"; break;
+        default: row.icon_path = path; break;
+        }
         row.rect = { x0, y, x1, y + row_h };
         row.selected = (!path.empty() && core::iequals(t.path, path));
         row.show_chevron = show_chevron;
@@ -565,6 +581,20 @@ void ExplorerApp::relayout_nav_pane()
     }
     add_row(NavRow::Kind::Network, L"Network", L"::network", true, false, -1);
     add_row(NavRow::Kind::Recycle, L"Recycle Bin", L"::recycle", false, false, -1);
+}
+
+RECT ExplorerApp::item_checkbox_rect(const RECT& item, bool row_view) const
+{
+    const int sz = S(kItemCheckboxSize);
+    if (row_view) {
+        const int h = std::max(0, static_cast<int>(item.bottom - item.top));
+        const int top = item.top + (h - sz) / 2;
+        const int left = item.left + S(kItemCheckboxRowInset);
+        return RECT{ left, top, left + sz, top + sz };
+    }
+    const int left = item.left + S(kItemCheckboxGridInset);
+    const int top = item.top + S(kItemCheckboxGridInset);
+    return RECT{ left, top, left + sz, top + sz };
 }
 
 void ExplorerApp::layout_visuals()
@@ -788,15 +818,22 @@ void ExplorerApp::layout_settings()
     static const wchar_t* const kLabels[] = { L"Check for updates", L"Download & install", L"Checking...",
                                               L"Downloading...",    L"Installing...",       L"Update installed",
                                               L"Retry" };
-    int bw = S(120);
+    int bw = S(96);
     for (const wchar_t* label : kLabels)
-        bw = std::max(bw, static_cast<int>(text_measure(fonts_.body_strong, label).cx) + S(kButtonPadX) * 2);
+        bw = std::max(bw, static_cast<int>(text_measure(fonts_.body_strong, label).cx) + S(24));
     const int btn_top = card.bottom - S(kSettingsCardPad) - S(kButtonH);
-    layout_.settings_update = { inner_r - bw, btn_top, inner_r, btn_top + S(kButtonH) };
-    const int cw = std::max(S(72), static_cast<int>(text_measure(fonts_.body_strong, L"Cancel").cx) +
-                                     S(kButtonPadX) * 2);
-    layout_.settings_cancel = { layout_.settings_update.left - S(8) - cw, btn_top,
-                                layout_.settings_update.left - S(8), btn_top + S(kButtonH) };
+    // Dialog buttons bottom-right: action first (left), Cancel last (right); width max(96, text+24).
+    // With Cancel hidden the adaptive action button hugs the right edge.
+    const int cw = std::max(S(96), static_cast<int>(text_measure(fonts_.body_strong, L"Cancel").cx) + S(24));
+    if (settings_cancel_visible()) {
+        layout_.settings_cancel = { inner_r - cw, btn_top, inner_r, btn_top + S(kButtonH) };
+        layout_.settings_update = { layout_.settings_cancel.left - S(8) - bw, btn_top,
+                                    layout_.settings_cancel.left - S(8), btn_top + S(kButtonH) };
+    } else {
+        layout_.settings_update = { inner_r - bw, btn_top, inner_r, btn_top + S(kButtonH) };
+        layout_.settings_cancel = { layout_.settings_update.left - S(8) - cw, btn_top,
+                                    layout_.settings_update.left - S(8), btn_top + S(kButtonH) };
+    }
 }
 
 void ExplorerApp::position_menus()

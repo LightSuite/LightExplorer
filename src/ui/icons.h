@@ -31,6 +31,14 @@ constexpr wchar_t Share = L'\uE72D';
 constexpr wchar_t Delete = L'\uE74D';
 constexpr wchar_t Sort = L'\uE8CB';
 constexpr wchar_t Monitor = L'\uE7F4';
+// Command-bar Fluent glyphs (replacing hand-drawn vectors; both fonts carry them).
+constexpr wchar_t AddCircle = L'\uECC8';      // circle plus (New)
+constexpr wchar_t ViewList = L'\uE8FD';       // bulleted list (View)
+constexpr wchar_t PreviewPane = L'\uE8A0';    // split pane (Preview)
+constexpr wchar_t Picture = L'\uE8B9';        // image frame (Set as background)
+constexpr wchar_t RotateLeft = L'\uE7A7';     // curved arrow left
+constexpr wchar_t RotateRight = L'\uE7A6';    // curved arrow right
+constexpr wchar_t ZipFolder = L'\uF012';      // zipped folder (Extract all)
 }  // namespace glyph
 
 // Reference icon set (EXPLORER_UI_SPEC.md §17) drawn as vector line art so it stays crisp
@@ -49,8 +57,7 @@ enum class IconId {
     MoreZip, MoreFavorite, MoreCopyPath, MoreSelectAll, MoreSelectNone, MoreInvert, MoreProperties,
     MoreOptions,
     // Command bar
-    CmdNew, CmdSort, CmdView, CmdMore, CmdPreview, CmdSetBackground, CmdRotateLeft, CmdRotateRight,
-    CmdExtractAll, CmdCut, CmdCopy, CmdPaste, CmdRename, CmdShare, CmdDelete,
+    CmdSort, CmdMore, CmdCut, CmdCopy, CmdPaste, CmdRename, CmdShare, CmdDelete,
     // Status bar / misc
     StatusList, StatusPreview, ContextShare, ContextRunAsAdmin, ContextPin, ContextTerminal,
     ContextOpenNew, ContextExtract, ContextPrint, ContextShield, ContextNewFolder, ChevronRight,

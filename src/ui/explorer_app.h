@@ -177,6 +177,7 @@ struct NavRow {
     Kind kind = Kind::Quick;
     std::wstring label;
     std::wstring path;
+    std::wstring icon_path;  // shell parsing path used for the real shell icon
     RECT rect{};
     RECT chevron{};
     bool selected = false;
@@ -235,6 +236,7 @@ struct Layout {
 
     RECT content_viewport{};
     RECT details_header{};
+    RECT details_select_all{};  // header select-all checkbox rect (14x14, same paint/hit source)
     std::vector<DetailCol> detail_cols;
     int detail_total_w = 0;       // physical px sum of visible column widths
     int detail_h_scroll = 0;      // physical px horizontal offset (clamped)
@@ -299,22 +301,23 @@ struct Menu {
 struct MenuStyle {
     int width = 180;
     int row_h = 32;
-    int sep_h = 8;
+    int sep_h = 4;      // command-bar flyout separator block (1 px line + spacing)
     int pad_y = 4;      // submenu anchor offset
-    int pad_top = 4;    // space above the first row
-    int pad_bottom = 4; // space below the last row
+    int pad_top = 2;    // top padding (1 px border + 1 px)
+    int pad_bottom = 2; // bottom padding (1 px + 1 px border)
     int mark_x = 0;     // center of bullet/check column, relative to panel left (0 = none)
     int icon_x = 0;     // center of icon column, relative to panel left (0 = none)
     int icon_size = 16;
     int text_x = 12;    // text column, relative to panel left
     int chevron_right = 12;  // chevron center distance from panel right
-    int sep_inset = 8;  // separator left/right inset (when not full_sep)
-    bool full_sep = false;
+    int sep_inset = 0;  // separator left/right inset
+    bool full_sep = true;
     bool bullet_marks = false;
     bool check_marks = false;
     bool bullet_style = false;
     bool icons = false;
     bool accent_chevron = false;  // Win11 modern flyouts: thin accent-colored submenu chevrons
+    bool flyout = true;           // command-bar dropdown: 14 px text, 14 px separators, radius 8
 };
 
 struct Hit {
@@ -325,7 +328,7 @@ struct Hit {
         CmdNew, CmdCut, CmdCopy, CmdPaste, CmdRename, CmdShare, CmdDelete,
         CmdSetBg, CmdRotateLeft, CmdRotateRight, CmdExtractAll,
         CmdSort, CmdView, CmdMore, CmdPreview,
-        NavChevron, NavRow, NavDivider, DetailHeader, DetailDivider, DetailHScroll, Item,
+        NavChevron, NavRow, NavDivider, DetailHeader, DetailDivider, DetailSelectAll, DetailHScroll, Item,
         StatusDetails, StatusPreview,
         MenuItem, SubMenuItem,
         ColumnDialogRow, ColumnDialogOk, ColumnDialogCancel,
@@ -348,6 +351,9 @@ public:
     const Layout& layout() const { return layout_; }
     const Theme& theme() const { return theme_; }
     const Fonts& fonts() const { return fonts_; }
+    // Single source for item/header checkbox paint + hit rect (row_view: Details/List/header
+    // inset left + vertically centered; grid/tile inset top-left); 14x14 logical.
+    RECT item_checkbox_rect(const RECT& item_abs, bool row_view) const;
 
     void paint(Canvas& canvas);
     void relayout();
@@ -566,6 +572,9 @@ private:
     RECT rename_edit_rect() const;
     int item_at(int x, int y) const;
     bool item_checkbox_contains(const RECT& abs_item, int x, int y) const;
+    void cmd_toggle_select_all();
+    bool draw_shell_folder_icon(Canvas& c, const std::wstring& path, const std::wstring& name, int x, int y,
+                                int px, bool is_drive);
     void ensure_visible(int arrangement_item);
     void select_arrangement_item(int index, bool ctrl, bool shift);
     void move_selection(int dx, int dy, bool extend);

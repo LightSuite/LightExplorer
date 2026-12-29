@@ -531,12 +531,8 @@ bool ExplorerApp::item_checkbox_contains(const RECT& abs_item, int x, int y) con
     if (!item_check_boxes_ || tabs_.empty())
         return false;
     const TabState& t = tab();
-    RECT box{};
-    if (t.view == core::ViewMode::Details || t.view == core::ViewMode::List) {
-        box = { abs_item.left + S(2), abs_item.top + S(4), abs_item.left + S(18), abs_item.top + S(20) };
-    } else {
-        box = { abs_item.left + S(4), abs_item.top + S(4), abs_item.left + S(20), abs_item.top + S(20) };
-    }
+    const bool row_view = t.view == core::ViewMode::Details || t.view == core::ViewMode::List;
+    const RECT box = item_checkbox_rect(abs_item, row_view);
     return x >= box.left && x < box.right && y >= box.top && y < box.bottom;
 }
 
@@ -1494,6 +1490,27 @@ void ExplorerApp::cmd_invert_selection()
     for (char& c : t.selected)
         c = c ? 0 : 1;
     t.anchor = core::first_selected(t.selected);
+    update_preview_text();
+    relayout();
+    invalidate();
+}
+
+void ExplorerApp::cmd_toggle_select_all()
+{
+    if (tabs_.empty())
+        return;
+    TabState& t = tab();
+    const int count = static_cast<int>(t.arrangement.items.size());
+    if (count <= 0)
+        return;
+    const size_t selected = core::selected_count(t.selected);
+    if (selected == static_cast<size_t>(count)) {
+        std::fill(t.selected.begin(), t.selected.end(), 0);
+        t.anchor = -1;
+    } else {
+        core::select_all_items(t.selected, count);
+        t.anchor = 0;
+    }
     update_preview_text();
     relayout();
     invalidate();
@@ -2779,6 +2796,7 @@ void ExplorerApp::settings_start_download()
     update_progress_ = 0;
     update_status_ = L"Downloading and verifying the update...";
     update_error_stage_ = 1;
+    relayout();  // Cancel becomes visible next to the action button.
     invalidate();
     platform_.download_update([this](int pct) { on_update_progress(pct); },
                               [this](core::UpdateDownloadResult result) {
@@ -2873,6 +2891,7 @@ void ExplorerApp::on_update_downloaded(core::UpdateDownloadResult result)
         update_state_ = UpdateUiState::Available;
         update_status_ = L"Download cancelled. Version " + update_latest_version_ + L" is still available.";
         settings_clamp_focus();
+        relayout();  // Cancel hides again; action returns to the right edge.
         invalidate();
         return;
     }
@@ -2881,6 +2900,7 @@ void ExplorerApp::on_update_downloaded(core::UpdateDownloadResult result)
         update_error_stage_ = 1;
         update_status_ = result.error.empty() ? L"Could not download the update." : result.error;
         settings_clamp_focus();
+        relayout();
         invalidate();
         return;
     }

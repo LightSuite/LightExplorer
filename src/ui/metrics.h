@@ -81,9 +81,17 @@ constexpr int kNavQuickGapTop = 16;
 constexpr int kNavQuickGapBottom = 16;
 
 constexpr int kMenuRowH = 32;
-constexpr int kMenuSepH = 8;
+constexpr int kMenuSepH = 4;    // command-bar flyout separator block (1 px line + 3 px gap)
+constexpr int kMenuFlyoutPad = 2; // top/bottom padding inside the flyout (border + 1 px)
 constexpr int kMenuPadY = 4;
-constexpr int kMenuRadius = 6;  // native Win11 flyout corner (~5-6 px logical)
+constexpr int kMenuRadius = 8;  // UI standard: menus/flyouts/dialogs corner radius 8
+
+// Item checkboxes: 14x14 list/grid/header (paint + hit share one rect); 20x20 option groups.
+constexpr int kItemCheckboxSize = 14;
+constexpr int kItemCheckboxRowInset = 2;   // Details/List row + header left inset
+constexpr int kItemCheckboxGridInset = 4;  // grid/tile cell top-left inset
+constexpr int kItemCheckboxShift = 18;     // content shift when checkboxes are shown
+constexpr int kOptionCheckboxSize = 20;    // standalone option-group checkbox (columns dialog)
 
 constexpr int kButtonH = 32;
 constexpr int kButtonPadX = 18;
@@ -95,6 +103,7 @@ constexpr int kSettingsPad = 24;
 constexpr int kSettingsCardTop = 152;
 constexpr int kSettingsCardPad = 16;
 constexpr int kSettingsRadius = 8;
+constexpr int kSettingsCardRadius = 4;
 
 constexpr int kTileCellW = 250;
 constexpr int kTileH = 52;

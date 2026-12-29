@@ -5,6 +5,11 @@
 - Shell `IContextMenu` integration: the in-app Win11-style context menu covers common verbs
   (Open, Open with, Cut, Copy, Rename, Delete, Show in File Explorer, Properties, image
   actions); third-party shell extensions and "Send to" are not exposed.
+- Context menu vs real Win11 (Daniel feedback 2026-12-29, refs `docs/ui-ref/explorer-context-menu-win11.png`
+  vs `lightexplorer-context-menu.png`): Win11 looks slightly taller (ours a few px squashed)
+  and our hover fill is more rounded than Win11's tighter corner. Measure/recheck text size,
+  row rhythm, separator gap and hover radius at 100% DPI; do not hand-copy pixel by pixel —
+  prefer native shell menu rendering/theme where possible.
 - Share button shows an in-app notice; the Windows share flyout is not wired.
 - Drag & drop and browsing inside zip archives are not wired (`Compressed (zipped) Folder`,
   More > Compress to ZIP file and Extract all use `tar.exe` + the fake seam; real-disk

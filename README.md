@@ -97,9 +97,9 @@ are involved.
 |---|---|
 | ![Details](docs/screenshots/details-pane.png) | ![Group by name](docs/screenshots/group-by-name.png) |
 
-| Context menu | Delete confirmation |
-|---|---|
-| ![Context menu](docs/screenshots/context-menu.png) | ![Delete confirmation](docs/screenshots/delete-confirm.png) |
+| Context menu |
+|---|
+| ![Context menu](docs/screenshots/context-menu.png) |
 
 | Dark theme (folder) | Dark theme (Pictures + Preview) |
 |---|---|
@@ -124,7 +124,7 @@ More captures live in `docs/screenshots/` (`tiles-view.png`, `more-menu.png`,
 | `Ctrl+A` | Select all |
 | `F2` | Rename the selected item inline (first keystroke replaces the name) |
 | `F5` | Refresh (keeps selection) |
-| `Delete` / `Shift+Delete` | Recycle Bin / permanent delete, both confirmed in-app |
+| `Delete` / `Shift+Delete` | Recycle Bin / permanent delete, both using the native Windows confirmation |
 | `Enter` | Open selected folder/file (or confirm the active dialog) |
 | `Alt+Left` / `Alt+Right` / `Alt+Up` | Back / forward / up |
 | `Ctrl+L` | Edit the address bar (typing replaces the path) |
@@ -152,7 +152,7 @@ powershell -ExecutionPolicy Bypass -File scripts\release-local.ps1
 
 - `--render <dir>` renders the six primary screens at light-96; pass a screen name
   (`thispc`, `folder`, `view_menu`, `sort_menu`, `pictures_preview`, `new_menu`, `details`,
-  `details_group`, `group_grid`, `context`, `delete_confirm`, `more_menu`, `show_sub`,
+  `details_group`, `group_grid`, `context`, `more_menu`, `show_sub`, `details_checkboxes`,
   `tiles`, `list`, `content`, `medium`, `small`, `xl`, `search`, `rename`, `home`,
   `marquee`, `caption_hover`) for one capture, or `all` for the light/dark x 96/144 matrix.
   Prints `RENDER_OK`, `RENDER_DONE`.

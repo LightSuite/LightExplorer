@@ -177,6 +177,9 @@ Hit ExplorerApp::hit_test(int x, int y) const
     if (pt_in(vp, x, y)) {
         const TabState& t = tab();
         if (t.view == core::ViewMode::Details && pt_in(layout_.details_header, x, y)) {
+            if (layout_.details_select_all.right > layout_.details_select_all.left &&
+                pt_in(layout_.details_select_all, x, y))
+                return Hit{ Hit::Kind::DetailSelectAll, -1 };
             const int hot = S(4);
             for (size_t i = 0; i < layout_.detail_cols.size(); ++i) {
                 const int edge = layout_.detail_cols[i].rect.right;
@@ -578,6 +581,10 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
 
     // Details-view column header: divider drag resizes (double-click auto-fits), label press
     // starts a drag-reorder and still activates sort on click release.
+    if (h.kind == Hit::Kind::DetailSelectAll) {
+        cmd_toggle_select_all();
+        return;
+    }
     if (h.kind == Hit::Kind::DetailDivider && h.index >= 0 &&
         h.index < static_cast<int>(layout_.detail_cols.size())) {
         if (double_click) {
@@ -1194,6 +1201,9 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
                 break;
             }
         }
+        return;
+    case Hit::Kind::DetailSelectAll:
+        cmd_toggle_select_all();
         return;
     case Hit::Kind::DetailHeader:
         if (h.index >= 0 && static_cast<size_t>(h.index) < layout_.detail_cols.size()) {

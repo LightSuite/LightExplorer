@@ -329,7 +329,7 @@ bool is_known_screen(const std::wstring& screen)
         L"settings", L"settings_checking", L"settings_uptodate", L"settings_available",
         L"settings_downloading", L"settings_error", L"settings_installed",
         L"zip_actions", L"known_folder", L"details_columns", L"details_hover", L"details_drag",
-        L"column_menu", L"columns_more", L"shell_context",
+        L"column_menu", L"columns_more", L"shell_context", L"details_checkboxes",
     };
     for (const wchar_t* name : kAll)
         if (screen == name)
@@ -515,6 +515,16 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         click_item_by_name(app, L"Welcome.txt");
         click_item_by_name(app, L"Welcome.txt", false, false, true);
         return app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context;
+    }
+    if (screen == L"details_checkboxes") {
+        app.navigate(home + L"\\Documents");
+        menu_choose(app, app.layout().btn_view, { L"Details" });
+        menu_choose(app, app.layout().btn_view, { L"Show", L"Item check boxes" });
+        click_rect(app, app.layout().btn_preview);
+        click_item_by_name(app, L"Welcome.txt");
+        click_item_by_name(app, L"Notes.txt", true, false);
+        return app.item_check_boxes() && app.tab().view == core::ViewMode::Details &&
+               app.preview_pane() && core::selected_count(app.tab().selected) == 2;
     }
     if (screen == L"details_columns" || screen == L"details_hover" || screen == L"details_drag" ||
         screen == L"column_menu" || screen == L"columns_more") {
@@ -980,6 +990,22 @@ void flow_menus(FlowReport& r)
     r.check("view_menu_items", labels_ok);
     r.check("view_menu_radio", app.menus()[0].items[1].radio && app.menus()[0].items[1].checked &&
                                    !app.menus()[0].items[5].checked);
+    if (!app.menus().empty()) {
+        const Menu& vm = app.menus()[0];
+        r.check("view_flyout_metrics",
+                vm.rect.right - vm.rect.left == 189 && vm.rect.bottom - vm.rect.top == 364 &&
+                    vm.items[0].rect.top - vm.rect.top == 2 &&
+                    vm.items[1].rect.bottom - vm.items[1].rect.top == 32 &&
+                    vm.items[8].kind == MenuItem::Kind::Separator &&
+                    vm.items[8].rect.bottom - vm.items[8].rect.top == 4 &&
+                    vm.items[9].label == L"Details pane" && vm.items[11].kind == MenuItem::Kind::Separator &&
+                    vm.items[12].label == L"Show" && vm.items[8].rect.left == vm.rect.left &&
+                    vm.items[8].rect.right == vm.rect.right &&
+                    vm.items[12].rect.bottom == vm.rect.bottom - 2);
+    }
+    r.check("flyout_text_role",
+            make_fonts(96).menu_flyout.pixel_size == 14.0f && make_fonts(96).menu.pixel_size == 13.0f &&
+                app.fonts().menu_flyout.pixel_size == 14.0f);
     app.key_down(VK_ESCAPE, false, false, false);
     r.check("view_menu_escape", app.menus().empty() && !app.menu_animating());
 
@@ -1047,6 +1073,19 @@ void flow_menus(FlowReport& r)
     click_rect(app, app.layout().btn_sort);
     r.check("sort_group_items", app.menus().size() == 1 && app.menus()[0].items.size() == 9 &&
                                     app.menus()[0].items[8].label == L"Group by");
+    if (app.menus().size() == 1) {
+        const Menu& sm = app.menus()[0];
+        r.check("sort_flyout_metrics",
+                sm.rect.right - sm.rect.left == 154 && sm.rect.bottom - sm.rect.top == 236 &&
+                    sm.items[0].rect.top - sm.rect.top == 2 &&
+                    sm.items[0].rect.bottom - sm.items[0].rect.top == 32 &&
+                    sm.items[4].kind == MenuItem::Kind::Separator &&
+                    sm.items[4].rect.bottom - sm.items[4].rect.top == 4 &&
+                    sm.items[4].rect.left == sm.rect.left && sm.items[4].rect.right == sm.rect.right &&
+                    sm.items[3].label == L"More" && sm.items[3].submenu == MenuKind::MoreSort &&
+                    sm.items[8].submenu == MenuKind::GroupSub &&
+                    sm.items[8].rect.bottom == sm.rect.bottom - 2);
+    }
     if (!app.menus().empty())
         click_menu_label(app, L"Group by");
     r.check("group_submenu_open", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::GroupSub &&
@@ -1258,6 +1297,57 @@ void flow_selection(FlowReport& r)
     r.check("wheel_down_scrolls", app.tab().scroll_y > 0);
     app.key_down(VK_HOME, false, false, false);
     r.check("home_returns_to_top", app.tab().anchor == 0 && app.tab().scroll_y == 0);
+
+    // Item checkboxes: 14x14 paint/hit rect shared; header select-all toggles all/clear.
+    {
+        const std::wstring docs = L"C:\\Users\\Alex\\Documents";
+        app.set_size(1200, 760);
+        app.navigate(docs);
+        menu_choose(app, app.layout().btn_view, { L"Details" });
+        if (!app.item_check_boxes())
+            menu_choose(app, app.layout().btn_view, { L"Show", L"Item check boxes" });
+        const TabState& dt = app.tab();
+        const size_t total = dt.arrangement.items.size();
+        const RECT vp = app.layout().content_viewport;
+        const Visual* v0 = nullptr;
+        for (const auto& v : app.visuals()) {
+            if (!v.header && v.item == 0) {
+                v0 = &v;
+                break;
+            }
+        }
+        RECT item0_abs{};
+        if (v0)
+            item0_abs = { static_cast<int>(vp.left + v0->rect.left),
+                          static_cast<int>(vp.top + v0->rect.top) - dt.scroll_y,
+                          static_cast<int>(vp.left + v0->rect.right),
+                          static_cast<int>(vp.top + v0->rect.bottom) - dt.scroll_y };
+        const RECT box0 = app.item_checkbox_rect(item0_abs, true);
+        const RECT selall = app.layout().details_select_all;
+        r.check("checkbox_rect_14px",
+                app.item_check_boxes() && v0 != nullptr && box0.right - box0.left == 14 &&
+                    box0.bottom - box0.top == 14 && selall.right - selall.left == 14 &&
+                    selall.bottom - selall.top == 14 && selall.left == box0.left &&
+                    selall.top >= app.layout().details_header.top &&
+                    selall.bottom <= app.layout().details_header.bottom);
+        // Click inside the 14px box toggles; click 1 px right of it (inside the row, outside
+        // the box; old 16px hit rect mismatch) selects normally without toggling off.
+        const int bcx = (box0.left + box0.right) / 2;
+        const int bcy = (box0.top + box0.bottom) / 2;
+        click(app, bcx, bcy);
+        const bool one = core::selected_count(dt.selected) == 1 && dt.selected[0];
+        click(app, bcx, bcy);
+        const bool off = core::selected_count(dt.selected) == 0;
+        click(app, bcx, bcy);
+        click(app, box0.right + 1, bcy);
+        const bool outside_keeps = core::selected_count(dt.selected) == 1 && dt.selected[0];
+        r.check("checkbox_paint_hit_match", one && off && outside_keeps);
+        // Header select-all: partial -> select all; all -> clear (14px same rect/hit logic).
+        click(app, (selall.left + selall.right) / 2, (selall.top + selall.bottom) / 2);
+        const bool all = total > 1 && core::selected_count(dt.selected) == total;
+        click(app, (selall.left + selall.right) / 2, (selall.top + selall.bottom) / 2);
+        r.check("header_select_all_toggles", all && core::selected_count(dt.selected) == 0);
+    }
     app.shutdown();
 }
 
@@ -1459,6 +1549,8 @@ void flow_icons(FlowReport& r)
     ExplorerApp& app = *f.app;
     const std::wstring home = L"C:\\Users\\Alex";
 
+    // Isolate content path-icon requests from the sidebar shell icon rows.
+    menu_choose(app, app.layout().btn_view, { L"Show", L"Navigation pane" });
     app.navigate(home + L"\\Downloads");
     f.fake_icons.request_count = 0;
     render_pixels(app, 1200, 760, 96);
@@ -1478,6 +1570,32 @@ void flow_icons(FlowReport& r)
         const auto px = render_pixels(app, 1200, 760, 96);
         r.check("tab_shell_folder_icon",
                 px[static_cast<size_t>(iy + isz / 2) * 1200 + ix + isz / 2] == 0xFF2A6FB0u);
+    }
+    {
+        // Sidebar rows request real shell icons (async) and draw the vector fallback until the
+        // provider resolves them; resolved icons come from the shared IconProvider cache.
+        menu_choose(app, app.layout().btn_view, { L"Show", L"Navigation pane" });
+        f.fake_icons.request_count = 0;
+        const auto fallback_px = render_pixels(app, 1200, 760, 96);
+        const int nav_rows = static_cast<int>(app.layout().nav_rows.size());
+        // The selected sidebar row (Downloads) shares the already cached tab folder icon at
+        // 16 px (same path + size key), so only nav_rows - 1 new shell requests are issued.
+        const int expected_new = nav_rows - 1;
+        r.check("nav_shell_icon_requests",
+                app.show_nav_pane() && nav_rows > 1 && f.fake_icons.request_count == expected_new &&
+                    f.fake_icons.pending_count() == expected_new);
+        if (nav_rows > 0) {
+            const RECT nr = app.layout().nav_rows[0].rect;
+            const int ncx = 34 + 8;
+            const int ncy = (nr.top + nr.bottom) / 2;
+            const uint32_t before_px = fallback_px[static_cast<size_t>(ncy) * 1200 + ncx] & 0x00FFFFFFu;
+            f.fake_icons.complete_pending();
+            const auto nav_px = render_pixels(app, 1200, 760, 96);
+            const uint32_t after_px = nav_px[static_cast<size_t>(ncy) * 1200 + ncx] & 0x00FFFFFFu;
+            r.check("nav_shell_icon_resolves",
+                    before_px != 0x002A6FB0u && after_px == 0x002A6FB0u &&
+                        f.fake_icons.pending_count() == 0 && f.fake_icons.request_count == expected_new);
+        }
     }
 
     app.navigate(home);
@@ -1578,7 +1696,13 @@ void flow_theme(FlowReport& r)
                 dark.menu_border == dark.menu_border_bottom &&
                 GetRValue(dark.menu_border) > GetRValue(dark.menu_bg) &&
                 GetRValue(dark.menu_border) - GetRValue(dark.menu_bg) <= 26 &&
-                ui::metrics::kMenuRadius >= 5 && ui::metrics::kMenuRadius <= 6);
+                ui::metrics::kMenuRadius == 8);
+    r.check("nav_selection_neutral",
+            light.nav_sel_fill == RGB(217, 217, 217) && light.nav_sel_border == RGB(148, 148, 148) &&
+                GetRValue(light.nav_sel_fill) == GetBValue(light.nav_sel_fill) &&
+                dark.nav_sel_fill != light.nav_sel_fill &&
+                GetRValue(dark.nav_sel_fill) == GetBValue(dark.nav_sel_fill) &&
+                GetRValue(dark.nav_sel_border) == GetBValue(dark.nav_sel_border));
 
     auto pixel = [](COLORREF c) {
         return 0xFF000000u | (static_cast<uint32_t>(GetRValue(c)) << 16) | (static_cast<uint32_t>(GetGValue(c)) << 8) |
@@ -2730,6 +2854,15 @@ void flow_settings(FlowReport& r)
     r.check("more_settings_opens", opened && app.update_state() == UpdateUiState::Idle &&
                                        app.settings_focus() == 0 && app.settings_update_enabled() &&
                                        !app.settings_cancel_visible());
+    {
+        const RECT card = app.layout().settings_card;
+        const RECT su = app.layout().settings_update;
+        r.check("settings_buttons_order",
+                su.left >= card.left + 16 && su.right == card.right - 16 && su.bottom - su.top == 32 &&
+                    su.right - su.left >= 96 && su.bottom == card.bottom - 16 &&
+                    ui::metrics::kSettingsCardRadius == 4 && app.fonts().sub.pixel_size == 12.0f &&
+                    app.fonts().body_strong.pixel_size >= 12.0f);
+    }
     const size_t selected_before = core::selected_count(app.tab().selected);
     int ix = 0, iy = 0;
     if (item_center(app, 0, ix, iy))
@@ -2756,7 +2889,11 @@ void flow_settings(FlowReport& r)
                                     app.settings_update_enabled());
     click_rect(app, app.layout().settings_update);
     r.check("update_downloading", app.update_state() == UpdateUiState::Downloading &&
-                                      fake.update_download_requests == 1 && app.settings_cancel_visible());
+                                      fake.update_download_requests == 1 && app.settings_cancel_visible() &&
+                                      app.layout().settings_update.right == app.layout().settings_cancel.left - 8 &&
+                                      app.layout().settings_cancel.right == app.layout().settings_card.right - 16 &&
+                                      app.layout().settings_update.left < app.layout().settings_cancel.left &&
+                                      app.layout().settings_cancel.bottom - app.layout().settings_cancel.top == 32);
     fake.emit_update_progress(42);
     r.check("update_progress", app.update_progress() == 42);
     app.key_down(VK_TAB, false, false, false);  // focus -> GitHub link

@@ -1,8 +1,13 @@
 # LightExplorer — QA Coverage
 
 Reference map of automated checks. `PASS` means the check ran and passed in
-`build\LightExplorer-tests.exe` or `build\LightExplorerRender.exe` (2026-12-29, v0.1.14:
-Win11 caption buttons 46x32 logical flush to top/right (y=0..32), full-rect hover fills clipped
+`build\LightExplorer-tests.exe` or `build\LightExplorerRender.exe` (2026-12-29, v0.1.14 Lote 1:
+command-bar flyouts 32 px rows/14 px text/8 px radius/full-width separators, item + header
+select-all checkboxes share 14x14 paint/hit rect (`checkbox_rect_14px`, `checkbox_paint_hit_match`,
+`header_select_all_toggles`), sidebar shell icons via IconProvider with vector fallback + neutral
+gray selection (`nav_shell_icon_requests`, `nav_shell_icon_resolves`, `nav_selection_neutral`),
+command-bar Fluent glyphs, Settings buttons action-left/Cancel-right + 4 px card radius + >=12 px
+text (`settings_buttons_order`), `details_checkboxes` light-96/144 render; earlier v0.1.14: Win11 caption buttons 46x32 logical flush to top/right (y=0..32), full-rect hover fills clipped
 only by the outer top-right rounded corner (square when maximized), white X on `#C42B1C` /
 `#AA2216`, neutral min/max hover, restore pair, verified at 96/144 DPI light+dark; v0.1.13:
 custom delete confirmation removed — Delete/Shift+Delete call `delete_items` once and show
