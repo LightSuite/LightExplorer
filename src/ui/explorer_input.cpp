@@ -102,6 +102,8 @@ Hit ExplorerApp::hit_test(int x, int y) const
         }
         return Hit{};
     }
+    if (picker_mode_ != 0 && pt_in(layout_.picker_select, x, y))
+        return Hit{ Hit::Kind::PickerSelect, -1 };
     if (tabs_.empty() || x < 0 || y < 0 || x >= client_w_ || y >= client_h_)
         return Hit{};
 
@@ -559,6 +561,11 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             }
         }
         close_menus();
+        return;
+    }
+
+    if (picker_mode_ != 0 && pt_in(layout_.picker_select, x, y)) {
+        picker_confirm();
         return;
     }
 

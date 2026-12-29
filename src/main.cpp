@@ -214,6 +214,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     core::ExplorerCliFlags integration_flags;
     std::wstring start_path;
     std::wstring navigate_path;
+    int picker_mode = 0;
+    std::wstring picker_out;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
@@ -235,6 +237,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 start_path = argv[++i];
             } else if (arg.rfind(L"--path=", 0) == 0) {
                 start_path = arg.substr(7);
+            } else if ((arg == L"--pick-folder" || arg == L"--pick-files") && i + 1 < argc) {
+                picker_mode = arg == L"--pick-folder" ? 1 : 2;
+                picker_out = argv[++i];
             } else if (!arg.empty() && arg[0] == L'/') {
                 // Explorer-style switches when invoked through App Paths (e.g. /select,<file>).
                 std::wstring lower;
@@ -350,7 +355,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                     L"LightExplorer DEV", MB_ICONERROR | MB_OK);
         return 1;
     }
-    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS && !new_window) {
+    // A bare launch (no folder/file target: taskbar middle click, Win+E, app icon) opens a
+    // fresh window; only path-bearing launches reuse/foreground the existing window.
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS && !new_window && !start_path.empty()) {
         HWND existing = FindWindowW(identity.window_class, nullptr);
         bool hung = existing && IsHungAppWindow(existing);
         if (existing && !hung) {
@@ -382,7 +389,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             existing = (mutex && GetLastError() == ERROR_ALREADY_EXISTS)
                            ? FindWindowW(identity.window_class, nullptr) : nullptr;
         }
-        if (mutex && GetLastError() == ERROR_ALREADY_EXISTS && !new_window) {
+        if (mutex && GetLastError() == ERROR_ALREADY_EXISTS && !new_window && !start_path.empty()) {
             if (existing) {
                 if (!start_path.empty() && start_path.size() < 32000) {
                     COPYDATASTRUCT cds{};
@@ -414,7 +421,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 
     int exit_code = 0;
     {
-        MainWindow window(instance, dev_mode, start_path);
+        MainWindow window(instance, dev_mode, start_path, picker_mode, picker_out);
         if (window.create())
             exit_code = window.run();
         else

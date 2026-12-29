@@ -27,7 +27,8 @@ class ExplorerApp;
 // and applies DWM Mica/dark/rounded attributes.
 class MainWindow {
 public:
-    MainWindow(HINSTANCE instance, bool dev, std::wstring start_path);
+    MainWindow(HINSTANCE instance, bool dev, std::wstring start_path, int picker_mode = 0,
+               std::wstring picker_out = {});
     ~MainWindow();
 
     bool create();
@@ -47,6 +48,8 @@ private:
     HWND hwnd_ = nullptr;
     bool dev_ = false;
     std::wstring start_path_;
+    int picker_mode_ = 0;
+    std::wstring picker_out_;
     std::unique_ptr<platform::Win32Platform> platform_;
     std::unique_ptr<core::IconProvider> icons_;
     std::unique_ptr<ui::ExplorerApp> app_;

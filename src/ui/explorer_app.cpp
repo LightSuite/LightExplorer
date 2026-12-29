@@ -1743,6 +1743,39 @@ void ExplorerApp::toggle_item_check_boxes()
 
 // ---- menus ----
 
+bool ExplorerApp::picker_confirm()
+{
+    if (picker_mode_ == 0 || picker_out_.empty())
+        return false;
+    std::vector<std::wstring> paths;
+    if (picker_mode_ == 1) {
+        if (tabs_.empty() || core::is_this_pc(tab().path))
+            return false;
+        paths.push_back(tab().path);
+    } else {
+        paths = selected_paths();
+        if (paths.empty())
+            return false;
+    }
+    std::wstring data;
+    data.push_back(static_cast<wchar_t>(0xFEFF));
+    for (size_t i = 0; i < paths.size(); ++i) {
+        if (i)
+            data += L"\r\n";
+        data += paths[i];
+    }
+    HANDLE file = CreateFileW(picker_out_.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD written = 0;
+    WriteFile(file, data.data(), static_cast<DWORD>(data.size() * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(file);
+    if (on_close_)
+        on_close_();
+    return true;
+}
+
 void ExplorerApp::close_menus()
 {
     pending_submenu_kind_ = MenuKind::None;

@@ -226,6 +226,7 @@ struct Layout {
     bool cmd_compact_pills = false;  // narrow window: Sort/View are icon-only
     RECT btn_set_bg{}, btn_rotate_left{}, btn_rotate_right{}, btn_extract_all{};
     RECT btn_sort{}, btn_view{}, btn_more{}, btn_preview{};
+    RECT picker_select{};
 
     int content_top = 0;
     int nav_w = 0;          // current physical navigation pane width (0 when hidden)
@@ -333,7 +334,7 @@ struct Hit {
         StatusDetails, StatusPreview,
         MenuItem, SubMenuItem,
         ColumnDialogRow, ColumnDialogOk, ColumnDialogCancel,
-        SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink,
+        SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink, PickerSelect,
     };
     Kind kind = Kind::None;
     int index = -1;
@@ -365,6 +366,10 @@ public:
     // the host may batch them into one frame instead of repainting per completed item.
     void set_async_invalidate_callback(std::function<void()> cb) { on_invalidate_async_ = std::move(cb); }
     void set_close_callback(std::function<void()> cb) { on_close_ = std::move(cb); }
+    void set_picker_mode(int mode, const std::wstring& out_path) {
+        picker_mode_ = mode;
+        picker_out_ = out_path;
+    }
     // Host maps client points to screen points (classic shell context menu popup position).
     void set_client_to_screen_callback(std::function<POINT(POINT)> cb) { client_to_screen_ = std::move(cb); }
     // 0 = minimize, 1 = toggle maximize, 2 = close (wired by the Win32 host).
@@ -715,6 +720,9 @@ private:
     uint64_t pending_submenu_since_ = 0;
     uint64_t pending_submenu_delay_ms_ = 400;
 
+    bool picker_confirm();
+    int picker_mode_ = 0;  // 0 = normal, 1 = pick folder, 2 = pick files
+    std::wstring picker_out_;
     bool path_edit_active_ = false;
     std::wstring path_edit_text_;
     bool path_edit_replace_ = false;

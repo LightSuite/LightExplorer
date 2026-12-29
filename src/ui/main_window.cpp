@@ -94,8 +94,10 @@ bool point_in_client_border(HWND hwnd, int x, int y, int border, LRESULT& hit)
 
 }  // namespace
 
-MainWindow::MainWindow(HINSTANCE instance, bool dev, std::wstring start_path)
-    : instance_(instance), dev_(dev), start_path_(std::move(start_path))
+MainWindow::MainWindow(HINSTANCE instance, bool dev, std::wstring start_path, int picker_mode,
+                       std::wstring picker_out)
+    : instance_(instance), dev_(dev), start_path_(std::move(start_path)), picker_mode_(picker_mode),
+      picker_out_(std::move(picker_out))
 {
 }
 
@@ -222,6 +224,8 @@ bool MainWindow::create()
     // Read the saved window placement before the app falls back to defaults.
     const core::Settings saved = platform_->load_settings();
     app_->initialize();
+    if (picker_mode_ != 0)
+        app_->set_picker_mode(picker_mode_, picker_out_);
     if (!start_path_.empty())
         app_->navigate(start_path_);
     apply_theme();

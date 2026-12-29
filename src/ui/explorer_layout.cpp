@@ -318,6 +318,13 @@ void ExplorerApp::relayout_command_bar()
     const int prev_w = pad + S(16) + S(5) + tw(L"Preview") + pad;
     const int prev_right = client_w_ - S(12);
     layout_.btn_preview = { prev_right - prev_w, top, prev_right, bottom };
+    if (picker_mode_ != 0) {
+        const int pw = S(150);
+        const int picker_right = layout_.btn_preview.left - S(12);
+        layout_.picker_select = { picker_right - pw, top, picker_right, bottom };
+    } else {
+        layout_.picker_select = {};
+    }
 
     const TabState& t = tab();
     bool image_selected = false;

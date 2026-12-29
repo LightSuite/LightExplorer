@@ -208,6 +208,13 @@ void ExplorerApp::paint(Canvas& c)
     paint_nav_row(c);
     c.fill_rect(0, S(kCmdY), client_w_, S(kTopH), theme_.command_bar);
     c.fill_rect(0, S(kTopH) - std::max(1, S(1)), client_w_, S(kTopH), theme_.cmd_divider);
+    if (picker_mode_ != 0 && !rect_empty(layout_.picker_select)) {
+        const RECT r = layout_.picker_select;
+        c.boxed(r.left, r.top, r.right, r.bottom, S(4), theme_.accent, theme_.accent);
+        c.text(fonts_.body_strong, picker_mode_ == 1 ? L"Select folder" : L"Select files", r,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+               theme_.on_accent);
+    }
     paint_command_bar(c);
     paint_nav_pane(c);
     paint_content(c);
