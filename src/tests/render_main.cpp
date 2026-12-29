@@ -1965,6 +1965,17 @@ void flow_theme(FlowReport& r)
                 a.hit_test(cx(L.caption_min), cy(L.caption_min)).kind == Hit::Kind::CaptionMin &&
                 a.hit_test(L.caption_close.left + 1, 0).kind == Hit::Kind::CaptionClose &&
                 a.hit_test(L.caption_close.right - 1, 0).kind == Hit::Kind::CaptionClose);
+    {
+        int cmd = -1;
+        a.set_window_command_callback([&](int c) { cmd = c; });
+        a.open_settings();
+        a.mouse_down(cx(L.caption_close), cy(L.caption_close), false, false, false, false);
+        a.mouse_up(cx(L.caption_close), cy(L.caption_close), false);
+        r.check("caption_close_over_settings",
+                a.settings_active() && cmd == 2);
+        a.set_window_command_callback(nullptr);
+        a.key_down(VK_ESCAPE, false, false, false);
+    }
     a.shutdown();
     d.shutdown();
 

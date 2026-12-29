@@ -62,6 +62,14 @@ RECT ExplorerApp::rename_edit_rect() const
 
 Hit ExplorerApp::hit_test(int x, int y) const
 {
+    // Caption buttons are real window chrome: always reachable even over in-window overlays
+    // (settings/columns dialogs, picker modals, open menus). Missing this made X/min/max
+    // intermittently look dead while a popup or dialog was open.
+    if (x >= 0 && y >= 0 && x < client_w_ && y < client_h_) {
+        if (pt_in(layout_.caption_close, x, y)) return Hit{ Hit::Kind::CaptionClose, -1 };
+        if (pt_in(layout_.caption_max, x, y)) return Hit{ Hit::Kind::CaptionMax, -1 };
+        if (pt_in(layout_.caption_min, x, y)) return Hit{ Hit::Kind::CaptionMin, -1 };
+    }
     if (picker_mode_ != 0 && picker_overwrite_active_) {
         if (pt_in(layout_.picker_overwrite_yes, x, y))
             return Hit{ Hit::Kind::PickerOverwriteYes, -1 };
@@ -135,10 +143,7 @@ Hit ExplorerApp::hit_test(int x, int y) const
     if (tabs_.empty() || x < 0 || y < 0 || x >= client_w_ || y >= client_h_)
         return Hit{};
 
-    // Window chrome.
-    if (pt_in(layout_.caption_close, x, y)) return Hit{ Hit::Kind::CaptionClose, -1 };
-    if (pt_in(layout_.caption_max, x, y)) return Hit{ Hit::Kind::CaptionMax, -1 };
-    if (pt_in(layout_.caption_min, x, y)) return Hit{ Hit::Kind::CaptionMin, -1 };
+    // Window chrome. (Caption buttons were already matched at the top of hit_test.)
     if (pt_in(layout_.new_tab, x, y)) return Hit{ Hit::Kind::NewTab, -1 };
     for (size_t i = 0; i < layout_.tab_rects.size(); ++i) {
         if (pt_in(layout_.tab_close_rects[i], x, y))
@@ -526,6 +531,18 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
 {
     mouse_ = { x, y };
     pressed_ = Hit{};
+    if (!right) {
+        const Hit cap = hit_test(x, y);
+        if (cap.kind == Hit::Kind::CaptionMin || cap.kind == Hit::Kind::CaptionMax ||
+            cap.kind == Hit::Kind::CaptionClose) {
+            if (!menus_.empty())
+                close_menus();
+            pressed_ = cap;
+            hover_ = cap;
+            invalidate();
+            return;
+        }
+    }
     if (columns_dialog_active_) {
         const Hit h = hit_test(x, y);
         if (h.kind == Hit::Kind::ColumnDialogRow) {
@@ -872,6 +889,15 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
 
 void ExplorerApp::mouse_up(int x, int y, bool right)
 {
+    if (pressed_.kind == Hit::Kind::CaptionMin || pressed_.kind == Hit::Kind::CaptionMax ||
+        pressed_.kind == Hit::Kind::CaptionClose) {
+        const Hit p = pressed_;
+        pressed_ = Hit{};
+        if (!right && hit_test(x, y).kind == p.kind)
+            activate_hit(p, false, false, false);
+        invalidate();
+        return;
+    }
     if (settings_active_ || columns_dialog_active_)
         return;
     if (hscroll_drag_active_ && !right) {
@@ -1321,6 +1347,19 @@ void ExplorerApp::char_input(wchar_t ch)
 
 void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_click)
 {
+    // Window chrome never depends on open tabs/overlays.
+    if (h.kind == Hit::Kind::CaptionMin) {
+        if (on_window_cmd_) on_window_cmd_(0);
+        return;
+    }
+    if (h.kind == Hit::Kind::CaptionMax) {
+        if (on_window_cmd_) on_window_cmd_(1);
+        return;
+    }
+    if (h.kind == Hit::Kind::CaptionClose) {
+        if (on_window_cmd_) on_window_cmd_(2);
+        return;
+    }
     if (tabs_.empty())
         return;
     TabState& t = tab();
@@ -1329,15 +1368,6 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
     const bool has_sel = sel > 0 && !this_pc;
 
     switch (h.kind) {
-    case Hit::Kind::CaptionMin:
-        if (on_window_cmd_) on_window_cmd_(0);
-        return;
-    case Hit::Kind::CaptionMax:
-        if (on_window_cmd_) on_window_cmd_(1);
-        return;
-    case Hit::Kind::CaptionClose:
-        if (on_window_cmd_) on_window_cmd_(2);
-        return;
     case Hit::Kind::Tab:
         activate_tab(h.index);
         return;
@@ -1457,6 +1487,7 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
             case NavRow::Kind::Quick:
             case NavRow::Kind::Home:
             case NavRow::Kind::Drive:
+            case NavRow::Kind::OneDrive:
                 search_focus_ = false;
                 cancel_rename();
                 navigate(row.path);

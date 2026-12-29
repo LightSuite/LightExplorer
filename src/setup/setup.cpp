@@ -35,6 +35,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <propsys.h>
 #include <initguid.h>
 #include <knownfolders.h>
 
@@ -256,19 +257,6 @@ std::wstring reg_get_sz(HKEY root, const wchar_t* sub, const wchar_t* name)
     return out;
 }
 
-DWORD reg_get_dw(HKEY root, const wchar_t* sub, const wchar_t* name)
-{
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(root, sub, 0, KEY_READ, &key) != ERROR_SUCCESS)
-        return 0;
-    DWORD type = 0;
-    DWORD value = 0;
-    DWORD bytes = sizeof(value);
-    const LONG rc = RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(&value), &bytes);
-    RegCloseKey(key);
-    return (rc == ERROR_SUCCESS && type == REG_DWORD) ? value : 0;
-}
-
 bool reg_delete_value(HKEY root, const std::wstring& sub, const wchar_t* name)
 {
     HKEY key = nullptr;
@@ -340,6 +328,22 @@ bool create_shortcut(const std::wstring& lnk_path, const std::wstring& target, c
         link->SetWorkingDirectory(workdir.c_str());
     link->SetDescription(description ? description : L"LightExplorer");
     link->SetShowCmd(SW_SHOWNORMAL);
+    // Match the process AppUserModelID so the pinned/taskbar shortcut groups with the running
+    // window (native taskbar toggle + jump-list menu) instead of launching a second instance.
+    static const IID kPropertyStoreIid = {
+        0x886d8eeb, 0x8cf2, 0x4446, { 0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99 } };
+    static const PROPERTYKEY kAppUserModelIdKey = {
+        { 0x9F4C2855, 0x9F79, 0x4B23, { 0xA4, 0x8E, 0xE2, 0xE1, 0xD0, 0x4C, 0xA3, 0xB1 } }, 5 };
+    IPropertyStore* store = nullptr;
+    if (SUCCEEDED(link->QueryInterface(kPropertyStoreIid, reinterpret_cast<void**>(&store))) &&
+        store) {
+        PROPVARIANT pv{};
+        pv.vt = VT_LPWSTR;
+        pv.pwszVal = const_cast<wchar_t*>(L"Light.LightExplorer");
+        if (SUCCEEDED(store->SetValue(kAppUserModelIdKey, pv)))
+            store->Commit();
+        store->Release();
+    }
     IPersistFile* file = nullptr;
     HRESULT hr = link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&file));
     if (SUCCEEDED(hr) && file)

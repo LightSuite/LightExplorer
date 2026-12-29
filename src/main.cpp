@@ -121,6 +121,60 @@ std::wstring known_folder_path(REFKNOWNFOLDERID id)
     return out;
 }
 
+// Standard taskbar jump-list tasks shown on right-click (New window, Open Downloads/Documents).
+void add_jump_task(IObjectCollection* tasks, const std::wstring& exe, const wchar_t* title,
+                   const wchar_t* args)
+{
+    IShellLinkW* link = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
+                                reinterpret_cast<void**>(&link))) ||
+        !link)
+        return;
+    link->SetPath(exe.c_str());
+    if (args && *args)
+        link->SetArguments(args);
+    link->SetDescription(title);
+    link->SetIconLocation(exe.c_str(), 0);
+    tasks->AddObject(link);
+    link->Release();
+}
+
+void register_jump_list_tasks(const std::wstring& exe, const wchar_t* aumid)
+{
+    if (exe.empty() || !aumid || !*aumid)
+        return;
+    ICustomDestinationList* dest = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_DestinationList, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_ICustomDestinationList, reinterpret_cast<void**>(&dest))) ||
+        !dest)
+        return;
+    dest->SetAppID(aumid);
+    UINT max_slots = 0;
+    IObjectArray* removed = nullptr;
+    if (FAILED(dest->BeginList(&max_slots, IID_IObjectArray, reinterpret_cast<void**>(&removed)))) {
+        dest->Release();
+        return;
+    }
+    if (removed)
+        removed->Release();
+    IObjectCollection* tasks = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_EnumerableObjectCollection, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_IObjectCollection, reinterpret_cast<void**>(&tasks))) &&
+        tasks) {
+        add_jump_task(tasks, exe, L"New window", L"--new-window");
+        add_jump_task(tasks, exe, L"Open Downloads", L"--new-window --path shell:Downloads");
+        add_jump_task(tasks, exe, L"Open Documents", L"--new-window --path shell:Documents");
+        if (SUCCEEDED(dest->AddUserTasks(tasks)))
+            dest->CommitList();
+        else
+            dest->AbortList();
+        tasks->Release();
+    } else {
+        dest->AbortList();
+    }
+    dest->Release();
+}
+
 bool launch_real_explorer(const std::wstring& arg)
 {
     wchar_t windir[MAX_PATH]{};
@@ -359,9 +413,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                     L"LightExplorer DEV", MB_ICONERROR | MB_OK);
         return 1;
     }
-    // A bare launch (no folder/file target: taskbar middle click, Win+E, app icon) opens a
-    // fresh window; only path-bearing launches reuse/foreground the existing window.
-    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS && !new_window && !start_path.empty()) {
+    // A bare launch while we already have a window behaves like a Windows taskbar button
+    // click: inactive/minimized -> restore and foreground; already foreground -> minimize.
+    // Explicit --new-window keeps opening a fresh window.
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS && !new_window) {
         HWND existing = FindWindowW(identity.window_class, nullptr);
         bool hung = existing && IsHungAppWindow(existing);
         if (existing && !hung) {
@@ -393,8 +448,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             existing = (mutex && GetLastError() == ERROR_ALREADY_EXISTS)
                            ? FindWindowW(identity.window_class, nullptr) : nullptr;
         }
-        if (mutex && GetLastError() == ERROR_ALREADY_EXISTS && !new_window && !start_path.empty() &&
-            !picker_launch) {
+        if (mutex && GetLastError() == ERROR_ALREADY_EXISTS && !new_window && !picker_launch) {
             if (existing) {
                 if (!start_path.empty() && start_path.size() < 32000) {
                     COPYDATASTRUCT cds{};
@@ -405,8 +459,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                     SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
                                         SMTO_ABORTIFHUNG, 1500, &result);
                 }
-                ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
-                SetForegroundWindow(existing);
+                if (start_path.empty()) {
+                    if (IsIconic(existing)) {
+                        ShowWindow(existing, SW_RESTORE);
+                        SetForegroundWindow(existing);
+                    } else if (GetForegroundWindow() == existing) {
+                        PostMessageW(existing, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+                    } else {
+                        ShowWindow(existing, SW_SHOW);
+                        SetForegroundWindow(existing);
+                    }
+                } else {
+                    ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
+                    SetForegroundWindow(existing);
+                }
             }
             CloseHandle(mutex);
             return 0;
@@ -416,6 +482,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         RegisterApplicationRestart(nullptr, 0);
 
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (!dev_mode && !picker_launch && SUCCEEDED(com)) {
+        wchar_t self[MAX_PATH * 2]{};
+        if (GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self))) > 0)
+            register_jump_list_tasks(self, identity.aumid);
+    }
     if (!text_init()) {
         if (SUCCEEDED(com))
             CoUninitialize();

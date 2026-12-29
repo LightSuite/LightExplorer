@@ -1116,6 +1116,10 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
             close_fade_start_ = GetTickCount64();
             close_timer_ = SetTimer(hwnd_, kCloseFadeTimerId, kCloseFadeFrameMs, nullptr);
+            if (!close_timer_) {
+                closing_ = false;
+                DestroyWindow(hwnd_);
+            }
             return 0;
         }
         DestroyWindow(hwnd_);

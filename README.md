@@ -76,6 +76,6 @@ powershell -ExecutionPolicy Bypass -File scripts\release-local.ps1
 - **Core**: `src/core/` pure C++17 model/helpers/settings/selection/integration (`Platform` seam, no Win32 UI).
 - **Platform**: `src/platform/` Win32 enumeration, `IFileOperation`, clipboard, shell icons/thumbnails, WIC/GDI+, HKCU integration, worker threads.
 - **UI**: `src/ui/` single-source layout (`explorer_layout.cpp`), state/actions/menus (`explorer_app.*`), paint/input/hit-test, Win32 host; theme and metrics centralized.
-- **Tests**: `LightExplorer-tests.exe` 253 checks; flows 16 flows / 436 checks; windowless PNG renders + `scripts\make-fixtures.py` for DEV smoke.
+- **Tests**: `LightExplorer-tests.exe` 253 checks; flows 16 flows / 437 checks; windowless PNG renders + `scripts\make-fixtures.py` for DEV smoke.
 - **DEV**: `LightExplorer-DEV.exe` / `--dev` uses isolated data/AUMID/mutex/class, fails closed if elevated or misconfigured, blocks shell/background side effects.
 - **Docs**: `AGENTS.md` (invariants/hot paths), `SECURITY.md`, `docs/qa-coverage.md`, `docs/pending.md`.
