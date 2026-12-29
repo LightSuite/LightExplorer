@@ -10,6 +10,7 @@
 namespace platform {
 
 struct UpdateDownloadInfo;
+class SearchEngine;
 
 // Real Windows implementation of the core::Platform seam. All async completions are posted
 // through the dispatcher supplied by the window host, so the UI code only ever runs on the
@@ -39,6 +40,11 @@ public:
                                                     bool show_hidden,
                                                     std::function<void(core::EnumResult)> done) override;
     void cancel_enum(const std::shared_ptr<core::CancelToken>& token) override;
+    std::shared_ptr<core::CancelToken> request_search(const std::wstring& folder, const std::wstring& query,
+                                                      bool show_hidden, uint64_t generation,
+                                                      std::function<void(core::SearchResult)> done) override;
+    void cancel_search(const std::shared_ptr<core::CancelToken>& token) override;
+    void invalidate_search_cache(const std::wstring& path) override;
     void request_drives(std::function<void(std::vector<core::DriveInfo>)> done) override;
 
     std::shared_ptr<core::CancelToken> request_thumb(const std::wstring& path, int px,
@@ -47,6 +53,7 @@ public:
 
     std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) override;
     bool dir_exists(const std::wstring& path) const override;
+    bool file_exists(const std::wstring& path) const override;
 
     core::OpResult create_folder(const std::wstring& dir, const std::wstring& name) override;
     core::OpResult create_text_file(const std::wstring& dir, const std::wstring& name) override;
@@ -109,6 +116,7 @@ public:
 
 private:
     struct Shared;
+    std::shared_ptr<SearchEngine> search_;
     std::wstring settings_path() const;
     std::wstring exe_path() const;
 

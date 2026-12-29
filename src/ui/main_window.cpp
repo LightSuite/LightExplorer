@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include <oleacc.h>
 #include <windowsx.h>
 
 #include "app_version.h"
@@ -29,6 +30,8 @@ constexpr UINT_PTR kLightLinkTimerId = 3;
 constexpr UINT kLightLinkIntervalMs = 1000;  // LightLink publish tick (dirty-checked + 2 s heartbeat)
 constexpr UINT_PTR kCoalesceInvalidateTimerId = 4;
 constexpr UINT kCoalesceInvalidateMs = 15;  // batch async icon/thumbnail completions into one frame
+constexpr UINT_PTR kCaretTimerId = 6;
+constexpr UINT kCaretTimerMs = 50;           // centralized blink tick for all text edits
 
 bool system_animations_enabled()
 {
@@ -92,17 +95,233 @@ bool point_in_client_border(HWND hwnd, int x, int y, int border, LRESULT& hit)
     return false;
 }
 
+// Minimal MSAA provider for the custom-drawn menu/settings focus target. Screen readers query
+// Name/Role/State/Description on the single focused child; toggles map to checked / not checked.
+class AccessibleTarget final : public IAccessible {
+public:
+    using Provider = std::function<ui::ExplorerApp::AccessibleItem()>;
+    explicit AccessibleTarget(Provider provider) : provider_(std::move(provider)) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+    {
+        if (!ppv)
+            return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDispatch || riid == IID_IAccessible) {
+            *ppv = static_cast<IAccessible*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG refs = --refs_;
+        if (refs == 0)
+            delete this;
+        return refs;
+    }
+    HRESULT STDMETHODCALLTYPE GetTypeInfoCount(UINT* pctinfo) override
+    {
+        if (pctinfo)
+            *pctinfo = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetTypeInfo(UINT, LCID, ITypeInfo**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetIDsOfNames(REFIID, LPOLESTR*, UINT, LCID, DISPID*) override
+    {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(DISPID, REFIID, LCID, WORD, DISPPARAMS*, VARIANT*, EXCEPINFO*,
+                                     UINT*) override
+    {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE get_accParent(IDispatch** ppdispParent) override
+    {
+        if (ppdispParent)
+            *ppdispParent = nullptr;
+        return S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE get_accChildCount(long* pcountChildren) override
+    {
+        if (pcountChildren)
+            *pcountChildren = item().active ? 1 : 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_accChild(VARIANT, IDispatch** ppdispChild) override
+    {
+        if (ppdispChild)
+            *ppdispChild = nullptr;
+        return S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE get_accName(VARIANT varChild, BSTR* pszName) override
+    {
+        if (!pszName)
+            return E_POINTER;
+        const auto it = item();
+        if (child(varChild) == CHILDID_SELF)
+            *pszName = SysAllocString(it.name.empty() ? L"LightExplorer" : it.name.c_str());
+        else if (it.active)
+            *pszName = SysAllocString(it.name.c_str());
+        else
+            *pszName = nullptr;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_accValue(VARIANT, BSTR* pszValue) override
+    {
+        if (pszValue)
+            *pszValue = nullptr;
+        return S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE get_accDescription(VARIANT varChild, BSTR* pszDescription) override
+    {
+        if (!pszDescription)
+            return E_POINTER;
+        *pszDescription = nullptr;
+        const auto it = item();
+        if (child(varChild) != CHILDID_SELF && it.active && it.checkable)
+            *pszDescription = SysAllocString(it.checked ? L"Checked" : L"Not checked");
+        return *pszDescription ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE get_accRole(VARIANT varChild, VARIANT* pvarRole) override
+    {
+        if (!pvarRole)
+            return E_POINTER;
+        VariantInit(pvarRole);
+        pvarRole->vt = VT_I4;
+        const auto it = item();
+        if (child(varChild) == CHILDID_SELF)
+            pvarRole->lVal = it.menu ? ROLE_SYSTEM_MENUPOPUP : ROLE_SYSTEM_DIALOG;
+        else if (it.radio)
+            pvarRole->lVal = ROLE_SYSTEM_RADIOBUTTON;
+        else if (it.menu)
+            pvarRole->lVal = ROLE_SYSTEM_MENUITEM;
+        else
+            pvarRole->lVal = ROLE_SYSTEM_PUSHBUTTON;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_accState(VARIANT varChild, VARIANT* pvarState) override
+    {
+        if (!pvarState)
+            return E_POINTER;
+        VariantInit(pvarState);
+        pvarState->vt = VT_I4;
+        const auto it = item();
+        long state = 0;
+        if (child(varChild) == CHILDID_SELF) {
+            if (it.active)
+                state |= STATE_SYSTEM_FOCUSABLE;
+        } else if (it.active) {
+            state |= STATE_SYSTEM_FOCUSABLE | STATE_SYSTEM_FOCUSED;
+            if (!it.enabled)
+                state |= STATE_SYSTEM_UNAVAILABLE;
+            if (it.checkable && it.checked)
+                state |= STATE_SYSTEM_CHECKED;
+        }
+        pvarState->lVal = state;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_accHelp(VARIANT, BSTR* pszHelp) override
+    {
+        if (pszHelp)
+            *pszHelp = nullptr;
+        return S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE get_accHelpTopic(BSTR*, VARIANT, long*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE get_accKeyboardShortcut(VARIANT, BSTR* pszKeyboardShortcut) override
+    {
+        if (pszKeyboardShortcut)
+            *pszKeyboardShortcut = nullptr;
+        return S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE get_accFocus(VARIANT* pvarChild) override
+    {
+        if (!pvarChild)
+            return E_POINTER;
+        VariantInit(pvarChild);
+        pvarChild->vt = VT_I4;
+        pvarChild->lVal = item().active ? 1 : CHILDID_SELF;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_accSelection(VARIANT* pvarChildren) override
+    {
+        if (pvarChildren)
+            VariantInit(pvarChildren);
+        return S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE get_accDefaultAction(VARIANT varChild, BSTR* pszDefaultAction) override
+    {
+        if (!pszDefaultAction)
+            return E_POINTER;
+        *pszDefaultAction = nullptr;
+        const auto it = item();
+        if (child(varChild) != CHILDID_SELF && it.active) {
+            if (it.menu && !it.checkable)
+                *pszDefaultAction = nullptr;  // submenus/action rows have no toggle default action
+            else
+                *pszDefaultAction = SysAllocString(it.menu ? L"Toggle" : L"Press");
+        }
+        return *pszDefaultAction ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE accSelect(long, VARIANT) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE accLocation(long* pxLeft, long* pyTop, long* pcxWidth, long* pcyHeight,
+                                          VARIANT) override
+    {
+        if (pxLeft) *pxLeft = 0;
+        if (pyTop) *pyTop = 0;
+        if (pcxWidth) *pcxWidth = 0;
+        if (pcyHeight) *pcyHeight = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE accNavigate(long, VARIANT, VARIANT* pvarEndUpAt) override
+    {
+        if (pvarEndUpAt)
+            VariantInit(pvarEndUpAt);
+        return S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE accHitTest(long, long, VARIANT* pvarChild) override
+    {
+        if (pvarChild) {
+            VariantInit(pvarChild);
+            pvarChild->vt = VT_I4;
+            pvarChild->lVal = item().active ? 1 : CHILDID_SELF;
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE accDoDefaultAction(VARIANT) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE put_accName(VARIANT, BSTR) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE put_accValue(VARIANT, BSTR) override { return E_NOTIMPL; }
+
+private:
+    static long child(const VARIANT& v)
+    {
+        return (v.vt == VT_I4) ? v.lVal : CHILDID_SELF;
+    }
+    ui::ExplorerApp::AccessibleItem item() const { return provider_ ? provider_() : ui::ExplorerApp::AccessibleItem{}; }
+
+    Provider provider_;
+    LONG refs_ = 1;
+};
+
 }  // namespace
 
 MainWindow::MainWindow(HINSTANCE instance, bool dev, std::wstring start_path, int picker_mode,
-                       std::wstring picker_out)
+                       std::wstring picker_out, core::PickerRequest picker_request,
+                       bool has_picker_request)
     : instance_(instance), dev_(dev), start_path_(std::move(start_path)), picker_mode_(picker_mode),
-      picker_out_(std::move(picker_out))
+      picker_out_(std::move(picker_out)), picker_request_(std::move(picker_request)),
+      has_picker_request_(has_picker_request)
 {
 }
 
 MainWindow::~MainWindow()
 {
+    if (accessible_) {
+        accessible_->Release();
+        accessible_ = nullptr;
+    }
     if (app_ && !shutdown_done_)
         app_->shutdown();
     app_.reset();
@@ -123,7 +342,10 @@ bool MainWindow::create()
                                                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
-    wc.lpszClassName = id.window_class;
+    if (picker_mode_ != 0 || has_picker_request_)
+        wc.lpszClassName = dev_ ? L"LightExplorerPickerDevWindow" : L"LightExplorerPickerWindow";
+    else
+        wc.lpszClassName = id.window_class;
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
         return false;
 
@@ -131,11 +353,23 @@ bool MainWindow::create()
     // behavior; WM_NCCALCSIZE still returns the full window rect as client area.
     const DWORD style = WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
     channel_ = std::make_shared<std::atomic<HWND>>(nullptr);
-    hwnd_ = CreateWindowExW(0, id.window_class, id.window_title, style, 0, 0, 1220, 780, nullptr, nullptr,
-                            instance_, this);
+    const bool picker = picker_mode_ != 0 || has_picker_request_;
+    const std::wstring picker_title = has_picker_request_ && !picker_request_.title.empty()
+                                          ? picker_request_.title
+                                          : core::picker_default_title(has_picker_request_ ? picker_request_.mode : picker_mode_);
+    const std::wstring window_title = picker ? picker_title : std::wstring(id.window_title);
+    hwnd_ = CreateWindowExW(picker ? WS_EX_TOOLWINDOW : 0, wc.lpszClassName, window_title.c_str(), style,
+                            0, 0, picker ? MulDiv(ui::metrics::kPickerW, 96, 96) : 1220,
+                            picker ? 600 : 780, nullptr, nullptr, instance_, this);
     if (!hwnd_)
         return false;
     channel_->store(hwnd_);
+    if (picker && has_picker_request_ && !picker_request_.owner.empty()) {
+        const unsigned long long value = _wcstoui64(picker_request_.owner.c_str(), nullptr, 10);
+        owner_hwnd_ = reinterpret_cast<HWND>(static_cast<ULONG_PTR>(value));
+        if (owner_hwnd_ && !IsWindow(owner_hwnd_))
+            owner_hwnd_ = nullptr;
+    }
 
     // Worker threads only touch the shared channel (never MainWindow), so a late completion
     // after shutdown is simply dropped.
@@ -159,15 +393,21 @@ bool MainWindow::create()
     }
 
     icons_ = platform::create_shell_icon_provider(dispatch);
-    monitor_dpi_ = static_cast<int>(GetDpiForWindow(hwnd_));
+    // Compact picker centers on the owning window's monitor; the main window uses itself.
+    HWND anchor_hwnd = (picker && owner_hwnd_ && IsWindow(owner_hwnd_)) ? owner_hwnd_ : hwnd_;
+    monitor_dpi_ = static_cast<int>(GetDpiForWindow(anchor_hwnd));
+    if (monitor_dpi_ <= 0)
+        monitor_dpi_ = static_cast<int>(GetDpiForWindow(hwnd_));
     if (monitor_dpi_ <= 0)
         monitor_dpi_ = 96;
     HMONITOR mon = nullptr;
     RECT work{};
-    work_area_for_window(hwnd_, mon, work);
+    work_area_for_window(anchor_hwnd, mon, work);
     monitor_ = mon;
     monitor_work_ = work;
-    dpi_ = core::resolve_ui_dpi(monitor_dpi_, work.right - work.left, work.bottom - work.top, 1220, 780);
+    dpi_ = picker ? core::resolve_ui_dpi(monitor_dpi_, work.right - work.left, work.bottom - work.top,
+                                         ui::metrics::kPickerW, ui::metrics::kPickerH)
+                  : core::resolve_ui_dpi(monitor_dpi_, work.right - work.left, work.bottom - work.top, 1220, 780);
 
     app_ = std::make_unique<ui::ExplorerApp>(*platform_, icons_.get());
     app_->set_dpi(dpi_);
@@ -182,6 +422,7 @@ bool MainWindow::create()
         if (hwnd_)
             InvalidateRect(hwnd_, nullptr, FALSE);
         sync_animation_timer();
+        sync_caret_timer();
     });
     app_->set_async_invalidate_callback([this]() {
         if (!hwnd_ || closing_)
@@ -223,11 +464,20 @@ bool MainWindow::create()
 
     // Read the saved window placement before the app falls back to defaults.
     const core::Settings saved = platform_->load_settings();
-    app_->initialize();
-    if (picker_mode_ != 0)
+    app_->initialize(picker_mode_ == 0);
+    if (has_picker_request_)
+        app_->set_picker_request(picker_request_);
+    else if (picker_mode_ != 0)
         app_->set_picker_mode(picker_mode_, picker_out_);
-    if (!start_path_.empty())
+    if (!picker && !start_path_.empty())
         app_->navigate(start_path_);
+    if (picker) {
+        const int pw = std::min(MulDiv(ui::metrics::kPickerW, dpi_, 96),
+                                std::max(MulDiv(320, dpi_, 96), static_cast<int>(monitor_work_.right - monitor_work_.left)));
+        const int ph = std::min(MulDiv(ui::metrics::kPickerH, dpi_, 96),
+                                std::max(MulDiv(240, dpi_, 96), static_cast<int>(monitor_work_.bottom - monitor_work_.top)));
+        app_->set_size(pw, ph);
+    }
     apply_theme();
 
     int w = saved.window_w > 0 ? saved.window_w : MulDiv(1220, dpi_, 96);
@@ -238,7 +488,16 @@ bool MainWindow::create()
     int y = saved.window_y;
     const int work_w = work.right > work.left ? work.right - work.left : GetSystemMetrics(SM_CXSCREEN);
     const int work_h = work.bottom > work.top ? work.bottom - work.top : GetSystemMetrics(SM_CYSCREEN);
-    if (x < -10000 || y < -10000 || x > 30000 || y > 30000 || (saved.window_x < 0)) {
+    const bool maximize_picker = saved.maximized;
+    if (picker) {
+        const RECT wa = work.right > work.left ? work : RECT{ 0, 0, work_w, work_h };
+        w = std::clamp(MulDiv(ui::metrics::kPickerW, dpi_, 96), MulDiv(560, dpi_, 96),
+                       std::max(MulDiv(560, dpi_, 96), static_cast<int>(wa.right - wa.left)));
+        h = std::clamp(MulDiv(ui::metrics::kPickerH, dpi_, 96), MulDiv(440, dpi_, 96),
+                       std::max(MulDiv(440, dpi_, 96), static_cast<int>(wa.bottom - wa.top)));
+        x = wa.left + std::max(0, (static_cast<int>(wa.right - wa.left) - w) / 2);
+        y = wa.top + std::max(0, (static_cast<int>(wa.bottom - wa.top) - h) / 2);
+    } else if (x < -10000 || y < -10000 || x > 30000 || y > 30000 || (saved.window_x < 0)) {
         const RECT wa = work.right > work.left ? work : RECT{ 0, 0, work_w, work_h };
         x = wa.left + std::max(0, (static_cast<int>(wa.right - wa.left) - w) / 2);
         y = wa.top + std::max(0, (static_cast<int>(wa.bottom - wa.top) - h) / 2);
@@ -250,6 +509,7 @@ bool MainWindow::create()
             y = std::max(0, work_h - h);
     }
     SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    (void)maximize_picker;
     // Cold start: keep the window out of DWM composition until ShowWindow and
     // UpdateWindow have synchronously painted the first theme frame, then
     // reveal the already-rendered window (no empty frame/background flash).
@@ -263,16 +523,41 @@ bool MainWindow::create()
     }
     const bool cloaked = apply_window_cloak(hwnd_, true);
     InvalidateRect(hwnd_, nullptr, FALSE);
-    ShowWindow(hwnd_, saved.maximized ? SW_MAXIMIZE : SW_SHOWNORMAL);
+    ShowWindow(hwnd_, (!picker && maximize_picker) ? SW_MAXIMIZE : SW_SHOWNORMAL);
     UpdateWindow(hwnd_);
     if (cloaked)
         apply_window_cloak(hwnd_, false);
+    if (picker) {
+        if (owner_hwnd_ && IsWindow(owner_hwnd_)) {
+            SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner_hwnd_));
+            // Never synchronously EnableWindow() another process's owner here: when the picker
+            // is launched by the global file-dialog hook, the owner's UI thread is blocked inside
+            // Show()/run_bridge waiting for us, so a cross-process EnableWindow deadlocks both
+            // sides. The hook keeps the owner modal and re-enables it on return.
+            DWORD owner_pid = 0;
+            GetWindowThreadProcessId(owner_hwnd_, &owner_pid);
+            if (owner_pid == GetCurrentProcessId() && IsWindowEnabled(owner_hwnd_)) {
+                EnableWindow(owner_hwnd_, FALSE);
+                owner_disabled_ = true;
+            }
+        }
+        SetForegroundWindow(hwnd_);
+        if (has_picker_request_ && !picker_request_.ready_path.empty() && !picker_ready_written_) {
+            core::write_picker_text_file(picker_request_.ready_path, L"\uFEFFREADY\r\n");
+            picker_ready_written_ = true;
+        }
+        // DEV-only controlled test hook: auto-answer the picker without UI interaction.
+        if (dev_ && has_picker_request_ && !picker_request_.auto_result.empty() && app_)
+            app_->picker_auto_finish(picker_request_.auto_result);
+    }
     if (animate_open) {
         open_fade_start_ = GetTickCount64();
         open_timer_ = SetTimer(hwnd_, kOpenFadeTimerId, kCloseFadeFrameMs, nullptr);
     }
-    app_->lightlink_tick();
-    SetTimer(hwnd_, kLightLinkTimerId, kLightLinkIntervalMs, nullptr);
+    if (!picker) {
+        app_->lightlink_tick();
+        SetTimer(hwnd_, kLightLinkTimerId, kLightLinkIntervalMs, nullptr);
+    }
     return true;
 }
 
@@ -292,6 +577,39 @@ void MainWindow::apply_theme()
         apply_window_theme(hwnd_, app_->theme());
 }
 
+void MainWindow::sync_accessible(bool force)
+{
+    if (!hwnd_ || !app_)
+        return;
+    const ui::ExplorerApp::AccessibleItem it = app_->accessible_item();
+    std::wstring key;
+    if (it.active) {
+        key = it.name;
+        key += it.menu ? L"|m" : L"|s";
+        key += it.enabled ? L"|e" : L"|d";
+        if (it.checkable)
+            key += it.checked ? L"|c" : L"|u";
+        if (it.radio)
+            key += L"|r";
+    }
+    if (!force && key == accessible_key_)
+        return;
+    const bool had = !accessible_key_.empty();
+    const bool had_state = had && key.size() >= 2 && accessible_key_.substr(0, key.size()) == key;
+    const std::wstring old = accessible_key_;
+    accessible_key_ = key;
+    if (!it.active)
+        return;
+    const bool same_name = !had_state && old.size() > 2 &&
+                           old.substr(0, old.find(L'|')) == it.name;
+    if (same_name)
+        NotifyWinEvent(EVENT_OBJECT_STATECHANGE, hwnd_, OBJID_CLIENT, 1);
+    else
+        NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd_, OBJID_CLIENT, 1);
+    if (it.checkable)
+        NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, hwnd_, OBJID_CLIENT, 1);
+}
+
 void MainWindow::sync_animation_timer()
 {
     if (!hwnd_ || !app_)
@@ -302,6 +620,19 @@ void MainWindow::sync_animation_timer()
     } else if (animation_timer_) {
         KillTimer(hwnd_, kAnimationTimerId);
         animation_timer_ = 0;
+    }
+}
+
+void MainWindow::sync_caret_timer()
+{
+    if (!hwnd_ || !app_)
+        return;
+    if (app_->caret_blinking()) {
+        if (!caret_timer_)
+            caret_timer_ = SetTimer(hwnd_, kCaretTimerId, kCaretTimerMs, nullptr);
+    } else if (caret_timer_) {
+        KillTimer(hwnd_, kCaretTimerId);
+        caret_timer_ = 0;
     }
 }
 
@@ -459,6 +790,16 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         return TRUE;
     case WM_ERASEBKGND:
         return 1;
+    case WM_GETOBJECT:
+        if (static_cast<LONG>(lparam) == OBJID_CLIENT) {
+            if (!accessible_) {
+                accessible_ = new AccessibleTarget([this]() {
+                    return app_ ? app_->accessible_item() : ui::ExplorerApp::AccessibleItem{};
+                });
+            }
+            return LresultFromObject(IID_IAccessible, wparam, accessible_);
+        }
+        break;
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
         HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
@@ -555,6 +896,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (wparam == kAnimationTimerId) {
             if (app_)
                 app_->animation_tick();
+            sync_accessible();
             if (!app_ || !app_->menu_animating()) {
                 KillTimer(hwnd_, kAnimationTimerId);
                 animation_timer_ = 0;
@@ -564,6 +906,15 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (wparam == kLightLinkTimerId) {
             if (app_)
                 app_->lightlink_tick();
+            return 0;
+        }
+        if (wparam == kCaretTimerId) {
+            if (app_ && app_->caret_blinking())
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            else {
+                KillTimer(hwnd_, kCaretTimerId);
+                caret_timer_ = 0;
+            }
             return 0;
         }
         if (wparam == kCoalesceInvalidateTimerId) {
@@ -633,12 +984,14 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         }
         if (app_)
             app_->mouse_move(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+        sync_accessible();
         return 0;
     }
     case WM_MOUSELEAVE:
         mouse_tracking_ = false;
         if (app_)
             app_->mouse_leave();
+        sync_accessible();
         return 0;
     case WM_LBUTTONDOWN: {
         SetFocus(hwnd_);
@@ -650,6 +1003,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             if (app_->take_close_request())
                 PostMessageW(hwnd_, WM_CLOSE, 0, 0);
         }
+        sync_accessible();
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
@@ -659,6 +1013,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             if (app_->take_close_request())
                 PostMessageW(hwnd_, WM_CLOSE, 0, 0);
         }
+        sync_accessible();
         return 0;
     }
     case WM_LBUTTONUP:
@@ -666,6 +1021,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             app_->mouse_up(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
         if (GetCapture() == hwnd_)
             ReleaseCapture();
+        sync_accessible();
         return 0;
     case WM_CAPTURECHANGED:
         if (app_)
@@ -679,12 +1035,14 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             if (app_->mouse_captured())
                 SetCapture(hwnd_);
         }
+        sync_accessible();
         return 0;
     case WM_RBUTTONUP:
         if (app_)
             app_->mouse_up(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), true);
         if (GetCapture() == hwnd_)
             ReleaseCapture();
+        sync_accessible();
         return 0;
     case WM_MOUSEWHEEL: {
         if (app_) {
@@ -693,6 +1051,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             app_->mouse_move(pt.x, pt.y);
             app_->mouse_wheel(GET_WHEEL_DELTA_WPARAM(wparam), (LOWORD(wparam) & MK_SHIFT) != 0);
         }
+        sync_accessible();
         return 0;
     }
     case WM_KEYDOWN:
@@ -704,9 +1063,11 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             if (app_->key_down(static_cast<int>(wparam), ctrl, shift, alt)) {
                 if (app_->take_close_request())
                     PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+                sync_accessible();
                 return 0;
             }
         }
+        sync_accessible();
         break;
     }
     case WM_CHAR:
@@ -735,6 +1096,10 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_CLOSE:
         if (closing_)
             return 0;
+        // Closing a picker via the caption X counts as Cancel (writes the cancel result before
+        // exit, so the hook never mistakes it for a crash and falls back to the native dialog).
+        if ((picker_mode_ != 0 || has_picker_request_) && app_ && !app_->picker_result_written())
+            app_->picker_cancel();
         if (open_timer_) {
             KillTimer(hwnd_, kOpenFadeTimerId);
             open_timer_ = 0;
@@ -761,6 +1126,10 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     case WM_DESTROY:
         destroyed_ = true;
+        if (owner_disabled_ && owner_hwnd_ && IsWindow(owner_hwnd_)) {
+            EnableWindow(owner_hwnd_, TRUE);
+            owner_disabled_ = false;
+        }
         if (animation_timer_) {
             KillTimer(hwnd_, kAnimationTimerId);
             animation_timer_ = 0;
@@ -776,6 +1145,10 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (coalesce_timer_) {
             KillTimer(hwnd_, kCoalesceInvalidateTimerId);
             coalesce_timer_ = 0;
+        }
+        if (caret_timer_) {
+            KillTimer(hwnd_, kCaretTimerId);
+            caret_timer_ = 0;
         }
         KillTimer(hwnd_, kLightLinkTimerId);
         if (channel_)

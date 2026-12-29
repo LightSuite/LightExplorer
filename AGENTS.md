@@ -90,11 +90,11 @@ verbatim for this repo. Summary of non-negotiables:
 - Micro benchmark (DEV-only): `python scripts\bench_fixtures.py`
   (synthetic tree under `build\qa\bench\fixtures`), then
   `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bench.ps1 [-Focus]
-  [-FixturesDir F:\LightExplorerBench\<tree>] [-Runs N]` -> `build\LightExplorerBench.exe`
+  [-FixturesDir <HDD>:\LightExplorerBench\<tree>] [-Runs N]` -> `build\LightExplorerBench.exe`
   prints per-scenario p50/p95 + counters (items, first items/content ready, paints, icon/thumb
   requests, UI stalls, bytes) using the real platform workers; never user folders/settings.
   Optional process-level DEV open/close/reopen timing backs up/restores DEV settings and skips
-  if another DEV window exists; HDD runs use a fresh safe `F:\LightExplorerBench\<tree>`.
+  if another DEV window exists; HDD runs use a fresh safe `<HDD>:\LightExplorerBench\<tree>`.
 - `scripts\release-local.ps1` builds/tests once and packages `dist\LightExplorer-v<ver>-win64.zip`,
   `-win64-setup.exe` and `.sha256`. Installing/relaunching is left to the parent delivery flow.
 

@@ -237,6 +237,76 @@ void FakePlatform::cancel_enum(const std::shared_ptr<core::CancelToken>& token)
         token->cancelled.store(true);
 }
 
+std::shared_ptr<core::CancelToken> FakePlatform::request_search(const std::wstring& folder,
+                                                                const std::wstring& query,
+                                                                bool show_hidden, uint64_t generation,
+                                                                std::function<void(core::SearchResult)> done)
+{
+    auto token = std::make_shared<core::CancelToken>();
+    search_requests++;
+    search_queries.push_back(query);
+    core::SearchResult result;
+    result.generation = generation;
+    result.folder = folder;
+    result.query = query;
+    result.cache_hit = true;
+    // In-memory recursive walk over the fake folder tree (skips hidden unless enabled).
+    std::vector<std::pair<std::wstring, size_t>> pending;
+    std::vector<std::wstring> dirs{ folder };
+    auto table_it = tables_.find(key(folder));
+    if (table_it == tables_.end()) {
+        result.done = true;
+        if (done) done(std::move(result));
+        return token;
+    }
+    std::vector<const std::vector<core::FileEntry>*> stack{ &table_it->second };
+    (void)pending;
+    (void)dirs;
+    std::vector<std::wstring> dir_paths{ folder };
+    while (!stack.empty() && !token->cancelled.load()) {
+        const auto* list = stack.back();
+        const std::wstring base = dir_paths.back();
+        stack.pop_back();
+        dir_paths.pop_back();
+        for (const auto& e : *list) {
+            if (!show_hidden && e.is_hidden)
+                continue;
+            if (core::matches_filter(e, query, false))
+                result.entries.push_back(e);
+            if (e.is_dir) {
+                const auto it = tables_.find(key(e.path));
+                if (it != tables_.end()) {
+                    stack.push_back(&it->second);
+                    dir_paths.push_back(e.path);
+                }
+            }
+        }
+        (void)base;
+    }
+    if (token->cancelled.load()) {
+        result.cancelled = true;
+        result.entries.clear();
+        result.done = true;
+    } else {
+        result.done = true;
+    }
+    result.indexed_entries = result.entries.size();
+    if (!result.cancelled && done)
+        done(std::move(result));
+    return token;
+}
+
+void FakePlatform::cancel_search(const std::shared_ptr<core::CancelToken>& token)
+{
+    if (token) {
+        if (!token->cancelled.load())
+            search_cancels++;
+        token->cancelled.store(true);
+    }
+}
+
+void FakePlatform::invalidate_search_cache(const std::wstring&) {}
+
 void FakePlatform::request_drives(std::function<void(std::vector<core::DriveInfo>)> done)
 {
     const std::vector<core::DriveInfo> snapshot = drives_;
@@ -483,6 +553,20 @@ std::wstring FakePlatform::load_text_preview(const std::wstring& path, size_t ma
 bool FakePlatform::dir_exists(const std::wstring& path) const
 {
     return tables_.find(key(path)) != tables_.end();
+}
+
+bool FakePlatform::file_exists(const std::wstring& path) const
+{
+    const std::wstring norm = core::normalize_path_lexical(path);
+    const std::wstring parent = core::parent_path(norm);
+    const auto it = tables_.find(key(parent));
+    if (it == tables_.end())
+        return false;
+    const std::wstring name = core::file_name(norm);
+    for (const auto& entry : it->second)
+        if (!entry.is_dir && core::iequals(entry.name, name))
+            return true;
+    return false;
 }
 
 const std::vector<core::FileEntry>* FakePlatform::table(const std::wstring& dir) const

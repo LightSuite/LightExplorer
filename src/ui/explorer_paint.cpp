@@ -165,6 +165,7 @@ void ExplorerApp::draw_thumb_or_icon(Canvas& c, const core::FileEntry& e, const 
     const bool file_thumb =
         allow_thumb && !e.is_dir && (e.is_image || core::is_audio_file(e.name));
     if (dir_preview || file_thumb) {
+        const std::wstring key = core::thumb_cache_key(e.path, e.mtime, icon_px);
         if (const core::ThumbResult* th = thumb_for(e, icon_px)) {
             const int tw = std::min(th->w, bw);
             const int thh = std::min(th->h, bh);
@@ -179,6 +180,11 @@ void ExplorerApp::draw_thumb_or_icon(Canvas& c, const core::FileEntry& e, const 
                 return;
             }
         }
+        // Audio/image thumbnails: while the async thumbnail is still loading do not draw the
+        // generic blue music/photo icon first (it blinked before album art/photo arrived).
+        // Only fall back to the generic icon once the thumbnail resolved as unavailable.
+        if (file_thumb && thumb_cache_.count(key) == 0)
+            return;
     }
     const int ix = box.left + (bw - icon_px) / 2;
     const int iy = box.top + (bh - icon_px) / 2;
@@ -204,25 +210,33 @@ void ExplorerApp::paint(Canvas& c)
     c.fill_rect(0, S(kTabStripH), client_w_, S(kTabStripH + kNavRowH), theme_.chrome);
     c.fill_rect(0, S(kTabStripH + kNavRowH), client_w_, S(kTabStripH + kNavRowH + kNavDividerH),
                 theme_.nav_row_divider);
-    // Re-draw the active tab so it merges seamlessly into the navigation row band.
+    // Redraw the active tab so it merges seamlessly into the navigation row band.
     paint_nav_row(c);
-    c.fill_rect(0, S(kCmdY), client_w_, S(kTopH), theme_.command_bar);
-    c.fill_rect(0, S(kTopH) - std::max(1, S(1)), client_w_, S(kTopH), theme_.cmd_divider);
-    if (picker_mode_ != 0 && !rect_empty(layout_.picker_select)) {
-        const RECT r = layout_.picker_select;
-        c.boxed(r.left, r.top, r.right, r.bottom, S(4), theme_.accent, theme_.accent);
-        c.text(fonts_.body_strong, picker_mode_ == 1 ? L"Select folder" : L"Select files", r,
-               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-               theme_.on_accent);
+    if (picker_mode_ == 0) {
+        c.fill_rect(0, S(kCmdY), client_w_, S(kTopH), theme_.command_bar);
+        c.fill_rect(0, S(kTopH) - std::max(1, S(1)), client_w_, S(kTopH), theme_.cmd_divider);
+        paint_command_bar(c);
+    } else if (!rect_empty(layout_.command_bar)) {
+        c.fill_rect(layout_.command_bar.left, layout_.command_bar.top, layout_.command_bar.right,
+                    layout_.command_bar.bottom, theme_.command_bar);
+        c.fill_rect(layout_.command_bar.left, layout_.command_bar.bottom - std::max(1, S(1)),
+                    layout_.command_bar.right, layout_.command_bar.bottom, theme_.cmd_divider);
+        paint_picker_command_bar(c);
     }
-    paint_command_bar(c);
     paint_nav_pane(c);
     paint_content(c);
-    paint_status(c);
+    if (picker_mode_ == 0)
+        paint_status(c);
+    else
+        paint_picker_footer(c);
     paint_rename_overlay(c);
     paint_menus(c);
-    paint_columns_dialog(c);
-    paint_settings(c);
+    if (picker_mode_ == 0) {
+        paint_columns_dialog(c);
+        paint_settings(c);
+    } else {
+        paint_picker_overlays(c);
+    }
 }
 
 void ExplorerApp::paint_tab_strip(Canvas& c)
@@ -239,11 +253,20 @@ void ExplorerApp::paint_tab_strip(Canvas& c)
         c.fill_rect(x0, 0, x1, strip_h, col);
     }
 
+    if (picker_mode_ != 0) {
+        const std::wstring title = picker_request_.title.empty() ? core::picker_default_title(picker_mode_)
+                                                                 : picker_request_.title;
+        c.text(fonts_.body_strong, title,
+               RECT{ S(16), 0, layout_.caption_min.left - S(8), strip_h },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+               theme_.dark ? theme_.text : theme_.title_text_active);
+    }
     // Bottom edge of the title band is visible only right of the active tab.
     int active_right = 0;
     if (!layout_.tab_rects.empty() && active_ >= 0 && static_cast<size_t>(active_) < layout_.tab_rects.size())
         active_right = layout_.tab_rects[static_cast<size_t>(active_)].right;
     c.fill_rect(active_right, strip_h - std::max(1, S(1)), client_w_, strip_h, theme_.title_edge);
+    if (picker_mode_ == 0) {
 
     // Active tab fill merges into the nav row (drawn after the nav band so it joins it).
     for (size_t i = 0; i < layout_.tab_rects.size(); ++i) {
@@ -294,6 +317,7 @@ void ExplorerApp::paint_tab_strip(Canvas& c)
                       theme_.title_text_active, theme_.accent, &fonts_);
         }
     }
+    }  // picker_mode_ == 0 tabs
 
     // Caption buttons: 46x32 logical hit/fill rects flush to the window top/right edges
     // (close rightmost); hover fills the full rect, clipped only by the outer top-right
@@ -382,7 +406,8 @@ void ExplorerApp::paint_nav_row(Canvas& c)
     nav_button(Hit::Kind::Forward, layout_.forward, glyph::Forward, !t.forward.empty());
     const bool can_up = !core::parent_path(t.path).empty();
     nav_button(Hit::Kind::Up, layout_.up, glyph::Up, can_up);
-    nav_button(Hit::Kind::Refresh, layout_.refresh, glyph::Refresh, true);
+    if (picker_mode_ == 0)
+        nav_button(Hit::Kind::Refresh, layout_.refresh, glyph::Refresh, true);
 
     draw_field(c, layout_.address, path_edit_active_);
     const RECT addr = layout_.address;
@@ -397,7 +422,8 @@ void ExplorerApp::paint_nav_row(Canvas& c)
             c.text(fonts_.breadcrumb, L"Type a path", RECT{ inner_l, addr.top, text_r, addr.bottom },
                    DT_LEFT | DT_END_ELLIPSIS, theme_.search_placeholder);
             const int caret_x = inner_l;
-            c.fill_rect(caret_x, addr.top + S(7), caret_x + std::max(1, S(1)), addr.bottom - S(9), theme_.text);
+            if (caret_visible())
+                c.fill_rect(caret_x, addr.top + S(7), caret_x + std::max(1, S(1)), addr.bottom - S(9), theme_.text);
         } else {
             const int tw = static_cast<int>(text_measure(fonts_.breadcrumb, shown).cx);
             const int avail = text_r - inner_l;
@@ -411,11 +437,13 @@ void ExplorerApp::paint_nav_row(Canvas& c)
                 c.text(fonts_.breadcrumb, shown, RECT{ inner_l, addr.top, text_r, addr.bottom },
                        DT_LEFT | DT_END_ELLIPSIS, theme_.text);
                 const int caret_x = inner_l + tw + S(1);
-                c.fill_rect(caret_x, addr.top + S(7), caret_x + std::max(1, S(1)), addr.bottom - S(9), theme_.text);
+                if (caret_visible())
+                    c.fill_rect(caret_x, addr.top + S(7), caret_x + std::max(1, S(1)), addr.bottom - S(9), theme_.text);
             } else {
                 c.text(fonts_.breadcrumb, shown, RECT{ inner_l, addr.top, text_r, addr.bottom },
                        DT_RIGHT | DT_END_ELLIPSIS, theme_.text);
-                c.fill_rect(text_r, addr.top + S(7), text_r + std::max(1, S(1)), addr.bottom - S(9), theme_.text);
+                if (caret_visible())
+                    c.fill_rect(text_r, addr.top + S(7), text_r + std::max(1, S(1)), addr.bottom - S(9), theme_.text);
             }
         }
         // Clear "x" right button.
@@ -464,7 +492,7 @@ void ExplorerApp::paint_nav_row(Canvas& c)
         const std::wstring placeholder = L"Search " + folder_title();
         c.text(fonts_.breadcrumb, placeholder, RECT{ text_l, sr.top, text_r, sr.bottom },
                DT_LEFT | DT_END_ELLIPSIS, theme_.search_placeholder);
-        if (search_focus_)
+        if (search_focus_ && caret_visible())
             c.fill_rect(text_l, sr.top + S(7), text_l + std::max(1, S(1)), sr.bottom - S(9), theme_.text);
         const int ms = S(16);
         const int mx = sr.right - S(28);
@@ -476,7 +504,8 @@ void ExplorerApp::paint_nav_row(Canvas& c)
         if (search_focus_) {
             const int tw = static_cast<int>(text_measure(fonts_.breadcrumb, t.search).cx);
             const int caret_x = std::min(text_r - S(1), text_l + tw + S(1));
-            c.fill_rect(caret_x, sr.top + S(7), caret_x + std::max(1, S(1)), sr.bottom - S(9), theme_.text);
+            if (caret_visible())
+                c.fill_rect(caret_x, sr.top + S(7), caret_x + std::max(1, S(1)), sr.bottom - S(9), theme_.text);
         }
         const RECT clr = layout_.search_clear;
         if (hover_.kind == Hit::Kind::SearchClear)
@@ -622,6 +651,218 @@ void ExplorerApp::paint_command_bar(Canvas& c)
     }
 }
 
+void ExplorerApp::paint_picker_command_bar(Canvas& c)
+{
+    if (tabs_.empty() || rect_empty(layout_.picker_organize))
+        return;
+    const int cy = (layout_.picker_organize.top + layout_.picker_organize.bottom) / 2;
+    auto pill = [&](const RECT& r, bool active) {
+        if (active)
+            c.round_fill(r.left, r.top, r.right, r.bottom, S(4), theme_.cmd_hover);
+    };
+    auto menu_open = [&](MenuKind kind) { return !menus_.empty() && menus_[0].kind == kind; };
+
+    // Organize dropdown: label + chevron.
+    {
+        const RECT r = layout_.picker_organize;
+        const bool active = menu_open(MenuKind::PickerOrganize) || hover_.kind == Hit::Kind::PickerOrganize;
+        pill(r, active);
+        const int lx = r.left + S(12);
+        const int tw = static_cast<int>(text_measure(fonts_.cmd, L"Organize").cx);
+        c.text(fonts_.cmd, L"Organize", RECT{ lx, r.top, lx + tw + S(2), r.bottom },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.cmd_text);
+        const int cs = S(12);
+        const int cl = lx + tw + S(4);
+        draw_glyph(c, fonts_.glyph_small, glyph::ChevronDown,
+                   RECT{ cl, cy - cs / 2, cl + cs, cy + cs / 2 }, theme_.cmd_icon);
+    }
+    // New folder: folder glyph + label.
+    {
+        const RECT r = layout_.picker_new_folder;
+        const bool active = hover_.kind == Hit::Kind::PickerNewFolder;
+        pill(r, active);
+        const int isz = S(16);
+        const int ix = r.left + S(10);
+        draw_glyph(c, fonts_.glyph, glyph::Folder, RECT{ ix, cy - isz / 2, ix + isz, cy + isz / 2 },
+                   theme_.cmd_icon);
+        const int lx = ix + isz + S(6);
+        c.text(fonts_.cmd, L"New folder", RECT{ lx, r.top, r.right - S(4), r.bottom },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.cmd_text);
+    }
+    // View/layout dropdown (icon + chevron only, as in the compact dialog).
+    {
+        const RECT r = layout_.picker_view;
+        const bool active = menu_open(MenuKind::View) || hover_.kind == Hit::Kind::PickerView;
+        pill(r, active);
+        const int isz = S(16);
+        const int cs = S(10);
+        const int total = isz + S(2) + cs;
+        const int ix = r.left + (static_cast<int>(r.right - r.left) - total) / 2;
+        draw_glyph(c, fonts_.glyph, glyph::ViewList, RECT{ ix, cy - isz / 2, ix + isz, cy + isz / 2 },
+                   theme_.cmd_icon);
+        const int cl = ix + isz + S(2);
+        draw_glyph(c, fonts_.glyph_small, glyph::ChevronDown,
+                   RECT{ cl, cy - cs / 2, cl + cs, cy + cs / 2 }, theme_.cmd_icon);
+    }
+    // Help "?" button (at the right edge).
+    {
+        const RECT r = layout_.picker_help;
+        const bool active = picker_help_active_ || hover_.kind == Hit::Kind::PickerHelp;
+        if (active)
+            c.round_fill(r.left, r.top, r.right, r.bottom, S(4), theme_.cmd_hover);
+        c.text(fonts_.body_strong, L"?", r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+               theme_.cmd_icon);
+    }
+}
+
+void ExplorerApp::paint_picker_footer(Canvas& c)
+{
+    const RECT f = layout_.picker_footer;
+    if (rect_empty(f))
+        return;
+    c.fill_rect(f.left, f.top, f.right, f.bottom, theme_.dialog_bg);
+    c.fill_rect(f.left, f.top, f.right, f.top + std::max(1, S(1)), theme_.separator);
+
+    // Row 1: label + full-width field (+ file type/filter dropdown for files and save).
+    const std::wstring label_text = picker_mode_ == static_cast<int>(core::PickerMode::PickFolder)
+                                        ? L"Folder:"
+                                        : L"File name:";
+    c.text(fonts_.body, label_text, layout_.picker_label,
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text);
+    draw_field(c, layout_.picker_field, picker_field_focus_);
+    {
+        const RECT r = layout_.picker_field;
+        const int inner_l = r.left + S(10);
+        const int inner_r = r.right - S(10);
+        const std::wstring& shown = picker_field_text_;
+        if (shown.empty()) {
+            if (picker_field_focus_ && caret_visible())
+                c.fill_rect(inner_l, r.top + S(7), inner_l + std::max(1, S(1)), r.bottom - S(7), theme_.text);
+        } else {
+            const int tw = static_cast<int>(text_measure(fonts_.body, shown).cx);
+            const int avail = inner_r - inner_l;
+            if (picker_field_replace_ && picker_field_focus_ && tw > 0) {
+                const int sel_w = std::max(S(4), std::min(tw, avail));
+                c.fill_rect(inner_l - S(2), r.top + S(4), inner_l + sel_w + S(2), r.bottom - S(4),
+                            theme_.edit_selection);
+                c.text(fonts_.body, shown, RECT{ inner_l, r.top, inner_r, r.bottom },
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                       theme_.edit_selection_text);
+            } else if (tw <= avail - S(2)) {
+                c.text(fonts_.body, shown, RECT{ inner_l, r.top, inner_r, r.bottom },
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                       picker_field_focus_ ? theme_.text : theme_.menu_text);
+                if (picker_field_focus_ && caret_visible())
+                    c.fill_rect(inner_l + tw + S(1), r.top + S(7),
+                                inner_l + tw + S(1) + std::max(1, S(1)), r.bottom - S(7), theme_.text);
+            } else {
+                c.text(fonts_.body, shown, RECT{ inner_l, r.top, inner_r, r.bottom },
+                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                       picker_field_focus_ ? theme_.text : theme_.menu_text);
+                if (picker_field_focus_ && caret_visible())
+                    c.fill_rect(inner_r, r.top + S(7), inner_r + std::max(1, S(1)), r.bottom - S(7), theme_.text);
+            }
+        }
+    }
+    if (!rect_empty(layout_.picker_filter) && !picker_request_.filters.empty()) {
+        const int fi = std::clamp(picker_filter_index_, 0,
+                                  static_cast<int>(picker_request_.filters.size()) - 1);
+        const bool menu_open = !menus_.empty() && menus_[0].kind == MenuKind::PickerFilter;
+        draw_field(c, layout_.picker_filter, menu_open);
+        const RECT r = layout_.picker_filter;
+        const int cs = S(12);
+        const int cx_right = r.right - S(14);
+        c.text(fonts_.body, picker_request_.filters[static_cast<size_t>(fi)].name,
+               RECT{ r.left + S(10), r.top, cx_right - cs / 2 - S(4), r.bottom },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
+        const int cy = (r.top + r.bottom) / 2;
+        draw_glyph(c, fonts_.glyph_small, glyph::ChevronDown,
+                   RECT{ cx_right - cs / 2, cy - cs / 2, cx_right + cs / 2, cy + cs / 2 }, theme_.cmd_icon);
+    }
+
+    // Row 2: primary action + Cancel at the bottom right.
+    auto pbutton = [&](const RECT& r, const std::wstring& label, bool primary, Hit::Kind kind) {
+        if (rect_empty(r))
+            return;
+        const bool hot = hover_.kind == kind;
+        const COLORREF fill = primary
+            ? (hot ? theme_.accent_pressed : theme_.accent)
+            : (hot ? theme_.cmd_hover : theme_.dialog_bg);
+        const COLORREF edge = primary ? fill : theme_.dialog_border;
+        c.boxed(r.left, r.top, r.right, r.bottom, S(4), fill, edge);
+        c.text(fonts_.body_strong, label.c_str(), r,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+               primary ? theme_.on_accent : theme_.menu_text);
+    };
+    pbutton(layout_.picker_select, picker_ok_label(), true, Hit::Kind::PickerSelect);
+    pbutton(layout_.picker_cancel, L"Cancel", false, Hit::Kind::PickerCancel);
+}
+
+void ExplorerApp::paint_picker_overlays(Canvas& c)
+{
+    if (picker_help_active_) {
+        const RECT p = layout_.picker_help_rect;
+        if (!rect_empty(p)) {
+            c.round_fill(p.left, p.top, p.right, p.bottom, S(8), theme_.dialog_bg);
+            stroke_rect(c, p, std::max(1, S(1)), theme_.dialog_border);
+            const int l = p.left + S(20);
+            const int r = p.right - S(20);
+            c.text(fonts_.display, L"File picker help", RECT{ l, p.top + S(16), r, p.top + S(44) },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.menu_text);
+            const int line_h = S(24);
+            int y = p.top + S(56);
+            auto line = [&](const wchar_t* s) {
+                c.text(fonts_.body, s, RECT{ l, y, r, y + line_h },
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text);
+                y += line_h;
+            };
+            line(L"Select a file or folder from the list, then choose the action button.");
+            line(L"Type a name or path in the File name / Folder field.");
+            line(L"Organize: cut, copy, paste, rename, delete, select all, refresh.");
+            line(L"New folder creates a folder here; the view button changes layout.");
+            line(L"Double-click a folder to open it; press Esc to cancel.");
+            const RECT b = layout_.picker_help_close;
+            if (!rect_empty(b)) {
+                const bool hot = hover_.kind == Hit::Kind::PickerHelpClose;
+                c.boxed(b.left, b.top, b.right, b.bottom, S(4), hot ? theme_.cmd_hover : theme_.dialog_bg,
+                        theme_.dialog_border);
+                c.text(fonts_.body_strong, L"Close", b,
+                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.menu_text);
+            }
+        }
+    }
+    if (picker_overwrite_active_) {
+        const RECT p = layout_.picker_overwrite_rect;
+        if (!rect_empty(p)) {
+            c.round_fill(p.left, p.top, p.right, p.bottom, S(8), theme_.dialog_bg);
+            stroke_rect(c, p, std::max(1, S(1)), theme_.dialog_border);
+            const int l = p.left + S(20);
+            const int r = p.right - S(20);
+            c.text(fonts_.display, L"Confirm Save As", RECT{ l, p.top + S(16), r, p.top + S(44) },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.menu_text);
+            const std::wstring name = core::file_name(picker_overwrite_path_);
+            c.text(fonts_.body, L"\"" + name + L"\" already exists.", RECT{ l, p.top + S(52), r, p.top + S(76) },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text);
+            c.text(fonts_.body, L"Do you want to replace it?", RECT{ l, p.top + S(76), r, p.top + S(100) },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.text);
+            auto ow_button = [&](const RECT& b, const wchar_t* label, bool primary, Hit::Kind kind) {
+                if (rect_empty(b))
+                    return;
+                const bool hot = hover_.kind == kind;
+                const COLORREF fill = primary ? (hot ? theme_.accent_pressed : theme_.accent)
+                                              : (hot ? theme_.cmd_hover : theme_.dialog_bg);
+                c.boxed(b.left, b.top, b.right, b.bottom, S(4), fill,
+                        primary ? fill : theme_.dialog_border);
+                c.text(fonts_.body_strong, label, b,
+                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                       primary ? theme_.on_accent : theme_.menu_text);
+            };
+            ow_button(layout_.picker_overwrite_yes, L"Yes", true, Hit::Kind::PickerOverwriteYes);
+            ow_button(layout_.picker_overwrite_no, L"No", false, Hit::Kind::PickerOverwriteNo);
+        }
+    }
+}
+
 void ExplorerApp::paint_nav_pane(Canvas& c)
 {
     if (tabs_.empty() || !show_nav_pane_)
@@ -665,11 +906,16 @@ void ExplorerApp::paint_nav_pane(Canvas& c)
         case NavRow::Kind::Quick:
             if (!draw_shell_folder_icon(c, row.icon_path, row.label, base_icon_x, iy, isz, false))
                 draw_quick_access_icon(c, row.folder_kind, base_icon_x, iy, isz);
-            if (!compact) {
+            if (!compact && picker_mode_ == 0) {
                 text_r = pane_r - S(28);
                 draw_icon(c, IconId::PinIcon, pane_r - S(26), cy - S(5), S(11), theme_.nav_pin, theme_.nav_pin,
                           &fonts_);
             }
+            break;
+        case NavRow::Kind::OneDrive:
+            if (!draw_shell_folder_icon(c, row.icon_path, row.label, base_icon_x, iy, isz, false))
+                draw_glyph(c, fonts_.glyph, glyph::Folder,
+                           RECT{ base_icon_x, iy, base_icon_x + isz, iy + isz }, theme_.accent);
             break;
         case NavRow::Kind::Home:
             if (!draw_shell_folder_icon(c, row.icon_path, row.label, base_icon_x, iy, isz, false))
@@ -1127,6 +1373,8 @@ void ExplorerApp::paint_content(Canvas& c)
         std::wstring msg;
         if (t.loading) {
             msg = L"Loading\u2026";
+        } else if (!t.search.empty() && t.search_loading) {
+            msg = L"Searching\u2026";
         } else if (!t.search.empty()) {
             msg = L"No items match your search.";
         } else if (!t.enum_error.empty()) {
@@ -1416,6 +1664,31 @@ void ExplorerApp::paint_status(Canvas& c)
     const RECT s = layout_.status;
     c.fill_rect(s.left, s.top, s.right, s.bottom, theme_.status_bg);
     c.fill_rect(s.left, s.top, s.right, s.top + std::max(1, S(1)), theme_.separator);
+    if (picker_mode_ != 0) {
+        const TabState& t = tab();
+        const std::wstring hint = picker_mode_ == 1
+            ? (core::is_this_pc(t.path) ? L"Open a folder, then select it" : t.path)
+            : (core::selected_count(t.selected) > 0 ? L"Selected items ready" : L"Select one or more files");
+        c.text(fonts_.body, hint, RECT{ s.left + S(16), s.top, layout_.picker_select.left - S(12), s.bottom },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.status_text);
+        auto pbutton = [&](const RECT& r, const wchar_t* label, bool primary, Hit::Kind kind) {
+            if (rect_empty(r))
+                return;
+            const bool hot = hover_.kind == kind;
+            const COLORREF fill = primary
+                ? (hot ? theme_.accent_pressed : theme_.accent)
+                : (hot ? theme_.cmd_hover : theme_.dialog_bg);
+            const COLORREF edge = primary ? fill : theme_.dialog_border;
+            c.boxed(r.left, r.top, r.right, r.bottom, S(4), fill, edge);
+            c.text(fonts_.body_strong, label, r,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                   primary ? theme_.on_accent : theme_.menu_text);
+        };
+        const wchar_t* sel_label = picker_mode_ == 1 ? L"Select folder" : L"Select files";
+        pbutton(layout_.picker_select, sel_label, true, Hit::Kind::PickerSelect);
+        pbutton(layout_.picker_cancel, L"Cancel", false, Hit::Kind::PickerCancel);
+        return;
+    }
     const TabState& t = tab();
     const size_t count = t.arrangement.items.size();
     const size_t sel = core::selected_count(t.selected);
@@ -1469,7 +1742,7 @@ void ExplorerApp::paint_rename_overlay(Canvas& c)
     const int tw = static_cast<int>(text_measure(fonts_.item, rename_text_).cx);
     const int avail = rect_w(tr);
     const int caret_x = tr.left + std::min(std::max(0, tw + S(1)), std::max(0, avail - S(1)));
-    if (rename_text_.empty() || tw <= avail)
+    if ((rename_text_.empty() || tw <= avail) && caret_visible())
         c.fill_rect(caret_x, edit.top + S(5), caret_x + std::max(1, S(1)), edit.bottom - S(5), theme_.text);
 }
 
@@ -1590,8 +1863,10 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, int level)
                 c.fill_circle(cx, cy, r, it.enabled ? theme_.menu_bullet : theme_.menu_disabled);
             } else {
                 const int cs = S(12);
+                const COLORREF check_col =
+                    st.flyout ? accent_col : (it.enabled ? theme_.menu_check : theme_.menu_disabled);
                 draw_icon(c, IconId::CheckMark, cx - cs / 2, cy - cs / 2, cs,
-                          it.enabled ? theme_.menu_check : theme_.menu_disabled, accent_col, &fonts_);
+                          check_col, accent_col, &fonts_);
             }
         }
         if (it.shell_icon_w > 0 && it.shell_icon_h > 0 && !it.shell_icon_bgra.empty()) {
@@ -1704,88 +1979,98 @@ void ExplorerApp::paint_settings(Canvas& c)
     const RECT r = layout_.settings_rect;
     if (rect_empty(r))
         return;
-    // Soft shadow + Win11 dialog surface (same local treatment as the delete dialog).
-    c.round_fill(r.left - S(4), r.top, r.right + S(4), r.bottom + S(8), S(13), theme_.menu_shadow_outer);
-    c.round_fill(r.left - S(2), r.top + S(1), r.right + S(2), r.bottom + S(5), S(11), theme_.menu_shadow_inner);
-    c.boxed(r.left, r.top, r.right, r.bottom, S(kSettingsRadius), theme_.dialog_bg, theme_.dialog_border);
+    // Soft flyout elevation (same tokens as menus) + 1 px hairline dialog surface.
+    c.round_fill(r.left - S(4), r.top - S(1), r.right + S(4), r.bottom + S(5), S(kSettingsRadius + 3),
+                 theme_.menu_shadow_far);
+    c.round_fill(r.left - S(2), r.top, r.right + S(2), r.bottom + S(3), S(kSettingsRadius + 2),
+                 theme_.menu_shadow_outer);
+    c.round_fill(r.left - S(1), r.top + S(1), r.right + S(1), r.bottom + S(2), S(kSettingsRadius + 1),
+                 theme_.menu_shadow_inner);
+    c.boxed(r.left, r.top, r.right, r.bottom, S(kSettingsRadius), theme_.dialog_bg, theme_.menu_border);
 
-    const int l = r.left;
-    const int t = r.top;
+    const int pad = S(kSettingsPad);
+    const RECT title{ r.left + pad, r.top + pad,
+                      rect_empty(layout_.settings_close) ? r.right - pad : layout_.settings_close.left - S(8),
+                      r.top + pad + S(kAppTitleLine) };
+    const int focus_w = std::max(1, S(2));
+    auto focus_ring = [&](const RECT& box) {
+        stroke_rect(c, RECT{ box.left - S(2), box.top - S(2), box.right + S(2), box.bottom + S(2) },
+                    focus_w, theme_.accent);
+    };
 
-    // Header: title + close button.
-    c.text(fonts_.heading, L"Settings",
-           RECT{ l + S(kSettingsPad), t + S(14), layout_.settings_close.left - S(8), t + S(48) },
+    // Header: title 28/36 semibold + dismiss X (32x32).
+    c.text(fonts_.app_title, L"Settings",
+           RECT{ r.left + pad, title.top, layout_.settings_close.left - S(8), title.bottom },
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
     if (!rect_empty(layout_.settings_close)) {
         if (hover_.kind == Hit::Kind::SettingsClose)
             c.round_fill(layout_.settings_close.left, layout_.settings_close.top, layout_.settings_close.right,
                          layout_.settings_close.bottom, S(4), theme_.cmd_hover);
-        draw_glyph(c, fonts_.glyph_small, glyph::Cancel, layout_.settings_close, theme_.menu_text);
+        draw_glyph(c, fonts_.glyph, glyph::Cancel, layout_.settings_close, theme_.menu_text);
     }
 
-    // App identity: folder tile + name/version/tagline.
-    const RECT tile{ l + S(kSettingsPad), t + S(58), l + S(kSettingsPad) + S(40), t + S(58) + S(40) };
-    c.round_fill(tile.left, tile.top, tile.right, tile.bottom, S(8),
-                 blend_color(theme_.accent, theme_.dialog_bg, 0.82));
-    draw_icon(c, IconId::NewFolder, tile.left + S(9), tile.top + S(9), S(22), theme_.accent, theme_.accent,
-              &fonts_);
-    const int text_l = tile.right + S(12);
-    c.text(fonts_.display, L"LightExplorer", RECT{ text_l, t + S(54), r.right - S(kSettingsPad), t + S(76) },
+    // App identity: 40 px tile with a 16 px Fluent folder glyph + name/version/tagline.
+    const RECT tile = layout_.settings_tile;
+    if (!rect_empty(tile)) {
+        c.round_fill(tile.left, tile.top, tile.right, tile.bottom, S(8),
+                     blend_color(theme_.accent, theme_.dialog_bg, 0.84));
+        draw_glyph(c, fonts_.glyph, glyph::Folder, tile, theme_.accent);
+    }
+    c.text(fonts_.app_subtitle, L"LightExplorer", layout_.settings_name,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
-    c.text(fonts_.sub, L"Version " LIGHTEXPLORER_VERSION_WIDE,
-           RECT{ text_l, t + S(78), r.right - S(kSettingsPad), t + S(94) },
+    c.text(fonts_.app_caption, L"Version " LIGHTEXPLORER_VERSION_WIDE, layout_.settings_sub,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
-    c.text(fonts_.sub, L"Native Windows 11 file manager",
-           RECT{ text_l, t + S(94), r.right - S(kSettingsPad), t + S(110) },
+    c.text(fonts_.app_body, L"Native Windows 11 file manager", layout_.settings_tagline,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
 
     // GitHub link (clickable/focusable).
     const RECT link = layout_.settings_link;
-    const bool link_hot = hover_.kind == Hit::Kind::SettingsLink || settings_focus_ == 1;
+    const bool link_focus = settings_focus_ == 1 && settings_focus_visible_;
+    const bool link_hot = hover_.kind == Hit::Kind::SettingsLink || link_focus;
     if (hover_.kind == Hit::Kind::SettingsLink && !rect_empty(link))
         c.round_fill(link.left - S(4), link.top, link.right + S(4), link.bottom, S(4),
                      blend_color(theme_.accent, theme_.dialog_bg, 0.9));
-    c.text(fonts_.body, L"github.com/LightSuite/LightExplorer", link,
-           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.accent);
-    if (link_hot && !rect_empty(link)) {
-        const int tw = static_cast<int>(text_measure(fonts_.body, L"github.com/LightSuite/LightExplorer").cx);
-        c.fill_rect(link.left, link.bottom - S(6), std::min(static_cast<int>(link.right), static_cast<int>(link.left) + tw),
-                    link.bottom - S(5), theme_.accent);
+    if (!rect_empty(link)) {
+        c.text(fonts_.app_body, L"github.com/LightSuite/LightExplorer", link,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.accent);
+        if (link_hot) {
+            const int tw = static_cast<int>(
+                text_measure(fonts_.app_body, L"github.com/LightSuite/LightExplorer").cx);
+            c.fill_rect(link.left, link.bottom - S(4),
+                        std::min(static_cast<int>(link.right), static_cast<int>(link.left) + tw),
+                        link.bottom - S(3), theme_.accent);
+        }
+        if (link_focus)
+            focus_ring(link);
     }
-    if (settings_focus_ == 1 && !rect_empty(link))
-        stroke_rect(c, RECT{ link.left - S(3), link.top - S(1), link.right + S(3), link.bottom + S(1) },
-                    std::max(1, S(1)), theme_.focus_border);
 
-    // Updates card.
+    // Updates card (height already computed from content in layout_settings).
     const RECT card = layout_.settings_card;
     if (rect_empty(card))
         return;
+    const int card_pad = S(kSettingsCardPad);
     c.boxed(card.left, card.top, card.right, card.bottom, S(kSettingsCardRadius), theme_.card,
             theme_.card_border);
-    const int inner_l = card.left + S(kSettingsCardPad);
-    const int inner_r = card.right - S(kSettingsCardPad);
-    c.text(fonts_.body_strong, L"Updates", RECT{ inner_l, card.top + S(12), inner_r, card.top + S(34) },
+    const int inner_l = card.left + card_pad;
+    const int inner_r = card.right - card_pad;
+    c.text(fonts_.app_subtitle, L"Updates",
+           RECT{ inner_l, card.top + card_pad, inner_r, card.top + card_pad + S(kAppSubtitleLine) },
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.menu_text);
-    std::wstring status = update_status_;
-    if (status.empty())
-        status = platform_.is_dev()
-                     ? L"Updates are disabled in DEV sandbox."
-                     : L"Current version v" LIGHTEXPLORER_VERSION_WIDE
-                       L". Check GitHub for the latest release.";
-    const COLORREF status_color =
-        update_state_ == UpdateUiState::Error ? theme_.caption_close_hover : theme_.text_secondary;
-    const auto lines = wrap_text(c, fonts_.body, status, std::max(S(80), inner_r - inner_l), 2);
-    int sy = card.top + S(36);
-    for (const auto& line : lines) {
-        c.text(fonts_.body, line, RECT{ inner_l, sy, inner_r, sy + S(20) },
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, status_color);
-        sy += S(20);
+
+    const RECT sr = layout_.settings_status;
+    if (!rect_empty(sr)) {
+        const COLORREF status_color =
+            update_state_ == UpdateUiState::Error ? theme_.caption_close_hover : theme_.text_secondary;
+        const auto lines = text_wrap_measure(fonts_.app_body, settings_status_text(), rect_w(sr), 2);
+        int sy = sr.top;
+        for (const auto& line : lines) {
+            c.text(fonts_.app_body, line, RECT{ sr.left, sy, sr.right, sy + S(kAppBodyLine) },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, status_color);
+            sy += S(kAppBodyLine);
+        }
     }
-    const bool show_progress = update_state_ == UpdateUiState::Downloading ||
-                               update_state_ == UpdateUiState::Installing ||
-                               update_state_ == UpdateUiState::Installed;
     const RECT track = layout_.settings_progress;
-    if (show_progress && !rect_empty(track)) {
+    if (!rect_empty(track)) {
         c.round_fill(track.left, track.top, track.right, track.bottom, S(3), theme_.drive_track);
         const int pct = update_state_ == UpdateUiState::Downloading ? std::clamp(update_progress_, 0, 100) : 100;
         const int full = static_cast<int>(track.right - track.left);
@@ -1794,16 +2079,15 @@ void ExplorerApp::paint_settings(Canvas& c)
             c.round_fill(track.left, track.top, track.left + std::max(S(6), fill_w), track.bottom, S(3),
                          theme_.accent);
     }
-    const std::wstring note =
-        L"Updates come from GitHub Releases, are verified with SHA-256 and installed per user without "
-        L"administrator rights. LightExplorer restarts after installing. No telemetry; updates are only "
-        L"fetched when you ask.";
-    const auto note_lines = wrap_text(c, fonts_.sub, note, std::max(S(80), inner_r - inner_l), 4);
-    int ny = card.top + S(104);
-    for (const auto& line : note_lines) {
-        c.text(fonts_.sub, line, RECT{ inner_l, ny, inner_r, ny + S(16) },
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
-        ny += S(16);
+    const RECT nr = layout_.settings_note;
+    if (!rect_empty(nr)) {
+        const auto note_lines = text_wrap_measure(fonts_.app_body, settings_note_text(), rect_w(nr), 5);
+        int ny = nr.top;
+        for (const auto& line : note_lines) {
+            c.text(fonts_.app_body, line, RECT{ nr.left, ny, nr.right, ny + S(kAppBodyLine) },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
+            ny += S(kAppBodyLine);
+        }
     }
 
     // One adaptive primary button whose label/state changes with the update state.
@@ -1823,28 +2107,25 @@ void ExplorerApp::paint_settings(Canvas& c)
         if (enabled) {
             const COLORREF fill = hover_.kind == Hit::Kind::SettingsUpdate ? theme_.accent_pressed : theme_.accent;
             c.boxed(btn.left, btn.top, btn.right, btn.bottom, S(4), fill, fill);
-            c.text(fonts_.body_strong, label, btn,
+            c.text(fonts_.app_body_strong, label, btn,
                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.on_accent);
         } else {
-            c.boxed(btn.left, btn.top, btn.right, btn.bottom, S(4), theme_.field_fill, theme_.card_border);
-            c.text(fonts_.body_strong, label, btn,
+            c.boxed(btn.left, btn.top, btn.right, btn.bottom, S(4), theme_.control, theme_.control_border);
+            c.text(fonts_.app_body_strong, label, btn,
                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_disabled);
         }
-        if (settings_focus_ == 0 && enabled) {
-            stroke_rect(c, RECT{ btn.left - S(3), btn.top - S(3), btn.right + S(3), btn.bottom + S(3) },
-                        std::max(1, S(2)), theme_.focus_border);
-        }
+        if (settings_focus_ == 0 && settings_focus_visible_ && enabled)
+            focus_ring(btn);
     }
     if (settings_cancel_visible()) {
         const RECT cb = layout_.settings_cancel;
         if (!rect_empty(cb)) {
-            const COLORREF fill = hover_.kind == Hit::Kind::SettingsCancel ? theme_.cmd_hover : theme_.card;
-            c.boxed(cb.left, cb.top, cb.right, cb.bottom, S(4), fill, theme_.dialog_border);
-            c.text(fonts_.body_strong, L"Cancel", cb,
+            const COLORREF fill = hover_.kind == Hit::Kind::SettingsCancel ? theme_.cmd_hover : theme_.control;
+            c.boxed(cb.left, cb.top, cb.right, cb.bottom, S(4), fill, theme_.control_border);
+            c.text(fonts_.app_body_strong, L"Cancel", cb,
                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
-            if (settings_focus_ == 2)
-                stroke_rect(c, RECT{ cb.left - S(3), cb.top - S(3), cb.right + S(3), cb.bottom + S(3) },
-                            std::max(1, S(2)), theme_.focus_border);
+            if (settings_focus_ == 2 && settings_focus_visible_)
+                focus_ring(cb);
         }
     }
 }

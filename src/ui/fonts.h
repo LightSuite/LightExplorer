@@ -16,6 +16,13 @@ struct Fonts {
     UiFont glyph_large;  // 24 Fluent glyphs
     UiFont glyph_20;     // 20 Fluent glyphs
 
+    // App-surface ramp (UI-STANDARD §1): captions, body, strong body, subtitle, title.
+    UiFont app_caption;      // 12/16 regular
+    UiFont app_body;         // 14/20 regular
+    UiFont app_body_strong;  // 14/20 semibold
+    UiFont app_subtitle;     // 20/28 semibold
+    UiFont app_title;        // 28/36 semibold
+
     // Reference roles.
     UiFont tab;          // 12 semibold: tab titles
     UiFont tab_inactive; // 12 regular: inactive tab titles
@@ -45,6 +52,11 @@ inline Fonts make_fonts(int dpi)
     f.glyph_small = make_icon_font(12, dpi);
     f.glyph_20 = make_icon_font(20, dpi);
     f.glyph_large = make_icon_font(24, dpi);
+    f.app_caption = make_ui_font(12, 400, text_face, dpi);
+    f.app_body = make_ui_font(14, 400, text_face, dpi);
+    f.app_body_strong = make_ui_font(14, 600, text_face, dpi);
+    f.app_subtitle = make_ui_font(20, 600, display_face, dpi);
+    f.app_title = make_ui_font(28, 600, display_face, dpi);
     f.tab = make_ui_font(12, 600, text_face, dpi);
     f.tab_inactive = make_ui_font(12, 400, text_face, dpi);
     f.nav = make_ui_font(12, 400, text_face, dpi);

@@ -103,14 +103,37 @@ constexpr int kOptionCheckboxSize = 20;    // standalone option-group checkbox (
 constexpr int kButtonH = 32;
 constexpr int kButtonPadX = 18;
 
-// Settings overlay (Win11 Fluent card panel; shared by layout_settings and paint_settings).
+// App-surface type ramp line heights (UI-STANDARD §1: caption 12/16, body 14/20, subtitle 20/28, title 28/36).
+constexpr int kAppCaptionLine = 16;
+constexpr int kAppBodyLine = 20;
+constexpr int kAppSubtitleLine = 28;
+constexpr int kAppTitleLine = 36;
+
+// Settings overlay (App-surface profile; shared by layout_settings and paint_settings).
 constexpr int kSettingsW = 560;
-constexpr int kSettingsH = 432;
-constexpr int kSettingsPad = 24;
-constexpr int kSettingsCardTop = 152;
-constexpr int kSettingsCardPad = 16;
-constexpr int kSettingsRadius = 8;
-constexpr int kSettingsCardRadius = 4;
+constexpr int kSettingsPad = 16;      // window margin (UI-STANDARD §2)
+constexpr int kSettingsCardPad = 16;  // card padding
+constexpr int kSettingsCardGap = 12;  // gap between cards/sections
+constexpr int kSettingsRadius = 8;    // dialog corner radius
+constexpr int kSettingsCardRadius = 4; // in-page card radius
+
+// Win11 compact file/folder picker (literal Common Item Dialog layout clone; logical px).
+constexpr int kPickerW = 840;
+constexpr int kPickerH = 600;
+constexpr int kPickerCmdH = 44;       // compact command bar: Organize / New folder / View / Help
+constexpr int kPickerNavRowH = 24;    // dialog navigation pane rows (fit dynamically 24..30)
+constexpr int kPickerNavTop = 6;
+constexpr int kPickerFooterH = 90;    // bottom field row + action button row
+constexpr int kPickerFooterPad = 12;
+constexpr int kPickerFieldH = 32;
+constexpr int kPickerFieldGap = 8;
+constexpr int kPickerLabelGap = 8;
+constexpr int kPickerFilterW = 200;
+constexpr int kPickerHelpW = 36;
+constexpr int kPickerOverwriteW = 420;
+constexpr int kPickerOverwriteH = 168;
+constexpr int kPickerHelpPanelW = 460;
+constexpr int kPickerHelpPanelH = 232;
 
 constexpr int kTileCellW = 250;
 constexpr int kTileH = 52;

@@ -36,6 +36,25 @@ struct ThumbResult {
     bool cancelled = false;
 };
 
+// One asynchronous recursive search batch. The platform enumerates a folder once into an
+// in-memory cached index (reparse points skipped, hidden entries skipped unless enabled), then
+// filters/sorts incrementally on a worker and streams batches; stale queries are cancelled by
+// generation/token and never touch shell icons/thumbnails/metadata on the hot path.
+struct SearchResult {
+    uint64_t generation = 0;
+    std::wstring folder;
+    std::wstring query;
+    std::vector<FileEntry> entries;
+    bool done = false;
+    bool cancelled = false;
+    bool cache_hit = false;
+    bool index_building = false;
+    uint64_t first_batch_ms = 0;
+    uint64_t elapsed_ms = 0;
+    size_t indexed_entries = 0;
+    int batch_index = 0;
+};
+
 struct OpResult {
     bool ok = false;
     bool cancelled = false;  // user dismissed a native shell confirmation/operation
@@ -101,6 +120,15 @@ public:
                                                       const std::wstring& path, bool show_hidden,
                                                       std::function<void(EnumResult)> done) = 0;
     virtual void cancel_enum(const std::shared_ptr<CancelToken>& token) = 0;
+    // Recursive asynchronous search over a cached per-folder index; cancels stale queries via
+    // the token, streams result batches (`done=true` on the final batch).
+    virtual std::shared_ptr<CancelToken> request_search(const std::wstring& folder,
+                                                        const std::wstring& query,
+                                                        bool show_hidden, uint64_t generation,
+                                                        std::function<void(SearchResult)> done) = 0;
+    virtual void cancel_search(const std::shared_ptr<CancelToken>& token) = 0;
+    // Drops cached indexes for `path` and its ancestors (empty path clears every index).
+    virtual void invalidate_search_cache(const std::wstring& path) = 0;
     // Drives are enumerated off the UI thread (GetDiskFreeSpaceExW can block on slow media).
     virtual void request_drives(std::function<void(std::vector<DriveInfo>)> done) = 0;
 
@@ -110,6 +138,7 @@ public:
 
     virtual std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) = 0;
     virtual bool dir_exists(const std::wstring& path) const = 0;
+    virtual bool file_exists(const std::wstring& path) const = 0;
 
     // File operations (all user-initiated; DEV walls apply to global side effects).
     virtual OpResult create_folder(const std::wstring& dir, const std::wstring& name) = 0;

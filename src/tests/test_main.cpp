@@ -3,7 +3,10 @@
 #include <string>
 #include <vector>
 
+#include "core/caret_blink.h"
+#include "core/hook_recovery.h"
 #include "core/model.h"
+#include "core/picker_protocol.h"
 #include "core/ui_scale.h"
 #include "core/update.h"
 #include "fake_platform.h"
@@ -722,10 +725,149 @@ void test_ui_scale()
     check(core::resolve_ui_dpi(96, 7680, 4240, 1220, 780) == 240, "uiscale.max_clamp");
 }
 
+void test_picker_hook_recovery_caret()
+{
+    // Picker request/result protocol round-trip + legacy mode defaults.
+    core::PickerRequest req;
+    req.mode = static_cast<int>(core::PickerMode::SaveFile);
+    req.title = L"Save Report";
+    req.initial_dir = L"C:\\Users\\Alex\\Documents";
+    req.filename = L"Draft.txt";
+    req.default_extension = L"txt";
+    req.ok_label = L"Save";
+    req.multi_select = false;
+    req.overwrite_prompt = true;
+    req.show_hidden = true;
+    req.owner = L"12345";
+    req.result_path = L"C:\\Temp\\res.txt";
+    req.ready_path = L"C:\\Temp\\ready.txt";
+    req.filters.push_back({ L"Text documents (*.txt;*.md)", L"*.txt;*.md" });
+    req.filters.push_back({ L"All files (*.*)", L"*.*" });
+    const core::PickerRequest back = core::picker_request_parse(core::picker_request_serialize(req));
+    check(back.mode == req.mode && back.title == req.title && back.initial_dir == req.initial_dir &&
+              back.filename == req.filename && back.default_extension == L"txt" && back.ok_label == L"Save" &&
+              !back.multi_select && back.overwrite_prompt && back.show_hidden && back.owner == L"12345" &&
+              back.result_path == req.result_path && back.ready_path == req.ready_path &&
+              back.filters.size() == 2 && back.filters[0].pattern == L"*.txt;*.md" &&
+              back.filters[1].name == L"All files (*.*)",
+          "picker.request_roundtrip");
+    const core::PickerRequest legacy = core::picker_request_parse(L"mode=1\r\n");
+    check(legacy.mode == 1 && legacy.title == L"Open Folder" && legacy.ok_label == L"Select folder" &&
+              legacy.filters.empty(),
+          "picker.legacy_folder_defaults");
+    const core::PickerRequest open_req = core::picker_request_parse(L"mode=2\r\n");
+    check(open_req.mode == 2 && open_req.title == L"Open" && open_req.ok_label == L"Open" &&
+              open_req.filters.size() == 1 && open_req.filters[0].pattern == L"*.*" && open_req.multi_select,
+          "picker.legacy_files_defaults");
+    core::PickerResult ok_res;
+    ok_res.status = core::PickerResult::Status::Ok;
+    ok_res.paths = { L"C:\\A\\one.txt", L"C:\\B\\two.txt" };
+    const core::PickerResult ok_back = core::picker_result_parse(core::picker_result_serialize(ok_res));
+    check(ok_back.status == core::PickerResult::Status::Ok && ok_back.paths.size() == 2 &&
+              ok_back.paths[1] == L"C:\\B\\two.txt",
+          "picker.result_ok");
+    core::PickerResult cancel_res;
+    cancel_res.status = core::PickerResult::Status::Cancel;
+    check(core::picker_result_parse(core::picker_result_serialize(cancel_res)).status ==
+              core::PickerResult::Status::Cancel,
+          "picker.result_cancel");
+    core::PickerResult err_res;
+    err_res.status = core::PickerResult::Status::Error;
+    err_res.error = L"boom";
+    const core::PickerResult err_back = core::picker_result_parse(core::picker_result_serialize(err_res));
+    check(err_back.status == core::PickerResult::Status::Error && err_back.error == L"boom", "picker.result_error");
+    check(core::picker_pattern_matches(L"Notes.TXT", L"*.txt;*.md") &&
+              core::picker_entry_allowed(L"Sub", true, L"*.txt") &&
+              !core::picker_entry_allowed(L"image.png", false, L"*.txt;*.md"),
+          "picker.patterns");
+
+    // Crash-loop / health recovery state machine.
+    core::HookHealth health;
+    const uint64_t t0 = 1000;
+    core::hook_health_record_failure(health, t0, L"picker_error");
+    core::hook_health_record_failure(health, t0 + 100, L"picker_error");
+    check(!core::hook_health_should_disable(health, t0 + 200) && health.failures_in_window == 2,
+          "hook.health_two_failures_ok");
+    core::hook_health_record_success(health, t0 + 150);
+    check(health.consecutive_failures == 0 && health.failures_in_window == 2, "hook.health_success_resets_streak");
+    core::hook_health_record_failure(health, t0 + 300, L"exit");
+    check(core::hook_health_should_disable(health, t0 + 400), "hook.health_crash_loop_threshold");
+    check(core::hook_health_disable(health, t0 + 400, L"crash_loop:exit") && !health.enabled &&
+              !core::hook_health_should_disable(health, t0 + 500),
+          "hook.health_disable");
+    const core::HookHealth parsed_health = core::hook_health_parse(core::hook_health_serialize(health));
+    check(!parsed_health.enabled && parsed_health.total_failures == 3 && parsed_health.disabled_reason == L"crash_loop:exit",
+          "hook.health_roundtrip");
+    core::HookHealth window_health;
+    core::hook_health_record_failure(window_health, 10, L"a");
+    core::hook_health_record_failure(window_health, 20, L"b");
+    core::hook_health_record_failure(window_health, 20 + core::kHookFailureWindowMs + 1, L"c");
+    check(window_health.failures_in_window == 1 && !core::hook_health_should_disable(window_health, 30 + core::kHookFailureWindowMs),
+          "hook.health_window_resets");
+    core::HookHealth event_health;
+    check(core::hook_health_apply_event(event_health, core::hook_event_line(false, 50, L"ready_timeout"), 100) &&
+              event_health.failures_in_window == 1 && event_health.disabled_reason == L"ready_timeout",
+          "hook.event_apply_fail");
+    core::hook_health_record_success(event_health, 110);
+    check(event_health.consecutive_successes == 1 && !core::hook_health_should_disable(event_health, 120),
+          "hook.event_success_decays");
+
+    // Target policy: covers VSCode/Notepad, excludes shell/system/elevated/own family; DEV allowlist.
+    core::HookPolicyInput p;
+    p.image_name = L"Code.exe";
+    p.image_path = L"C:\\Users\\Alex\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe";
+    check(core::hook_target_decision(p).inject, "hook.policy_vscode_allowed");
+    p.image_name = L"Notepad.exe";
+    p.image_path = L"C:\\Program Files\\WindowsApps\\Microsoft.WindowsNotepad_1.0\\Notepad\\Notepad.exe";
+    check(core::hook_target_decision(p).inject, "hook.policy_notepad_packaged_allowed");
+    p.image_name = L"notepad.exe";
+    p.image_path = L"C:\\Windows\\System32\\notepad.exe";
+    check(core::hook_target_decision(p).inject, "hook.policy_notepad_stub_allowed");
+    p.image_name = L"explorer.exe";
+    p.image_path = L"C:\\Windows\\explorer.exe";
+    check(!core::hook_target_decision(p).inject, "hook.policy_explorer_denied");
+    p.image_name = L"LightExplorer.exe";
+    p.image_path = L"C:\\Apps\\LightExplorer.exe";
+    check(!core::hook_target_decision(p).inject, "hook.policy_self_denied");
+    p.image_name = L"cmd.exe";
+    p.image_path = L"C:\\Windows\\System32\\cmd.exe";
+    check(!core::hook_target_decision(p).inject, "hook.policy_system32_denied");
+    p.image_name = L"Code.exe";
+    p.image_path = L"C:\\VSCode\\Code.exe";
+    p.elevated = true;
+    check(!core::hook_target_decision(p).inject, "hook.policy_elevated_denied");
+    p.elevated = false;
+    p.dev_test_mode = true;
+    p.dev_allow_list = L"LightExplorerTestTarget.exe";
+    check(!core::hook_target_decision(p).inject, "hook.policy_dev_allowlist_blocks_others");
+    p.image_name = L"LightExplorerTestTarget.exe";
+    p.image_path = L"C:\\build\\LightExplorerTestTarget.exe";
+    check(core::hook_target_decision(p).inject, "hook.policy_dev_allowlist_allows_target");
+    const core::HookPaths prod_paths = core::hook_paths(false, L"C:\\Local");
+    const core::HookPaths dev_paths = core::hook_paths(true, L"C:\\Local");
+    check(prod_paths.registry_key != dev_paths.registry_key && !prod_paths.run_key.empty() &&
+              dev_paths.run_key.empty() && prod_paths.disabled_file != dev_paths.disabled_file &&
+              prod_paths.state_file.find(L"LightExplorer\\hook") != std::wstring::npos,
+          "hook.paths_isolated_dev");
+
+    // Centralized caret blink model.
+    check(core::caret_blink_interval_ms(0xFFFFFFFFu) == 0 && core::caret_blink_interval_ms(0) == 530 &&
+              core::caret_blink_interval_ms(250) == 250,
+          "caret.interval_system");
+    check(core::caret_visible_at(1000, 1000, 500) && core::caret_visible_at(1499, 1000, 500) &&
+              !core::caret_visible_at(1500, 1000, 500) && !core::caret_visible_at(1999, 1000, 500) &&
+              core::caret_visible_at(2000, 1000, 500) && core::caret_visible_at(999999, 1000, 0),
+          "caret.blink_phases");
+    check(core::caret_next_toggle_ms(1000, 1000, 500) == 1500 && core::caret_next_toggle_ms(1600, 1000, 500) == 2000 &&
+              core::caret_next_toggle_ms(100, 100, 0) == 0,
+          "caret.next_toggle");
+}
+
 }  // namespace
 
 int wmain()
 {
+    test_picker_hook_recovery_caret();
     test_ui_scale();
     test_identity_and_dev();
     test_paths_and_types();

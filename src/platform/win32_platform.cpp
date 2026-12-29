@@ -27,6 +27,7 @@
 
 #include "app_version.h"
 #include "lightlink.h"
+#include "search_index.h"
 #include "shell_image.h"
 #include "update.h"
 
@@ -766,6 +767,7 @@ Win32Platform::Win32Platform(bool dev, Dispatch dispatch)
 {
     shared_ = std::make_shared<Shared>();
     shared_->dispatch = std::move(dispatch);
+    search_ = std::make_shared<SearchEngine>(shared_->dispatch);
     local_app_ = shell_known_folder(FOLDERID_LocalAppData);
     if (local_app_.empty()) {
         wchar_t buf[MAX_PATH * 2]{};
@@ -869,6 +871,29 @@ void Win32Platform::cancel_enum(const std::shared_ptr<core::CancelToken>& token)
         token->cancelled.store(true);
 }
 
+std::shared_ptr<core::CancelToken> Win32Platform::request_search(const std::wstring& folder,
+                                                                  const std::wstring& query,
+                                                                  bool show_hidden, uint64_t generation,
+                                                                  std::function<void(core::SearchResult)> done)
+{
+    return search_ ? search_->request_search(folder, query, show_hidden, generation, std::move(done))
+                   : std::make_shared<core::CancelToken>();
+}
+
+void Win32Platform::cancel_search(const std::shared_ptr<core::CancelToken>& token)
+{
+    if (search_)
+        search_->cancel_search(token);
+    else if (token)
+        token->cancelled.store(true);
+}
+
+void Win32Platform::invalidate_search_cache(const std::wstring& path)
+{
+    if (search_)
+        search_->invalidate(path);
+}
+
 void Win32Platform::request_drives(std::function<void(std::vector<core::DriveInfo>)> done)
 {
     auto shared = shared_;
@@ -883,14 +908,149 @@ void Win32Platform::request_drives(std::function<void(std::vector<core::DriveInf
     }).detach();
 }
 
+namespace {
+
+constexpr uint32_t kThumbCacheMagic = 0x3148544CU;  // 'LTH1'
+
+struct ThumbCacheHeader {
+    uint32_t magic;
+    int32_t w;
+    int32_t h;
+    int32_t px;
+};
+
+uint64_t thumb_cache_hash(const std::wstring& path, int px)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    uint64_t mtime = 0;
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+        mtime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                fad.ftLastWriteTime.dwLowDateTime;
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](const void* data, size_t bytes) {
+        const auto* p = static_cast<const unsigned char*>(data);
+        for (size_t i = 0; i < bytes; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ULL;
+        }
+    };
+    for (wchar_t c : path) {
+        const wchar_t lc = (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : c;
+        mix(&lc, sizeof(lc));
+    }
+    mix(&mtime, sizeof(mtime));
+    mix(&px, sizeof(px));
+    return h;
+}
+
+std::wstring thumb_cache_file(const std::wstring& cache_dir, const std::wstring& path, int px)
+{
+    if (cache_dir.empty() || path.empty() || px <= 0)
+        return std::wstring();
+    wchar_t name[40] = {};
+    swprintf(name, 40, L"%016llx.ltc", static_cast<unsigned long long>(thumb_cache_hash(path, px)));
+    return core::join_path(cache_dir, name);
+}
+
+bool read_thumb_cache(const std::wstring& file, int px, core::ThumbResult& result)
+{
+    if (file.empty())
+        return false;
+    HANDLE f = CreateFileW(file.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    ThumbCacheHeader hdr{};
+    DWORD got = 0;
+    bool ok = false;
+    if (ReadFile(f, &hdr, sizeof(hdr), &got, nullptr) && got == sizeof(hdr) &&
+        hdr.magic == kThumbCacheMagic && hdr.px == px && hdr.w > 0 && hdr.h > 0 && hdr.w <= 4096 &&
+        hdr.h <= 4096) {
+        const size_t pixels = static_cast<size_t>(hdr.w) * static_cast<size_t>(hdr.h);
+        if (pixels <= (16u * 1024u * 1024u) / sizeof(uint32_t)) {
+            result.bgra.resize(pixels);
+            const DWORD want = static_cast<DWORD>(pixels * sizeof(uint32_t));
+            DWORD total = 0;
+            bool read_ok = true;
+            while (total < want) {
+                DWORD chunk = 0;
+                if (!ReadFile(f, reinterpret_cast<unsigned char*>(result.bgra.data()) + total,
+                              want - total, &chunk, nullptr) ||
+                    chunk == 0) {
+                    read_ok = false;
+                    break;
+                }
+                total += chunk;
+            }
+            if (read_ok && total == want) {
+                result.w = hdr.w;
+                result.h = hdr.h;
+                result.size = px;
+                result.ok = true;
+                ok = true;
+            } else {
+                result.bgra.clear();
+            }
+        }
+    }
+    CloseHandle(f);
+    return ok;
+}
+
+void write_thumb_cache(const std::wstring& file, int px, const core::ThumbResult& result)
+{
+    if (file.empty() || !result.ok || result.w <= 0 || result.h <= 0 || result.bgra.empty())
+        return;
+    const size_t pixels = static_cast<size_t>(result.w) * static_cast<size_t>(result.h);
+    if (result.bgra.size() < pixels)
+        return;
+    const size_t slash = file.find_last_of(L'\\');
+    if (slash != std::wstring::npos && slash > 2)
+        CreateDirectoryW(file.substr(0, slash).c_str(), nullptr);
+    wchar_t suffix[32] = {};
+    swprintf(suffix, 32, L".%lu.tmp", GetCurrentProcessId());
+    const std::wstring tmp = file + suffix;
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    const ThumbCacheHeader hdr{ kThumbCacheMagic, result.w, result.h, px };
+    DWORD written = 0;
+    BOOL ok = WriteFile(f, &hdr, sizeof(hdr), &written, nullptr) && written == sizeof(hdr);
+    if (ok) {
+        const DWORD bytes = static_cast<DWORD>(pixels * sizeof(uint32_t));
+        ok = WriteFile(f, result.bgra.data(), bytes, &written, nullptr) && written == bytes;
+    }
+    CloseHandle(f);
+    if (ok) {
+        if (!MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING))
+            DeleteFileW(tmp.c_str());
+    } else {
+        DeleteFileW(tmp.c_str());
+    }
+}
+
+}  // namespace
+
 std::shared_ptr<core::CancelToken> Win32Platform::request_thumb(const std::wstring& path, int px,
                                                                  std::function<void(core::ThumbResult)> done)
 {
     auto token = std::make_shared<core::CancelToken>();
     auto shared = shared_;
-    std::thread([token, shared, path, px, done = std::move(done)]() {
+    const std::wstring cache_dir =
+        (paths_valid_ && !data_dir_.empty()) ? core::join_path(data_dir_, L"thumbcache") : std::wstring();
+    std::thread([token, shared, path, px, cache_dir, done = std::move(done)]() {
         core::ThumbResult result;
-        decode_thumbnail(path, px, token.get(), result);
+        const std::wstring cache_file = thumb_cache_file(cache_dir, path, px);
+        bool cache_hit = false;
+        if (!cache_file.empty() && !token->cancelled.load())
+            cache_hit = read_thumb_cache(cache_file, px, result);
+        if (!cache_hit) {
+            decode_thumbnail(path, px, token.get(), result);
+            if (result.ok && !token->cancelled.load())
+                write_thumb_cache(cache_file, px, result);
+        }
         if (token->cancelled.load())
             result.cancelled = true;
         auto deliver = [done = std::move(done), result = std::move(result)]() mutable {
@@ -929,6 +1089,14 @@ bool Win32Platform::dir_exists(const std::wstring& path) const
         return true;
     const DWORD attrs = GetFileAttributesW(path.c_str());
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool Win32Platform::file_exists(const std::wstring& path) const
+{
+    if (path.empty() || core::is_this_pc(path))
+        return false;
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
 core::OpResult Win32Platform::create_folder(const std::wstring& dir, const std::wstring& name)
@@ -1630,6 +1798,9 @@ void Win32Platform::release_shell_menu()
 
 Win32Platform::~Win32Platform()
 {
+    if (search_)
+        search_->shutdown();
+    search_.reset();
     release_shell_menu();
 }
 
@@ -2036,9 +2207,35 @@ core::OpResult Win32Platform::rotate_image(const std::wstring& image_path, bool 
 
 bool Win32Platform::shell_folder_verb_registered() const
 {
-    return reg_key_exists(HKEY_CURRENT_USER, kFolderVerbKey) &&
-           !reg_get_string(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\LightExplorer\\command", nullptr)
-                .empty();
+    // Fully active only when every folder/background/drive verb exists and points to this exe;
+    // a partial/stale set reads as unchecked and the next click completes it.
+    const std::wstring exe = exe_path();
+    if (exe.empty())
+        return false;
+    const std::wstring quoted = L"\"" + exe + L"\"";
+    const std::wstring icon = quoted + L",0";
+    struct Target {
+        const wchar_t* key;
+        const wchar_t* arg;
+    };
+    const Target targets[] = {
+        { kFolderVerbKey, L" \"%1\"" },
+        { kFolderVerbBgKey, L" \"%V\"" },
+        { kDriveVerbKey, L" \"%1\"" },
+    };
+    for (const auto& target : targets) {
+        const std::wstring key(target.key);
+        if (!reg_key_exists(HKEY_CURRENT_USER, target.key))
+            return false;
+        if (reg_get_string(HKEY_CURRENT_USER, target.key, nullptr) != L"Open in LightExplorer")
+            return false;
+        if (reg_get_string(HKEY_CURRENT_USER, key.c_str(), L"Icon") != icon)
+            return false;
+        const std::wstring cmd = key + L"\\command";
+        if (reg_get_string(HKEY_CURRENT_USER, cmd.c_str(), nullptr) != quoted + target.arg)
+            return false;
+    }
+    return true;
 }
 
 bool Win32Platform::shell_default_manager() const

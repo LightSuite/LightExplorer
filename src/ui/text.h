@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
@@ -37,3 +38,8 @@ void text_draw(IDWriteBitmapRenderTarget* target, HDC canvas_dc, int canvas_widt
                const UiFont& font, const std::wstring& value, const RECT& rect, UINT format,
                COLORREF color);
 SIZE text_measure(const UiFont& font, const std::wstring& value);
+
+// Word-wraps `text` to `max_width` using the same measurement as Canvas::text_size, so layout
+// and paint can share the exact line count (no Canvas needed in layout).
+std::vector<std::wstring> text_wrap_measure(const UiFont& font, const std::wstring& text,
+                                            int max_width, int max_lines);

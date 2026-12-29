@@ -16,6 +16,7 @@ constexpr wchar_t Refresh = L'\uE72C';
 constexpr wchar_t Search = L'\uE721';
 constexpr wchar_t Add = L'\uE710';
 constexpr wchar_t Cancel = L'\uE711';
+constexpr wchar_t Folder = L'\uE8B7';
 constexpr wchar_t ChevronDown = L'\uE70D';
 constexpr wchar_t ChevronUp = L'\uE70E';
 constexpr wchar_t ChevronRight = L'\uE76C';

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace ui {
 
@@ -48,7 +49,15 @@ MenuStyle ExplorerApp::menu_style(MenuKind kind)
         s.icons = true;
         break;
     case MenuKind::MoreOptions:
-        s.width = 324; s.icon_x = 22; s.icon_size = 18; s.text_x = 44; s.chevron_right = 12;
+        s.width = 324; s.mark_x = 21; s.icon_x = 22; s.icon_size = 18; s.text_x = 44; s.chevron_right = 12;
+        s.check_marks = true;
+        break;
+    case MenuKind::PickerOrganize:
+        s.width = 196; s.icon_x = 22; s.icon_size = 18; s.text_x = 44; s.chevron_right = 12;
+        s.icons = true;
+        break;
+    case MenuKind::PickerFilter:
+        s.width = 252; s.mark_x = 20; s.text_x = 42; s.bullet_marks = true; s.bullet_style = true;
         break;
     case MenuKind::ColumnHeader:
         s.flyout = false;
@@ -99,9 +108,13 @@ void ExplorerApp::relayout()
     relayout_command_bar();
     relayout_content_frame();
     relayout_nav_pane();
+    if (picker_mode_ != 0)
+        layout_picker();
     layout_visuals();
     layout_columns_dialog();
     layout_settings();
+    if (picker_mode_ != 0)
+        layout_picker_overlays();
     position_menus();
 }
 
@@ -116,6 +129,10 @@ void ExplorerApp::relayout_tabs()
     layout_.caption_min = { client_w_ - 3 * capW, capTop, client_w_ - 2 * capW, capTop + capH };
     layout_.tab_rects.clear();
     layout_.tab_close_rects.clear();
+    if (picker_mode_ != 0) {
+        layout_.new_tab = {};
+        return;
+    }
 
     const int n = static_cast<int>(tabs_.size());
     const int start_x = S(8);
@@ -153,14 +170,17 @@ void ExplorerApp::relayout_nav_row()
         const int cx = S(kNavBtnFirstCx + i * kNavBtnPitch);
         *buttons[i] = { cx - S(kNavBtnW / 2), btn_y, cx + S(kNavBtnW / 2), btn_y + btn_h };
     }
+    // Compact picker: back / forward / up + breadcrumb + search only (no refresh button).
+    if (picker_mode_ != 0)
+        layout_.refresh = {};
 
     const int top = S(kTabStripH + kAddrTop);
     const int bottom = top + S(kAddrH);
-    const int addr_left = S(kAddrLeft);
+    const int addr_left = S(picker_mode_ != 0 ? 160 : kAddrLeft);
     const int right = client_w_ - S(kSearchRightMargin);
     int search_w = S(kSearchMaxW);
     const int min_addr = S(180);
-    const int room = right - S(kAddrLeft) - S(kAddrSearchGap) - min_addr;
+    const int room = right - addr_left - S(kAddrSearchGap) - min_addr;
     if (search_w > room)
         search_w = std::max(S(100), room);
     layout_.search = { right - search_w, top, right, bottom };
@@ -306,6 +326,22 @@ bool ExplorerApp::cmd_paste_enabled() const
 
 void ExplorerApp::relayout_command_bar()
 {
+    layout_.btn_new = layout_.btn_cut = layout_.btn_copy = layout_.btn_paste = RECT{};
+    layout_.btn_rename = layout_.btn_share = layout_.btn_delete = RECT{};
+    layout_.btn_set_bg = layout_.btn_rotate_left = layout_.btn_rotate_right = layout_.btn_extract_all = RECT{};
+    layout_.btn_sort = layout_.btn_view = layout_.btn_more = layout_.btn_preview = RECT{};
+    layout_.show_image_actions = false;
+    layout_.show_zip_actions = false;
+    layout_.cmd_compact_pills = false;
+    layout_.picker_organize = layout_.picker_new_folder = layout_.picker_view = layout_.picker_help = RECT{};
+    layout_.picker_label = layout_.picker_field = layout_.picker_filter = RECT{};
+    layout_.picker_select = layout_.picker_cancel = RECT{};
+    layout_.picker_footer = RECT{};
+    if (picker_mode_ != 0) {
+        const int cmd_top = S(kTabStripH + kNavRowH + kNavDividerH);
+        layout_.command_bar = { 0, cmd_top, client_w_, cmd_top + S(kPickerCmdH) };
+        return;
+    }
     layout_.command_bar = { 0, S(kCmdY), client_w_, S(kTopH) };
     const int top = S(kCmdY + kCmdTop);
     const int bottom = top + S(kCmdBtnH);
@@ -318,13 +354,6 @@ void ExplorerApp::relayout_command_bar()
     const int prev_w = pad + S(16) + S(5) + tw(L"Preview") + pad;
     const int prev_right = client_w_ - S(12);
     layout_.btn_preview = { prev_right - prev_w, top, prev_right, bottom };
-    if (picker_mode_ != 0) {
-        const int pw = S(150);
-        const int picker_right = layout_.btn_preview.left - S(12);
-        layout_.picker_select = { picker_right - pw, top, picker_right, bottom };
-    } else {
-        layout_.picker_select = {};
-    }
 
     const TabState& t = tab();
     bool image_selected = false;
@@ -425,22 +454,34 @@ void ExplorerApp::relayout_command_bar()
 
 void ExplorerApp::relayout_content_frame()
 {
-    const int content_top = S(kTopH);
+    const bool picker = picker_mode_ != 0;
+    const int content_top = S(picker ? kTabStripH + kNavRowH + kNavDividerH + kPickerCmdH : kTopH);
     layout_.content_top = content_top;
-    const int status_top = std::max(content_top + S(80), client_h_ - S(kStatusH));
+    const int footer_h = picker ? kPickerFooterH : kStatusH;
+    const int status_top = std::max(content_top + S(80), client_h_ - S(footer_h));
     layout_.status = { 0, status_top, client_w_, client_h_ };
-    layout_.status_preview_toggle = { client_w_ - S(38), status_top, client_w_ - S(8), client_h_ };
-    layout_.status_details_toggle = { client_w_ - S(68), status_top, client_w_ - S(38), client_h_ };
+    if (picker) {
+        layout_.picker_select = {};
+        layout_.picker_cancel = {};
+        layout_.status_preview_toggle = {};
+        layout_.status_details_toggle = {};
+    } else {
+        layout_.picker_select = {};
+        layout_.picker_cancel = {};
+        layout_.status_preview_toggle = { client_w_ - S(38), status_top, client_w_ - S(8), client_h_ };
+        layout_.status_details_toggle = { client_w_ - S(68), status_top, client_w_ - S(38), client_h_ };
+    }
 
     int nav_w = 0;
     if (show_nav_pane_) {
         const int max_nav = std::max(S(kNavMinW), std::min(S(kNavMaxW), client_w_ / 2));
-        nav_w = std::clamp(S(nav_width_), S(kNavMinW), max_nav);
+        nav_w = picker ? std::min(S(kNavDefaultW), max_nav)
+                       : std::clamp(S(nav_width_), S(kNavMinW), max_nav);
     }
     layout_.nav_w = nav_w;
     layout_.nav_pane = { 0, content_top, nav_w, status_top };
     layout_.nav_divider = {};
-    if (show_nav_pane_) {
+    if (show_nav_pane_ && !picker) {
         const int hot = S(kNavDividerHot);
         layout_.nav_divider = { std::max(0, nav_w - hot), content_top, nav_w + hot, status_top };
     }
@@ -539,6 +580,53 @@ void ExplorerApp::relayout_nav_pane()
     if (tabs_.empty() || !show_nav_pane_)
         return;
     const TabState& t = tab();
+    if (picker_mode_ != 0) {
+        // Literal Win11 picker navigation pane:
+        // Desktop / Downloads / Documents / Pictures / Music / Videos / OneDrive /
+        // This PC / drives / Network / Recycle Bin.
+        const int count = static_cast<int>(core::KnownFolder::Count) + 1 + 1 +
+                          static_cast<int>(drives_.size()) + 2;
+        const int available = static_cast<int>(layout_.status.top) - layout_.content_top -
+                              S(kPickerNavTop) - S(4);
+        const int row_h = std::clamp(available / std::max(1, count), S(kPickerNavRowH), S(30));
+        const int x0 = S(2);
+        const int x1 = std::max(x0 + S(60), static_cast<int>(layout_.nav_pane.right) - S(2));
+        int y = layout_.content_top + S(kPickerNavTop);
+        auto add = [&](NavRow::Kind kind, const std::wstring& label, const std::wstring& path,
+                       const std::wstring& icon_path, int folder_kind) {
+            NavRow row;
+            row.kind = kind;
+            row.label = label;
+            row.path = path;
+            row.icon_path = icon_path;
+            row.rect = { x0, y, x1, y + row_h };
+            row.selected = (!path.empty() && core::iequals(t.path, path));
+            row.folder_kind = folder_kind;
+            layout_.nav_rows.push_back(row);
+            y += row_h;
+        };
+        static const wchar_t* const kQuickLabels[] = { L"Desktop", L"Downloads", L"Documents",
+                                                       L"Pictures", L"Music", L"Videos" };
+        for (int i = 0; i < static_cast<int>(core::KnownFolder::Count); ++i) {
+            const std::wstring path = platform_.known_folder(static_cast<core::KnownFolder>(i));
+            add(NavRow::Kind::Quick, kQuickLabels[i], path, path, i);
+        }
+        std::wstring onedrive;
+        wchar_t env_buf[MAX_PATH * 2]{};
+        const DWORD env_len = GetEnvironmentVariableW(L"OneDrive", env_buf, static_cast<DWORD>(std::size(env_buf)));
+        if (env_len > 0 && env_len < std::size(env_buf))
+            onedrive = std::wstring(env_buf, env_len);
+        else
+            onedrive = core::join_path(platform_.home_dir(), L"OneDrive");
+        add(NavRow::Kind::OneDrive, L"OneDrive", onedrive, onedrive, -1);
+        add(NavRow::Kind::ThisPc, L"This PC", core::kThisPcPath, L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", -1);
+        for (const auto& d : drives_)
+            add(NavRow::Kind::Drive, d.display_name, d.root, d.root, -1);
+        add(NavRow::Kind::Network, L"Network", L"::network", L"::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", -1);
+        add(NavRow::Kind::Recycle, L"Recycle Bin", L"::recycle",
+            L"::{645FF040-5081-101B-9F08-00AA002F954E}", -1);
+        return;
+    }
     const bool compact = compact_view_;
     const int row_h = S(compact ? kNavRowItemHCompact : kNavRowItemH);
     const int x0 = S(2);
@@ -592,6 +680,89 @@ void ExplorerApp::relayout_nav_pane()
     }
     add_row(NavRow::Kind::Network, L"Network", L"::network", true, false, -1);
     add_row(NavRow::Kind::Recycle, L"Recycle Bin", L"::recycle", false, false, -1);
+}
+
+void ExplorerApp::layout_picker()
+{
+    // Compact Win11 picker command bar: Organize | New folder | view dropdown | help (?).
+    const int cmd_top = S(kTabStripH + kNavRowH + kNavDividerH);
+    const int bh = S(32);
+    const int by = cmd_top + (S(kPickerCmdH) - bh) / 2;
+    const UiFont& f = fonts_.cmd;
+    auto tw = [&](const std::wstring& s) { return static_cast<int>(text_measure(f, s).cx); };
+    int x = S(8);
+    const int org_w = std::max(S(92), tw(L"Organize") + S(36));
+    layout_.picker_organize = { x, by, x + org_w, by + bh };
+    x = layout_.picker_organize.right + S(4);
+    const int nf_w = std::max(S(112), tw(L"New folder") + S(16) + S(6) + S(20));
+    layout_.picker_new_folder = { x, by, x + nf_w, by + bh };
+    x = layout_.picker_new_folder.right + S(4);
+    layout_.picker_view = { x, by, x + S(48), by + bh };
+    const int help_w = S(kPickerHelpW);
+    layout_.picker_help = { client_w_ - S(8) - help_w, by, client_w_ - S(8), by + bh };
+
+    // Bottom footer: label + field (+ type filter) on row 1; primary + Cancel on row 2.
+    const int footer_top = client_h_ - S(kPickerFooterH);
+    layout_.picker_footer = { 0, footer_top, client_w_, client_h_ };
+    const int row_y = footer_top + S(kPickerFooterPad);
+    const int row_h = S(kPickerFieldH);
+    const std::wstring label_text = picker_mode_ == static_cast<int>(core::PickerMode::PickFolder)
+                                        ? L"Folder:"
+                                        : L"File name:";
+    const int label_w = std::max(S(64), static_cast<int>(text_measure(fonts_.body, label_text).cx));
+    const int label_left = S(16);
+    layout_.picker_label = { label_left, row_y, label_left + label_w, row_y + row_h };
+    const int field_left = layout_.picker_label.right + S(kPickerLabelGap);
+    if (picker_mode_ == static_cast<int>(core::PickerMode::PickFolder)) {
+        layout_.picker_field = { field_left, row_y, client_w_ - S(16), row_y + row_h };
+        layout_.picker_filter = {};
+    } else {
+        int filter_w = S(kPickerFilterW);
+        for (const auto& filter : picker_request_.filters) {
+            const int w = static_cast<int>(text_measure(fonts_.body, filter.name).cx) + S(44);
+            filter_w = std::max(filter_w, w);
+        }
+        filter_w = std::clamp(filter_w, S(120), S(300));
+        const int filter_right = client_w_ - S(16);
+        layout_.picker_filter = { filter_right - filter_w, row_y, filter_right, row_y + row_h };
+        layout_.picker_field = { field_left, row_y, layout_.picker_filter.left - S(kPickerFieldGap), row_y + row_h };
+    }
+    const int btn_y = row_y + row_h + S(8);
+    const int right = client_w_ - S(16);
+    const int cw = std::max(S(96), static_cast<int>(text_measure(fonts_.body_strong, L"Cancel").cx) + S(24));
+    const std::wstring ok_label = picker_ok_label();
+    const int sw = std::max(S(96), static_cast<int>(text_measure(fonts_.body_strong, ok_label.c_str()).cx) + S(24));
+    layout_.picker_cancel = { right - cw, btn_y, right, btn_y + bh };
+    layout_.picker_select = { layout_.picker_cancel.left - S(8) - sw, btn_y,
+                              layout_.picker_cancel.left - S(8), btn_y + bh };
+}
+
+void ExplorerApp::layout_picker_overlays()
+{
+    // Help panel (opened by the "?" command-bar button), centered in the content area.
+    const int hw = std::min(S(kPickerHelpPanelW), client_w_ - S(32));
+    const int help_top = static_cast<int>(layout_.picker_footer.top);
+    const int hh = S(kPickerHelpPanelH);
+    const int hx = (client_w_ - hw) / 2;
+    const int hy = layout_.content_top + std::max(S(8), (help_top - layout_.content_top - hh) / 2);
+    layout_.picker_help_rect = { hx, hy, hx + hw, hy + hh };
+    const int close_w = std::max(S(80), static_cast<int>(text_measure(fonts_.body_strong, L"Close").cx) + S(24));
+    layout_.picker_help_close = { hx + hw - S(16) - close_w, hy + hh - S(16) - S(32),
+                                  hx + hw - S(16), hy + hh - S(16) };
+
+    // Overwrite confirmation panel (save mode).
+    const int ow = std::min(S(kPickerOverwriteW), client_w_ - S(32));
+    const int oh = S(kPickerOverwriteH);
+    const int ox = (client_w_ - ow) / 2;
+    const int oy = layout_.content_top + std::max(S(8), (help_top - layout_.content_top - oh) / 2);
+    layout_.picker_overwrite_rect = { ox, oy, ox + ow, oy + oh };
+    const int no_w = std::max(S(88), static_cast<int>(text_measure(fonts_.body_strong, L"No").cx) + S(24));
+    const int yes_w = std::max(S(88), static_cast<int>(text_measure(fonts_.body_strong, L"Yes").cx) + S(24));
+    const int br = ox + ow - S(16);
+    const int btop = oy + oh - S(16) - S(32);
+    layout_.picker_overwrite_no = { br - no_w, btop, br, btop + S(32) };
+    layout_.picker_overwrite_yes = { layout_.picker_overwrite_no.left - S(8) - yes_w, btop,
+                                     layout_.picker_overwrite_no.left - S(8), btop + S(32) };
 }
 
 RECT ExplorerApp::item_checkbox_rect(const RECT& item, bool row_view) const
@@ -804,46 +975,95 @@ void ExplorerApp::layout_settings()
     layout_.settings_card = {};
     layout_.settings_close = {};
     layout_.settings_link = {};
+    layout_.settings_tile = {};
+    layout_.settings_name = {};
+    layout_.settings_sub = {};
+    layout_.settings_tagline = {};
+    layout_.settings_status = {};
+    layout_.settings_note = {};
     layout_.settings_update = {};
     layout_.settings_cancel = {};
     layout_.settings_progress = {};
     if (!settings_active_)
         return;
-    const int w = std::min(S(kSettingsW), std::max(S(420), client_w_ - S(32)));
-    const int h = std::min(S(kSettingsH), std::max(S(380), client_h_ - S(32)));
+    const int pad = S(kSettingsPad);
+    const int card_pad = S(kSettingsCardPad);
+    const int w = std::min(S(kSettingsW), std::max(S(360), client_w_ - 2 * pad));
     const int l = (client_w_ - w) / 2;
-    const int t = (client_h_ - h) / 2;
-    layout_.settings_rect = { l, t, l + w, t + h };
-    layout_.settings_close = { l + w - S(kSettingsPad) - S(32), t + S(16), l + w - S(kSettingsPad),
-                               t + S(16) + S(32) };
+    const int content_w = w - 2 * pad;
+    const int card_inner_w = content_w - 2 * card_pad;
+    const int title_h = S(kAppTitleLine);
+    const int name_h = S(kAppSubtitleLine);
+    const int caption_h = S(kAppCaptionLine);
+    const int body_h = S(kAppBodyLine);
+    const int tile_s = S(40);
+    const int identity_h = name_h + caption_h + body_h;
+
+    // Vertical flow: window margin, title, identity block, GitHub link, Updates card, bottom margin.
+    int y = pad;
+    const int title_top = y;
+    y += title_h + S(kSettingsCardGap);
+    const int identity_top = y;
+    y += std::max(tile_s, identity_h) + S(8);
+    const int link_top = y;
+    y += body_h + S(kSettingsCardGap);
+    const int card_top = y;
+
+    const int card_title_h = S(kAppSubtitleLine);
+    const auto status_lines = text_wrap_measure(fonts_.app_body, settings_status_text(), card_inner_w, 2);
+    const int status_h = std::max(1, static_cast<int>(status_lines.size())) * body_h;
+    const bool show_progress = update_state_ == UpdateUiState::Downloading ||
+                               update_state_ == UpdateUiState::Installing ||
+                               update_state_ == UpdateUiState::Installed;
+    const auto note_lines = text_wrap_measure(fonts_.app_body, settings_note_text(), card_inner_w, 5);
+    const int note_h = std::max(1, static_cast<int>(note_lines.size())) * body_h;
+
+    const int card_title_top = card_top + card_pad;
+    const int status_top = card_title_top + card_title_h + S(8);
+    const int progress_top = status_top + status_h + S(12);
+    const int note_top = progress_top + (show_progress ? S(6) + S(12) : 0);
+    const int btn_top = note_top + note_h + S(16);
+    const int card_bottom = btn_top + S(kButtonH) + card_pad;
+    const int total_h = card_bottom + pad;
+    const int t = std::max(0, (client_h_ - total_h) / 2);
+
+    layout_.settings_rect = { l, t, l + w, t + total_h };
+    layout_.settings_close = { l + w - pad - S(32), t + title_top + (title_h - S(32)) / 2,
+                               l + w - pad, t + title_top + (title_h - S(32)) / 2 + S(32) };
+    layout_.settings_tile = { l + pad, t + identity_top, l + pad + tile_s, t + identity_top + tile_s };
+    const int text_l = layout_.settings_tile.right + S(12);
+    const int text_r = l + w - pad;
+    layout_.settings_name = { text_l, t + identity_top, text_r, t + identity_top + name_h };
+    layout_.settings_sub = { text_l, t + identity_top + name_h, text_r,
+                             t + identity_top + name_h + caption_h };
+    layout_.settings_tagline = { text_l, t + identity_top + name_h + caption_h, text_r,
+                                 t + identity_top + name_h + caption_h + body_h };
     const int link_w =
-        static_cast<int>(text_measure(fonts_.body, L"github.com/LightSuite/LightExplorer").cx) + S(8);
-    layout_.settings_link = { l + S(kSettingsPad), t + S(120), l + S(kSettingsPad) + link_w,
-                              t + S(120) + S(24) };
-    layout_.settings_card = { l + S(kSettingsPad), t + S(kSettingsCardTop), l + w - S(kSettingsPad),
-                              t + h - S(kSettingsPad) };
-    const RECT card = layout_.settings_card;
-    const int inner_l = card.left + S(kSettingsCardPad);
-    const int inner_r = card.right - S(kSettingsCardPad);
-    layout_.settings_progress = { inner_l, card.top + S(86), inner_r, card.top + S(86) + S(6) };
+        static_cast<int>(text_measure(fonts_.app_body, L"github.com/LightSuite/LightExplorer").cx) + S(8);
+    layout_.settings_link = { l + pad, t + link_top, l + pad + link_w, t + link_top + body_h };
+    layout_.settings_card = { l + pad, t + card_top, l + w - pad, t + card_bottom };
+    const int inner_l = layout_.settings_card.left + card_pad;
+    const int inner_r = layout_.settings_card.right - card_pad;
+    layout_.settings_status = { inner_l, t + status_top, inner_r, t + status_top + status_h };
+    if (show_progress)
+        layout_.settings_progress = { inner_l, t + progress_top, inner_r, t + progress_top + S(6) };
+    layout_.settings_note = { inner_l, t + note_top, inner_r, t + note_top + note_h };
+
     static const wchar_t* const kLabels[] = { L"Check for updates", L"Download & install", L"Checking...",
                                               L"Downloading...",    L"Installing...",       L"Update installed",
                                               L"Retry" };
     int bw = S(96);
     for (const wchar_t* label : kLabels)
-        bw = std::max(bw, static_cast<int>(text_measure(fonts_.body_strong, label).cx) + S(24));
-    const int btn_top = card.bottom - S(kSettingsCardPad) - S(kButtonH);
-    // Dialog buttons bottom-right: action first (left), Cancel last (right); width max(96, text+24).
-    // With Cancel hidden the adaptive action button hugs the right edge.
-    const int cw = std::max(S(96), static_cast<int>(text_measure(fonts_.body_strong, L"Cancel").cx) + S(24));
+        bw = std::max(bw, static_cast<int>(text_measure(fonts_.app_body_strong, label).cx) + S(24));
+    const int cw = std::max(S(96), static_cast<int>(text_measure(fonts_.app_body_strong, L"Cancel").cx) + S(24));
+    const int buttons_top = t + btn_top;
     if (settings_cancel_visible()) {
-        layout_.settings_cancel = { inner_r - cw, btn_top, inner_r, btn_top + S(kButtonH) };
-        layout_.settings_update = { layout_.settings_cancel.left - S(8) - bw, btn_top,
-                                    layout_.settings_cancel.left - S(8), btn_top + S(kButtonH) };
+        layout_.settings_cancel = { inner_r - cw, buttons_top, inner_r, buttons_top + S(kButtonH) };
+        layout_.settings_update = { layout_.settings_cancel.left - S(8) - bw, buttons_top,
+                                    layout_.settings_cancel.left - S(8), buttons_top + S(kButtonH) };
     } else {
-        layout_.settings_update = { inner_r - bw, btn_top, inner_r, btn_top + S(kButtonH) };
-        layout_.settings_cancel = { layout_.settings_update.left - S(8) - cw, btn_top,
-                                    layout_.settings_update.left - S(8), btn_top + S(kButtonH) };
+        layout_.settings_update = { inner_r - bw, buttons_top, inner_r, buttons_top + S(kButtonH) };
+        layout_.settings_cancel = {};
     }
 }
 

@@ -12,7 +12,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <unknwn.h>
 
+#include "core/picker_protocol.h"
 #include "core/platform.h"
 
 namespace platform {
@@ -28,7 +30,8 @@ class ExplorerApp;
 class MainWindow {
 public:
     MainWindow(HINSTANCE instance, bool dev, std::wstring start_path, int picker_mode = 0,
-               std::wstring picker_out = {});
+               std::wstring picker_out = {}, core::PickerRequest picker_request = {},
+               bool has_picker_request = false);
     ~MainWindow();
 
     bool create();
@@ -41,8 +44,10 @@ private:
     void sync_resolution_scale(int monitor_dpi, const RECT* suggested);
     void sync_window_state();
     void sync_animation_timer();
+    void sync_caret_timer();
     void paint(HDC hdc);
     void apply_theme();
+    void sync_accessible(bool force = false);
 
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -50,6 +55,11 @@ private:
     std::wstring start_path_;
     int picker_mode_ = 0;
     std::wstring picker_out_;
+    core::PickerRequest picker_request_;
+    bool has_picker_request_ = false;
+    HWND owner_hwnd_ = nullptr;
+    bool owner_disabled_ = false;
+    bool picker_ready_written_ = false;
     std::unique_ptr<platform::Win32Platform> platform_;
     std::unique_ptr<core::IconProvider> icons_;
     std::unique_ptr<ui::ExplorerApp> app_;
@@ -65,6 +75,7 @@ private:
     UINT_PTR open_timer_ = 0;
     uint64_t open_fade_start_ = 0;
     UINT_PTR coalesce_timer_ = 0;
+    UINT_PTR caret_timer_ = 0;
     uint64_t last_async_paint_ms_ = 0;
     uint64_t close_fade_start_ = 0;
     bool closing_ = false;
@@ -72,4 +83,6 @@ private:
     bool destroyed_ = false;
     bool shutdown_done_ = false;
     int exit_code_ = 0;
+    IUnknown* accessible_ = nullptr;
+    std::wstring accessible_key_;
 };

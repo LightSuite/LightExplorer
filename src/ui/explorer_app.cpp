@@ -6,6 +6,7 @@
 #include <iterator>
 
 #include "app_version.h"
+#include "core/caret_blink.h"
 #include "core/update.h"
 #include "metrics.h"
 
@@ -33,7 +34,7 @@ bool ExplorerApp::selection_inactive() const
     return !menus_.empty() || path_edit_active_ || search_focus_;
 }
 
-void ExplorerApp::initialize()
+void ExplorerApp::initialize(bool fresh_window)
 {
     core::Settings s = platform_.load_settings();
     core::settings_clamp(s);
@@ -80,7 +81,9 @@ void ExplorerApp::initialize()
         t.dir = s.sort_dir == 1 ? core::SortDirection::Descending : core::SortDirection::Ascending;
         t.group = static_cast<core::GroupField>(std::clamp(s.group_field, 0, static_cast<int>(core::GroupField::Count) - 1));
     };
-    if (s.tabs.empty()) {
+    if (fresh_window || s.tabs.empty()) {
+        // New Explorer window (taskbar click, icon, bare launch) starts at This PC like Windows;
+        // the last session's folders are not restored as the startup location.
         TabState t;
         apply_defaults(t);
         t.path = core::kThisPcPath;
@@ -103,7 +106,7 @@ void ExplorerApp::initialize()
             tabs_.push_back(std::move(t));
         }
     }
-    active_ = std::clamp(s.active_tab, 0, static_cast<int>(tabs_.size()) - 1);
+    active_ = fresh_window ? 0 : std::clamp(s.active_tab, 0, static_cast<int>(tabs_.size()) - 1);
     drives_.clear();
     pending_select_.clear();
     menus_.clear();
@@ -271,9 +274,10 @@ void ExplorerApp::shutdown()
         }
     }
     cancel_pending_thumbs();
-    platform_.save_settings(current_settings());
+    if (picker_mode_ == 0)
+        platform_.save_settings(current_settings());
     // Do not leave a live-looking LightLink snapshot behind (DEV never wrote one).
-    if (!platform_.is_dev() && lightlink_ever_published_)
+    if (picker_mode_ == 0 && !platform_.is_dev() && lightlink_ever_published_)
         platform_.lightlink_clear_state();
     lightlink_ever_published_ = false;
     lightlink_last_state_.clear();
@@ -355,6 +359,12 @@ void ExplorerApp::load_tab(int tab_index)
         t.enum_token.reset();
     }
     cancel_pending_thumbs();
+    cancel_tab_search(t);
+    clear_typeahead();
+    ++t.search_generation;
+    t.search_active = false;
+    t.search_loading = false;
+    t.search_folder.clear();
     const uint64_t gen = next_generation_++;
     t.generation = gen;
     t.loading = true;
@@ -469,12 +479,23 @@ void ExplorerApp::rebuild_items(int tab_index, bool keep_selection, bool partial
         want = pending_select_;
     pending_select_.clear();
 
+    const bool recursive_search = !t.search.empty() && !core::is_this_pc(t.path);
+    const std::vector<core::FileEntry>& source = recursive_search ? t.search_results : t.all_entries;
     std::vector<core::FileEntry> filtered;
-    filtered.reserve(t.all_entries.size());
-    for (const auto& e : t.all_entries) {
+    filtered.reserve(source.size());
+    for (const auto& e : source) {
         if (!show_hidden_ && e.is_hidden)
             continue;
-        if (!core::matches_filter(e, t.search, show_extensions_))
+        if (picker_mode_ == static_cast<int>(core::PickerMode::PickFolder) && !e.is_dir)
+            continue;
+        if (picker_mode_ != 0 && core::picker_mode_allows_filters(picker_mode_) &&
+            !picker_request_.filters.empty()) {
+            const int fi = std::clamp(picker_filter_index_, 0,
+                                      static_cast<int>(picker_request_.filters.size()) - 1);
+            if (!core::picker_entry_allowed(e.name, e.is_dir, picker_request_.filters[static_cast<size_t>(fi)].pattern))
+                continue;
+        }
+        if (!recursive_search && !core::matches_filter(e, t.search, show_extensions_))
             continue;
         filtered.push_back(e);
     }
@@ -652,7 +673,13 @@ void ExplorerApp::select_arrangement_item(int index, bool ctrl, bool shift)
         return;
     TabState& t = tab();
     const int count = static_cast<int>(t.arrangement.items.size());
+    if (picker_mode_ != 0 && (!picker_request_.multi_select || picker_mode_ != 2)) {
+        ctrl = false;
+        shift = false;
+    }
     core::apply_click_selection(t.selected, count, index, ctrl, shift, t.anchor);
+    if (picker_mode_ != 0 && !picker_field_focus_)
+        picker_update_field_from_selection();
     update_preview_text();
     relayout();
     invalidate();
@@ -746,7 +773,13 @@ void ExplorerApp::navigate(const std::wstring& path)
     notice_.clear();
     notice_error_ = false;
     pending_select_.clear();
+    if (picker_mode_ != 0 && picker_field_focus_) {
+        picker_field_focus_ = false;
+        picker_field_replace_ = false;
+    }
     load_tab(active_);
+    if (picker_mode_ != 0)
+        picker_navigate_field();
 }
 
 void ExplorerApp::go_back()
@@ -767,6 +800,8 @@ void ExplorerApp::go_back()
     close_menus();
     pending_select_.clear();
     load_tab(active_);
+    if (picker_mode_ != 0)
+        picker_navigate_field();
 }
 
 void ExplorerApp::go_forward()
@@ -787,6 +822,8 @@ void ExplorerApp::go_forward()
     close_menus();
     pending_select_.clear();
     load_tab(active_);
+    if (picker_mode_ != 0)
+        picker_navigate_field();
 }
 
 void ExplorerApp::go_up()
@@ -806,12 +843,16 @@ void ExplorerApp::refresh()
     close_menus();
     cancel_rename();
     path_edit_active_ = false;
+    // Files may have changed on disk: drop cached search indexes for this folder/ancestors.
+    platform_.invalidate_search_cache(tab().path);
     platform_.request_drives([this](std::vector<core::DriveInfo> d) {
         drives_ = std::move(d);
         relayout();
         invalidate();
     });
     refresh_with_selection();
+    if (!tab().search.empty())
+        apply_search_change();
 }
 
 void ExplorerApp::new_tab()
@@ -902,10 +943,21 @@ void ExplorerApp::open_item(int arrangement_index)
     if (idx < 0 || static_cast<size_t>(idx) >= t.entries.size())
         return;
     const core::FileEntry entry = t.entries[static_cast<size_t>(idx)];
-    if (entry.is_dir)
+    if (entry.is_dir) {
         navigate(entry.path);
-    else
-        platform_.open_path(entry.path);
+        if (picker_mode_ == static_cast<int>(core::PickerMode::SaveFile))
+            picker_field_text_ = entry.name;
+        return;
+    }
+    if (picker_mode_ != 0) {
+        // Open/Save: double-clicking a file fills the field and confirms the picker.
+        picker_field_text_ = entry.name;
+        picker_field_replace_ = false;
+        picker_field_focus_ = false;
+        picker_confirm();
+        return;
+    }
+    platform_.open_path(entry.path);
 }
 
 void ExplorerApp::open_selected()
@@ -927,6 +979,7 @@ void ExplorerApp::begin_path_edit()
     cancel_rename();
     search_focus_ = false;
     path_edit_active_ = true;
+    reset_caret_clock();
     path_edit_text_ = core::is_this_pc(tab().path) ? L"This PC" : tab().path;
     path_edit_replace_ = true;
     relayout();
@@ -968,6 +1021,179 @@ void ExplorerApp::cancel_path_edit()
     invalidate();
 }
 
+void ExplorerApp::cancel_tab_search(TabState& t)
+{
+    if (t.search_token) {
+        platform_.cancel_search(t.search_token);
+        t.search_token.reset();
+    }
+}
+
+void ExplorerApp::apply_search_change()
+{
+    if (tabs_.empty())
+        return;
+    const int tab_index = active_;
+    TabState& t = tab();
+    cancel_tab_search(t);
+    t.search_results.clear();
+    t.search_active = false;
+    t.search_loading = false;
+    t.search_folder.clear();
+    t.search_preserve = selected_paths();
+    t.scroll_y = 0;
+    const uint64_t gen = next_generation_++;
+    t.search_generation = gen;
+    if (t.search.empty() || core::is_this_pc(t.path)) {
+        t.search_preserve.clear();
+        rebuild_items(tab_index, false);
+        return;
+    }
+    t.search_active = true;
+    t.search_loading = true;
+    t.search_folder = t.path;
+    // Keep the current selection while typing/filtering (Windows search does not clear it
+    // until results without that item arrive).
+    rebuild_items(tab_index, false);  // shows "Searching..." until first batch
+    t.search_token = platform_.request_search(
+        t.path, t.search, show_hidden_, gen,
+        [this, tab_index, gen](core::SearchResult r) { on_search_batch(tab_index, gen, std::move(r)); });
+}
+
+void ExplorerApp::on_search_batch(int tab_index, uint64_t generation, core::SearchResult result)
+{
+    if (tab_index < 0 || static_cast<size_t>(tab_index) >= tabs_.size())
+        return;
+    TabState& t = tabs_[static_cast<size_t>(tab_index)];
+    if (t.search_generation != generation || result.cancelled)
+        return;
+    if (t.search.empty() || !t.search_active || !core::iequals(result.folder, t.search_folder))
+        return;
+    if (!result.entries.empty()) {
+        if (t.search_results.capacity() < t.search_results.size() + result.entries.size())
+            t.search_results.reserve(t.search_results.size() + result.entries.size() + 64);
+        t.search_results.insert(t.search_results.end(), std::make_move_iterator(result.entries.begin()),
+                                std::make_move_iterator(result.entries.end()));
+    }
+    if (result.done)
+        t.search_loading = false;
+    if (!result.entries.empty() || result.done) {
+        if (!t.search_preserve.empty()) {
+            pending_select_ = std::move(t.search_preserve);
+            t.search_preserve.clear();
+            rebuild_items(tab_index, false, false);
+        } else {
+            rebuild_items(tab_index, true, false);
+        }
+        if (tab_index == active_)
+            relayout();
+    }
+}
+
+int ExplorerApp::caret_blink_ms() const
+{
+    if (caret_blink_override_ >= 0)
+        return caret_blink_override_;
+    // GetCaretBlinkTime() reads the user's Windows caret blink setting (ms; INFINITE = solid).
+    const UINT raw = GetCaretBlinkTime();
+    return core::caret_blink_interval_ms(static_cast<uint32_t>(raw));
+}
+
+bool ExplorerApp::any_text_edit_focused() const
+{
+    // Single place listing every in-window editable field.
+    return search_focus_ || path_edit_active_ || rename_active_ || picker_field_focus_;
+}
+
+bool ExplorerApp::caret_blinking() const
+{
+    return any_text_edit_focused();
+}
+
+void ExplorerApp::reset_caret_clock()
+{
+    caret_epoch_ms_ = menu_clock_now();
+}
+
+bool ExplorerApp::caret_visible() const
+{
+    if (!any_text_edit_focused())
+        return false;
+    return core::caret_visible_at(menu_clock_now(), caret_epoch_ms_, caret_blink_ms());
+}
+
+void ExplorerApp::clear_typeahead()
+{
+    typeahead_buffer_.clear();
+    typeahead_last_ms_ = 0;
+    typeahead_start_index_ = 0;
+}
+
+void ExplorerApp::apply_typeahead(wchar_t ch)
+{
+    if (tabs_.empty())
+        return;
+    TabState& t = tab();
+    const int count = static_cast<int>(t.arrangement.items.size());
+    if (count <= 0)
+        return;
+    constexpr uint64_t kTypeAheadIdleMs = 1000;
+    const uint64_t now = menu_clock_now();
+    const bool new_session = typeahead_buffer_.empty() || now < typeahead_last_ms_ ||
+                             now - typeahead_last_ms_ > kTypeAheadIdleMs;
+    const wchar_t lower = static_cast<wchar_t>(std::towlower(ch));
+    const int cur = core::first_selected(t.selected);
+    const int current = cur >= 0 ? cur : t.anchor;
+    bool cycle = false;
+    if (new_session) {
+        typeahead_buffer_.assign(1, lower);
+        typeahead_start_index_ = current >= 0 ? current : 0;
+    } else if (typeahead_buffer_.size() == 1 && lower == typeahead_buffer_[0]) {
+        // Same letter again (including auto-repeat): move to the next matching item.
+        cycle = true;
+        typeahead_start_index_ = current >= 0 ? (current + 1) % count : 0;
+    } else {
+        typeahead_buffer_.push_back(lower);
+    }
+    typeahead_last_ms_ = now;
+
+    auto starts_with = [&](const core::FileEntry& e, const std::wstring& prefix) {
+        if (prefix.empty())
+            return false;
+        const std::wstring shown = core::to_lower(core::display_name(e.name, e.is_dir, show_extensions_));
+        const std::wstring actual = core::to_lower(e.name);
+        return shown.rfind(prefix, 0) == 0 || actual.rfind(prefix, 0) == 0;
+    };
+    auto find_match = [&](std::wstring prefix, int start) -> int {
+        if (prefix.empty())
+            return -1;
+        const int begin = ((start % count) + count) % count;
+        for (int step = 0; step < count; ++step) {
+            const int i = (begin + step) % count;
+            const int idx = t.arrangement.items[static_cast<size_t>(i)].index;
+            if (idx < 0 || static_cast<size_t>(idx) >= t.entries.size())
+                continue;
+            if (starts_with(t.entries[static_cast<size_t>(idx)], prefix))
+                return i;
+        }
+        return -1;
+    };
+    const int start = ((typeahead_start_index_ % count) + count) % count;
+    int found = find_match(typeahead_buffer_, start);
+    if (found < 0 && typeahead_buffer_.size() > 1) {
+        // Multi-letter prefix with no match: fall back to the last typed letter (Explorer-like).
+        typeahead_buffer_.assign(1, lower);
+        found = find_match(typeahead_buffer_, start);
+    }
+    (void)cycle;
+    if (found < 0)
+        return;
+    select_arrangement_item(found, false, false);
+    ensure_visible(found);
+    relayout();
+    invalidate();
+}
+
 void ExplorerApp::begin_search()
 {
     if (tabs_.empty())
@@ -976,6 +1202,7 @@ void ExplorerApp::begin_search()
     cancel_rename();
     path_edit_active_ = false;
     search_focus_ = true;
+    reset_caret_clock();
     relayout();
     invalidate();
 }
@@ -988,7 +1215,7 @@ void ExplorerApp::end_search_focus(bool clear_query)
     if (clear_query && !t.search.empty()) {
         t.search.clear();
         t.scroll_y = 0;
-        rebuild_items(active_, false);
+        apply_search_change();
     }
     search_focus_ = false;
     relayout();
@@ -1017,6 +1244,7 @@ void ExplorerApp::begin_rename()
     rename_original_ = e.name;
     rename_text_ = e.name;
     rename_replace_ = true;
+    reset_caret_clock();
     search_focus_ = false;
     path_edit_active_ = false;
     relayout();
@@ -1709,7 +1937,10 @@ void ExplorerApp::toggle_hidden()
 {
     show_hidden_ = !show_hidden_;
     pending_select_ = selected_paths();
+    const bool had_search = !tabs_.empty() && !tab().search.empty();
     load_tab(active_);
+    if (had_search)
+        apply_search_change();
     relayout();
     invalidate();
 }
@@ -1743,36 +1974,353 @@ void ExplorerApp::toggle_item_check_boxes()
 
 // ---- menus ----
 
-bool ExplorerApp::picker_confirm()
+void ExplorerApp::set_picker_mode(int mode, const std::wstring& out_path)
 {
-    if (picker_mode_ == 0 || picker_out_.empty())
-        return false;
-    std::vector<std::wstring> paths;
-    if (picker_mode_ == 1) {
-        if (tabs_.empty() || core::is_this_pc(tab().path))
-            return false;
-        paths.push_back(tab().path);
-    } else {
-        paths = selected_paths();
-        if (paths.empty())
-            return false;
+    core::PickerRequest req;
+    req.mode = mode;
+    req.legacy_out_path = out_path;
+    req.title = core::picker_default_title(mode);
+    req.ok_label = core::picker_default_ok_label(mode);
+    if (core::picker_mode_allows_filters(mode))
+        req.filters.push_back(core::PickerFilter{ L"All files (*.*)", L"*.*" });
+    req.multi_select = mode == static_cast<int>(core::PickerMode::OpenFiles);
+    req.initial_dir = picker_initial_dir_;
+    set_picker_request(req);
+}
+
+void ExplorerApp::set_picker_request(const core::PickerRequest& raw)
+{
+    core::PickerRequest req = raw;
+    if (req.mode != static_cast<int>(core::PickerMode::PickFolder) &&
+        req.mode != static_cast<int>(core::PickerMode::OpenFiles) &&
+        req.mode != static_cast<int>(core::PickerMode::SaveFile))
+        req.mode = static_cast<int>(core::PickerMode::OpenFiles);
+    if (req.filters.empty() && core::picker_mode_allows_filters(req.mode))
+        req.filters.push_back(core::PickerFilter{ L"All files (*.*)", L"*.*" });
+    if (req.title.empty())
+        req.title = core::picker_default_title(req.mode);
+    if (req.ok_label.empty())
+        req.ok_label = core::picker_default_ok_label(req.mode);
+    picker_request_ = std::move(req);
+    picker_mode_ = picker_request_.mode;
+    picker_out_ = picker_request_.legacy_out_path;
+    picker_legacy_ = !picker_out_.empty();
+    picker_filter_index_ = 0;
+    picker_field_focus_ = false;
+    picker_field_replace_ = false;
+    picker_field_edited_ = false;
+    picker_help_active_ = false;
+    picker_overwrite_active_ = false;
+    picker_overwrite_path_.clear();
+    picker_result_written_ = false;
+    menus_.clear();
+    hover_ = Hit{};
+    pressed_ = Hit{};
+    settings_active_ = false;
+    columns_dialog_active_ = false;
+    rename_active_ = false;
+    path_edit_active_ = false;
+    search_focus_ = false;
+    marquee_active_ = false;
+
+    // Picker defaults: Windows 11 file dialog view, no preview/details panes, single tab,
+    // navigation pane with the literal Win11 known-folder list.
+    show_hidden_ = picker_request_.show_hidden;
+    show_extensions_ = true;
+    show_nav_pane_ = true;
+    compact_view_ = false;
+    item_check_boxes_ = false;
+    preview_pane_ = false;
+    details_pane_ = false;
+    pinned_.clear();
+    columns_ = core::default_column_prefs();
+    // Compact Win11 dialog column widths so Name/Date/Type/Size fit the dialog viewport
+    // without a horizontal scrollbar at the default 840 px window width.
+    for (auto& col : columns_) {
+        switch (static_cast<core::ColumnId>(col.id)) {
+        case core::ColumnId::Name: col.width = 250; break;
+        case core::ColumnId::DateModified: col.width = 140; break;
+        case core::ColumnId::Type: col.width = 130; break;
+        case core::ColumnId::Size: col.width = 70; break;
+        case core::ColumnId::DateCreated: col.width = 140; break;
+        default: break;
+        }
     }
-    std::wstring data;
-    data.push_back(static_cast<wchar_t>(0xFEFF));
-    for (size_t i = 0; i < paths.size(); ++i) {
-        if (i)
-            data += L"\r\n";
-        data += paths[i];
+    detail_h_scroll_ = 0;
+    tabs_.clear();
+    TabState t;
+    t.view = core::ViewMode::Details;
+    t.sort = core::SortField::Name;
+    t.dir = core::SortDirection::Ascending;
+    t.group = core::GroupField::None;
+    std::wstring initial = core::trim(picker_request_.initial_dir);
+    if (!initial.empty()) {
+        initial = core::normalize_path_lexical(initial);
+        if (!core::is_this_pc(initial) && !platform_.dir_exists(initial)) {
+            const std::wstring parent = core::parent_path(initial);
+            initial = (!parent.empty() && platform_.dir_exists(parent)) ? parent : std::wstring();
+        }
     }
-    HANDLE file = CreateFileW(picker_out_.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE)
-        return false;
-    DWORD written = 0;
-    WriteFile(file, data.data(), static_cast<DWORD>(data.size() * sizeof(wchar_t)), &written, nullptr);
-    CloseHandle(file);
+    if (initial.empty() || (!core::is_this_pc(initial) && !platform_.dir_exists(initial)))
+        initial = core::kThisPcPath;
+    t.path = initial;
+    tabs_.push_back(std::move(t));
+    active_ = 0;
+    pending_select_.clear();
+    if (picker_mode_ == static_cast<int>(core::PickerMode::PickFolder))
+        picker_field_text_ = core::is_this_pc(initial) ? L"" : initial;
+    else
+        picker_field_text_ = picker_request_.filename;
+    load_tab(active_);
+    relayout();
+    invalidate();
+}
+
+std::wstring ExplorerApp::picker_ok_label() const
+{
+    if (!picker_request_.ok_label.empty())
+        return picker_request_.ok_label;
+    return core::picker_default_ok_label(picker_mode_);
+}
+
+void ExplorerApp::picker_update_field_from_selection()
+{
+    if (tabs_.empty())
+        return;
+    if (picker_mode_ == static_cast<int>(core::PickerMode::PickFolder)) {
+        picker_field_text_ = core::is_this_pc(tab().path) ? L"" : tab().path;
+        return;
+    }
+    const auto entries = selected_entries();
+    if (!entries.empty()) {
+        picker_field_text_ = entries[0]->name;
+        picker_field_replace_ = false;
+        picker_field_edited_ = false;
+    } else if (picker_mode_ == static_cast<int>(core::PickerMode::OpenFiles)) {
+        picker_field_text_.clear();
+        picker_field_replace_ = false;
+    }
+}
+
+void ExplorerApp::picker_navigate_field()
+{
+    if (tabs_.empty())
+        return;
+    if (picker_mode_ == static_cast<int>(core::PickerMode::PickFolder)) {
+        picker_field_text_ = core::is_this_pc(tab().path) ? L"" : tab().path;
+        picker_field_focus_ = false;
+    } else if (picker_mode_ == static_cast<int>(core::PickerMode::OpenFiles)) {
+        if (!picker_field_focus_)
+            picker_field_text_.clear();
+        picker_field_replace_ = false;
+        picker_field_edited_ = false;
+    }
+}
+
+std::wstring ExplorerApp::picker_resolve_save_path(const std::wstring& typed) const
+{
+    if (typed.empty() || tabs_.empty())
+        return std::wstring();
+    std::wstring target = typed;
+    const bool absolute = (target.size() >= 2 && target[1] == L':') ||
+                          target.rfind(L"\\\\", 0) == 0 || target.rfind(L"//", 0) == 0;
+    if (!absolute) {
+        if (core::is_this_pc(tab().path))
+            return std::wstring();
+        target = core::join_path(tab().path, target);
+    }
+    target = core::normalize_path_lexical(target);
+    std::wstring ext = picker_request_.default_extension;
+    while (!ext.empty() && ext.front() == L'.')
+        ext.erase(ext.begin());
+    if (!ext.empty() && core::extension_lower(target).empty())
+        target += L"." + ext;
+    return target;
+}
+
+void ExplorerApp::picker_finish_ok(const std::vector<std::wstring>& paths)
+{
+    if (paths.empty())
+        return;
+    picker_result_written_ = true;
+    picker_last_paths_ = paths;
+    if (!picker_out_.empty()) {
+        // Backward-compatible LightTaskMgr legacy output: BOM + paths separated by CRLF.
+        std::wstring data;
+        data.push_back(static_cast<wchar_t>(0xFEFF));
+        for (size_t i = 0; i < paths.size(); ++i) {
+            if (i)
+                data += L"\r\n";
+            data += paths[i];
+        }
+        HANDLE file = CreateFileW(picker_out_.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(file, data.data(), static_cast<DWORD>(data.size() * sizeof(wchar_t)), &written, nullptr);
+            CloseHandle(file);
+        }
+    }
+    if (!picker_request_.result_path.empty()) {
+        core::PickerResult result;
+        result.status = core::PickerResult::Status::Ok;
+        result.paths = paths;
+        core::write_picker_text_file(picker_request_.result_path, core::picker_result_serialize(result));
+    }
     if (on_close_)
         on_close_();
+}
+
+void ExplorerApp::picker_finish_cancel()
+{
+    if (picker_result_written_)
+        return;
+    picker_result_written_ = true;
+    if (!picker_request_.result_path.empty()) {
+        core::PickerResult result;
+        result.status = core::PickerResult::Status::Cancel;
+        core::write_picker_text_file(picker_request_.result_path, core::picker_result_serialize(result));
+    }
+    if (on_close_)
+        on_close_();
+}
+
+void ExplorerApp::picker_finish_error(const std::wstring& message)
+{
+    if (picker_result_written_)
+        return;
+    picker_result_written_ = true;
+    if (!picker_request_.result_path.empty()) {
+        core::PickerResult result;
+        result.status = core::PickerResult::Status::Error;
+        result.error = message.empty() ? L"picker error" : message;
+        core::write_picker_text_file(picker_request_.result_path, core::picker_result_serialize(result));
+    }
+    if (on_close_)
+        on_close_();
+}
+
+void ExplorerApp::picker_auto_finish(const std::wstring& auto_result)
+{
+    if (picker_mode_ == 0)
+        return;
+    if (auto_result == L"cancel") {
+        picker_finish_cancel();
+    } else if (auto_result.rfind(L"ok:", 0) == 0) {
+        std::vector<std::wstring> paths;
+        std::wstring list = auto_result.substr(3);
+        size_t start = 0;
+        while (start <= list.size()) {
+            size_t end = list.find(L'|', start);
+            if (end == std::wstring::npos)
+                end = list.size();
+            const std::wstring item = list.substr(start, end - start);
+            if (!item.empty())
+                paths.push_back(item);
+            if (end == list.size())
+                break;
+            start = end + 1;
+        }
+        picker_finish_ok(paths);
+    } else if (auto_result.rfind(L"error", 0) == 0) {
+        const size_t colon = auto_result.find(L':');
+        picker_finish_error(colon == std::wstring::npos ? L"auto error" : auto_result.substr(colon + 1));
+    }
+}
+
+bool ExplorerApp::picker_confirm()
+{
+    if (picker_mode_ == 0 || tabs_.empty())
+        return false;
+    if (picker_overwrite_active_) {
+        if (picker_overwrite_path_.empty())
+            return false;
+        const std::wstring target = picker_overwrite_path_;
+        picker_overwrite_path_.clear();
+        picker_overwrite_active_ = false;
+        picker_finish_ok({ target });
+        return true;
+    }
+    const core::PickerMode mode = static_cast<core::PickerMode>(picker_mode_);
+    const std::wstring typed = core::trim(picker_field_text_);
+    if (mode == core::PickerMode::PickFolder) {
+        std::wstring candidate;
+        if (!typed.empty()) {
+            const std::wstring norm = core::normalize_path_lexical(typed);
+            if (platform_.dir_exists(norm))
+                candidate = norm;
+        }
+        if (candidate.empty() && !core::is_this_pc(tab().path) && platform_.dir_exists(tab().path))
+            candidate = tab().path;
+        if (candidate.empty()) {
+            set_notice(L"Open a folder, then select it.", false);
+            return false;
+        }
+        picker_finish_ok({ candidate });
+        return true;
+    }
+    if (mode == core::PickerMode::OpenFiles) {
+        // Typed absolute/relative path wins when the user edited the field and it resolves.
+        if (picker_field_edited_ && !typed.empty()) {
+            const bool absolute = (typed.size() >= 2 && typed[1] == L':') ||
+                                  typed.rfind(L"\\\\", 0) == 0 || typed.rfind(L"//", 0) == 0;
+            std::wstring candidate = typed;
+            if (!absolute && !core::is_this_pc(tab().path))
+                candidate = core::join_path(tab().path, typed);
+            candidate = core::normalize_path_lexical(candidate);
+            if (platform_.dir_exists(candidate)) {
+                picker_field_text_.clear();
+                picker_field_focus_ = false;
+                picker_field_edited_ = false;
+                navigate(candidate);
+                return false;
+            }
+            if (platform_.file_exists(candidate)) {
+                picker_finish_ok({ candidate });
+                return true;
+            }
+        }
+        const auto entries = selected_entries();
+        if (entries.size() == 1 && entries[0]->is_dir) {
+            // Open dialog: selecting a folder and pressing Open enters it.
+            const std::wstring dir = entries[0]->path;
+            picker_field_text_.clear();
+            picker_field_focus_ = false;
+            picker_field_edited_ = false;
+            navigate(dir);
+            return false;
+        }
+        std::vector<std::wstring> paths = selected_paths();
+        if (paths.empty())
+            return false;
+        if (!picker_request_.multi_select)
+            paths.resize(1);
+        picker_finish_ok(paths);
+        return true;
+    }
+    // Save mode: typed file name resolved against the current folder, default extension applied,
+    // and existing files ask for overwrite confirmation before returning.
+    if (typed.empty())
+        return false;
+    const std::wstring target = picker_resolve_save_path(typed);
+    if (target.empty())
+        return false;
+    if (platform_.dir_exists(target)) {
+        picker_field_text_.clear();
+        picker_field_focus_ = false;
+        picker_field_edited_ = false;
+        navigate(target);
+        return false;
+    }
+    const bool exists = platform_.file_exists(target);
+    if (picker_request_.overwrite_prompt && exists) {
+        picker_overwrite_active_ = true;
+        picker_overwrite_path_ = target;
+        relayout();
+        invalidate();
+        return false;
+    }
+    picker_finish_ok({ target });
     return true;
 }
 
@@ -1795,13 +2343,17 @@ void ExplorerApp::open_anchored_menu(MenuKind kind)
     }
     RECT anchor_rect{};
     switch (kind) {
-    case MenuKind::View: anchor_rect = layout_.btn_view; break;
+    case MenuKind::View: anchor_rect = picker_mode_ != 0 ? layout_.picker_view : layout_.btn_view; break;
     case MenuKind::Sort: anchor_rect = layout_.btn_sort; break;
     case MenuKind::New: anchor_rect = layout_.btn_new; break;
     case MenuKind::More: anchor_rect = layout_.btn_more; break;
+    case MenuKind::PickerOrganize: anchor_rect = layout_.picker_organize; break;
+    case MenuKind::PickerFilter: anchor_rect = layout_.picker_filter; break;
     default: return;
     }
-    const int y = (kind == MenuKind::More) ? S(kTopH) + S(2) : S(kTopH) + S(6);
+    const int y = (kind == MenuKind::More) ? S(kTopH) + S(2)
+                  : (picker_mode_ != 0 ? S(kTabStripH + kNavRowH + kNavDividerH + kPickerCmdH) + S(2)
+                                       : S(kTopH) + S(6));
     if (kind == MenuKind::View && anchor_rect.right <= anchor_rect.left)
         anchor_rect = RECT{ S(380), 0, S(450), 0 };
     POINT anchor{ anchor_rect.left, y };
@@ -1811,6 +2363,7 @@ void ExplorerApp::open_anchored_menu(MenuKind kind)
 void ExplorerApp::open_menu(MenuKind kind, POINT anchor, bool from_context)
 {
     pending_submenu_kind_ = MenuKind::None;
+    clear_typeahead();
     menus_.clear();
     Menu m;
     m.kind = kind;
@@ -2069,6 +2622,33 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
     const int count = static_cast<int>(t.arrangement.items.size());
 
     switch (kind) {
+    case MenuKind::PickerOrganize: {
+        const bool can_items = selected > 0 && !this_pc;
+        add(L"Cut", Command::PickerOrganizeCut, IconId::CmdCut, false, false, can_items);
+        add(L"Copy", Command::PickerOrganizeCopy, IconId::CmdCopy, false, false, can_items);
+        add(L"Paste", Command::PickerOrganizePaste, IconId::CmdPaste, false, false, cmd_paste_enabled());
+        add(L"Rename", Command::PickerOrganizeRename, IconId::CmdRename, false, false, can_items && selected == 1);
+        add(L"Delete", Command::PickerOrganizeDelete, IconId::CmdDelete, false, false, can_items);
+        add_sep();
+        add(L"Select all", Command::PickerOrganizeSelectAll, IconId::MoreSelectAll, false, false, count > 0);
+        add(L"Refresh", Command::PickerOrganizeRefresh, IconId::None, false, false, true);
+        return items;
+    }
+    case MenuKind::PickerFilter: {
+        const auto& filters = picker_request_.filters;
+        for (size_t i = 0; i < filters.size(); ++i) {
+            MenuItem it;
+            it.kind = MenuItem::Kind::Item;
+            it.label = filters[i].name;
+            it.command = Command::PickerFilterSelect;
+            it.data = static_cast<int>(i);
+            it.radio = true;
+            it.checked = static_cast<int>(i) == picker_filter_index_;
+            it.enabled = true;
+            items.push_back(std::move(it));
+        }
+        return items;
+    }
     case MenuKind::View:
         add(L"Extra large icons", Command::ViewExtraLarge, IconId::ViewExtraLarge, t.view == core::ViewMode::ExtraLarge, true);
         add(L"Large icons", Command::ViewLarge, IconId::ViewLarge, t.view == core::ViewMode::Large, true);
@@ -2078,6 +2658,8 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         add(L"Details", Command::ViewDetails, IconId::ViewDetails, t.view == core::ViewMode::Details, true);
         add(L"Tiles", Command::ViewTiles, IconId::ViewTiles, t.view == core::ViewMode::Tiles, true);
         add(L"Content", Command::ViewContent, IconId::ViewContent, t.view == core::ViewMode::Content, true);
+        if (picker_mode_ != 0)
+            return items;
         add_sep();
         add(L"Details pane", Command::ToggleDetailsPane, IconId::PaneDetails, details_pane_);
         add(L"Preview pane", Command::TogglePreviewPane, IconId::PanePreview, preview_pane_, true);
@@ -2155,8 +2737,10 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         add_sep();
         add(L"Add 'Open in LightExplorer' to folder menu", Command::MoreFolderVerb,
             IconId::None, platform_.shell_folder_verb_registered(), false, walls_ok);
+        items.back().toggle = true;
         add(L"Use LightExplorer as default file manager", Command::MoreDefaultManager,
             IconId::None, platform_.shell_default_manager(), false, walls_ok);
+        items.back().toggle = true;
         break;
     }
     case MenuKind::Context: {
@@ -2574,6 +3158,40 @@ void ExplorerApp::execute_command(Command command, int data)
         if (data >= 0 && platform_.invoke_shell_context_menu_command(static_cast<uint32_t>(data)))
             refresh_with_selection();
         break;
+    case Command::PickerOrganizeCut: copy_selection(true); break;
+    case Command::PickerOrganizeCopy: copy_selection(false); break;
+    case Command::PickerOrganizePaste: paste_clipboard(); break;
+    case Command::PickerOrganizeRename: begin_rename(); break;
+    case Command::PickerOrganizeDelete: request_delete(false); break;
+    case Command::PickerOrganizeSelectAll:
+        if (!tabs_.empty()) {
+            TabState& t = tab();
+            core::select_all_items(t.selected, static_cast<int>(t.arrangement.items.size()));
+            if (picker_mode_ != 0 && (!picker_request_.multi_select || picker_mode_ != 2)) {
+                const int first = core::first_selected(t.selected);
+                std::fill(t.selected.begin(), t.selected.end(), 0);
+                if (first >= 0 && static_cast<size_t>(first) < t.selected.size())
+                    t.selected[static_cast<size_t>(first)] = 1;
+            }
+            t.anchor = t.arrangement.items.empty() ? -1 : 0;
+            if (picker_mode_ != 0 && !picker_field_focus_)
+                picker_update_field_from_selection();
+            update_preview_text();
+            relayout();
+            invalidate();
+        }
+        break;
+    case Command::PickerOrganizeRefresh: refresh(); break;
+    case Command::PickerFilterSelect:
+        if (!picker_request_.filters.empty() && data >= 0 &&
+            static_cast<size_t>(data) < picker_request_.filters.size()) {
+            picker_filter_index_ = data;
+            rebuild_items(active_, true);
+            update_preview_text();
+            relayout();
+            invalidate();
+        }
+        break;
     default: break;
     }
 }
@@ -2944,11 +3562,82 @@ const wchar_t* view_mode_name(core::ViewMode view)
 
 }  // namespace
 
+ExplorerApp::AccessibleItem ExplorerApp::accessible_item() const
+{
+    AccessibleItem out;
+    if (settings_active_) {
+        out.active = true;
+        out.menu = false;
+        out.enabled = true;
+        if (settings_focus_ == 1) {
+            out.name = L"github.com/LightSuite/LightExplorer";
+        } else if (settings_focus_ == 2 && settings_cancel_visible()) {
+            out.name = L"Cancel";
+        } else {
+            switch (update_state_) {
+            case UpdateUiState::Checking: out.name = L"Checking..."; break;
+            case UpdateUiState::Available: out.name = L"Download & install"; break;
+            case UpdateUiState::Downloading: out.name = L"Downloading..."; break;
+            case UpdateUiState::Installing: out.name = L"Installing..."; break;
+            case UpdateUiState::Installed: out.name = L"Update installed"; break;
+            case UpdateUiState::Error: out.name = L"Retry"; break;
+            default: out.name = L"Check for updates"; break;
+            }
+            out.enabled = settings_update_enabled();
+        }
+        return out;
+    }
+    if (menus_.empty())
+        return out;
+    int level = -1;
+    int index = -1;
+    if (hover_.kind == Hit::Kind::MenuItem) {
+        level = 0;
+        index = hover_.index;
+    } else if (hover_.kind == Hit::Kind::SubMenuItem) {
+        level = hover_.level;
+        index = hover_.index;
+    }
+    if (level < 0 || static_cast<size_t>(level) >= menus_.size())
+        return out;
+    const Menu& menu = menus_[static_cast<size_t>(level)];
+    if (index < 0 || static_cast<size_t>(index) >= menu.items.size())
+        return out;
+    const MenuItem& item = menu.items[static_cast<size_t>(index)];
+    if (item.kind != MenuItem::Kind::Item)
+        return out;
+    out.active = true;
+    out.menu = true;
+    out.name = item.label;
+    out.enabled = item.enabled;
+    out.checked = item.checked;
+    out.radio = item.radio;
+    out.checkable = item.toggle || item.radio || item.checked;
+    return out;
+}
+
+std::wstring ExplorerApp::settings_status_text() const
+{
+    if (!update_status_.empty())
+        return update_status_;
+    return platform_.is_dev() ? L"Updates are disabled in DEV sandbox."
+                              : L"Current version v" LIGHTEXPLORER_VERSION_WIDE
+                                L". Check GitHub for the latest release.";
+}
+
+std::wstring ExplorerApp::settings_note_text() const
+{
+    return L"Updates come from GitHub Releases, are verified with SHA-256 and installed per user without "
+           L"administrator rights. LightExplorer restarts after installing. No telemetry; updates are only "
+           L"fetched when you ask.";
+}
+
 void ExplorerApp::open_settings()
 {
     close_menus();
     settings_active_ = true;
     settings_focus_ = 0;
+    settings_focus_visible_ = false;
     hover_ = Hit{};
     relayout();
     invalidate();
@@ -2980,6 +3669,7 @@ void ExplorerApp::settings_start_check()
     update_progress_ = 0;
     update_error_stage_ = 0;
     update_available_ = false;
+    relayout();
     invalidate();
     platform_.check_for_updates([this](core::UpdateCheckResult result) { on_update_checked(std::move(result)); });
 }
@@ -3007,6 +3697,7 @@ void ExplorerApp::settings_start_install()
     update_state_ = UpdateUiState::Installing;
     update_status_ = L"Installing update. LightExplorer will restart to finish.";
     update_error_stage_ = 2;
+    relayout();
     invalidate();
     platform_.install_update([this](core::UpdateInstallResult result) {
         on_update_installed(std::move(result));
@@ -3051,6 +3742,8 @@ void ExplorerApp::on_update_checked(core::UpdateCheckResult result)
         update_error_stage_ = 0;
         update_available_ = false;
         update_status_ = result.error.empty() ? L"Could not check for updates." : result.error;
+        settings_clamp_focus();
+        relayout();
         invalidate();
         return;
     }
@@ -3064,6 +3757,7 @@ void ExplorerApp::on_update_checked(core::UpdateCheckResult result)
         update_status_ = L"Version " + result.latest_version + L" is available.";
     }
     settings_clamp_focus();
+    relayout();
     invalidate();
 }
 
@@ -3113,6 +3807,7 @@ void ExplorerApp::on_update_installed(core::UpdateInstallResult result)
         update_error_stage_ = 2;
         update_status_ = result.error.empty() ? L"Could not install the update." : result.error;
         settings_clamp_focus();
+        relayout();
         invalidate();
         return;
     }
@@ -3120,6 +3815,7 @@ void ExplorerApp::on_update_installed(core::UpdateInstallResult result)
     update_status_ = L"Update installed. LightExplorer will restart.";
     update_progress_ = 100;
     settings_clamp_focus();
+    relayout();
     invalidate();
     // Real host: close now so the silent setup (waiting on our PID) can replace the exe and
     // relaunch. In the harness on_close_ is unset, so the Installed state stays inspectable.
@@ -3138,6 +3834,7 @@ void ExplorerApp::settings_move_focus(int delta)
 {
     const int count = update_state_ == UpdateUiState::Downloading ? 3 : 2;
     settings_focus_ = ((settings_focus_ + delta) % count + count) % count;
+    settings_focus_visible_ = true;
     invalidate();
 }
 

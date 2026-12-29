@@ -733,7 +733,7 @@ void text_draw(IDWriteBitmapRenderTarget* target, HDC canvas_dc, int canvas_widt
             for (int y = gby; y < gby + gbh; ++y)
                 memset(dib.bits + static_cast<size_t>(y * dib.stride + gbx), 0xFF,
                        static_cast<size_t>(gbw) * sizeof(uint32_t));
-            BitmapTextRenderer black(target, g_rendering_params, RGB(0, 0, 0));
+            BitmapTextRenderer black(target, g_rendering_params, 0);  // black mask
             layout_entry.layout->Draw(nullptr, &black, static_cast<FLOAT>(draw_left),
                                       static_cast<FLOAT>(draw_top));
             GdiFlush();
@@ -830,4 +830,63 @@ SIZE text_measure(const UiFont& font, const std::wstring& value)
         evict_some_entries(g_measure_cache);
     g_measure_cache.emplace(std::move(key), size);
     return size;
+}
+
+std::vector<std::wstring> text_wrap_measure(const UiFont& font, const std::wstring& text,
+                                            int max_width, int max_lines)
+{
+    std::vector<std::wstring> lines;
+    if (max_width <= 0 || max_lines <= 0)
+        return lines;
+    size_t pos = 0;
+    while (pos <= text.size() && static_cast<int>(lines.size()) < max_lines) {
+        size_t eol = text.find(L'\n', pos);
+        if (eol == std::wstring::npos)
+            eol = text.size();
+        std::wstring para = text.substr(pos, eol - pos);
+        if (!para.empty() && para.back() == L'\r')
+            para.pop_back();
+        pos = eol + 1;
+        if (para.empty()) {
+            if (static_cast<int>(lines.size()) < max_lines)
+                lines.push_back(std::wstring());
+            continue;
+        }
+        size_t wpos = 0;
+        std::wstring line;
+        while (wpos < para.size() && static_cast<int>(lines.size()) < max_lines) {
+            while (wpos < para.size() && (para[wpos] == L' ' || para[wpos] == L'\t'))
+                ++wpos;
+            if (wpos >= para.size())
+                break;
+            size_t wend = wpos;
+            while (wend < para.size() && para[wend] != L' ' && para[wend] != L'\t')
+                ++wend;
+            const std::wstring word = para.substr(wpos, wend - wpos);
+            wpos = wend;
+            const std::wstring candidate = line.empty() ? word : line + L" " + word;
+            if (text_measure(font, candidate).cx <= max_width || line.empty()) {
+                if (line.empty() && text_measure(font, candidate).cx > max_width) {
+                    lines.push_back(candidate);
+                    line.clear();
+                } else {
+                    line = candidate;
+                }
+            } else {
+                lines.push_back(line);
+                line = word;
+                if (static_cast<int>(lines.size()) >= max_lines)
+                    break;
+                if (text_measure(font, line).cx > max_width) {
+                    lines.push_back(line);
+                    line.clear();
+                }
+            }
+        }
+        if (!line.empty() && static_cast<int>(lines.size()) < max_lines)
+            lines.push_back(line);
+        if (eol >= text.size())
+            break;
+    }
+    return lines;
 }

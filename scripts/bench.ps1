@@ -10,7 +10,7 @@ param(
 
 # DEV-only LightExplorer performance loop:
 #  1) synthetic fixtures under build\qa\bench\fixtures or a safe custom root
-#     (e.g. F:\LightExplorerBench\<tree> for HDD runs; never user folders/profile)
+#     (e.g. <HDD>:\LightExplorerBench\<tree> for HDD runs; never user folders/profile)
 #  2) windowless real-platform micro benchmark (LightExplorerBench.exe)
 #  3) optional process-level DEV app open/close/reopen timing (backs up/restores DEV settings;
 #     skipped when another DEV window is already running; never touches installed app).

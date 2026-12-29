@@ -62,6 +62,18 @@ RECT ExplorerApp::rename_edit_rect() const
 
 Hit ExplorerApp::hit_test(int x, int y) const
 {
+    if (picker_mode_ != 0 && picker_overwrite_active_) {
+        if (pt_in(layout_.picker_overwrite_yes, x, y))
+            return Hit{ Hit::Kind::PickerOverwriteYes, -1 };
+        if (pt_in(layout_.picker_overwrite_no, x, y))
+            return Hit{ Hit::Kind::PickerOverwriteNo, -1 };
+        return Hit{};
+    }
+    if (picker_mode_ != 0 && picker_help_active_) {
+        if (pt_in(layout_.picker_help_close, x, y))
+            return Hit{ Hit::Kind::PickerHelpClose, -1 };
+        return Hit{};
+    }
     if (settings_active_) {
         if (pt_in(layout_.settings_close, x, y))
             return Hit{ Hit::Kind::SettingsClose, -1 };
@@ -102,8 +114,24 @@ Hit ExplorerApp::hit_test(int x, int y) const
         }
         return Hit{};
     }
-    if (picker_mode_ != 0 && pt_in(layout_.picker_select, x, y))
-        return Hit{ Hit::Kind::PickerSelect, -1 };
+    if (picker_mode_ != 0) {
+        if (rect_has_area(layout_.picker_field) && pt_in(layout_.picker_field, x, y))
+            return Hit{ Hit::Kind::PickerField, -1 };
+        if (rect_has_area(layout_.picker_filter) && pt_in(layout_.picker_filter, x, y))
+            return Hit{ Hit::Kind::PickerFilter, -1 };
+        if (rect_has_area(layout_.picker_organize) && pt_in(layout_.picker_organize, x, y))
+            return Hit{ Hit::Kind::PickerOrganize, -1 };
+        if (rect_has_area(layout_.picker_new_folder) && pt_in(layout_.picker_new_folder, x, y))
+            return Hit{ Hit::Kind::PickerNewFolder, -1 };
+        if (rect_has_area(layout_.picker_view) && pt_in(layout_.picker_view, x, y))
+            return Hit{ Hit::Kind::PickerView, -1 };
+        if (rect_has_area(layout_.picker_help) && pt_in(layout_.picker_help, x, y))
+            return Hit{ Hit::Kind::PickerHelp, -1 };
+        if (rect_has_area(layout_.picker_select) && pt_in(layout_.picker_select, x, y))
+            return Hit{ Hit::Kind::PickerSelect, -1 };
+        if (rect_has_area(layout_.picker_cancel) && pt_in(layout_.picker_cancel, x, y))
+            return Hit{ Hit::Kind::PickerCancel, -1 };
+    }
     if (tabs_.empty() || x < 0 || y < 0 || x >= client_w_ || y >= client_h_)
         return Hit{};
 
@@ -507,8 +535,30 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         }
         return;
     }
+    if (picker_mode_ != 0 && picker_overwrite_active_) {
+        const Hit h = hit_test(x, y);
+        if (h.kind == Hit::Kind::PickerOverwriteYes) {
+            picker_confirm();
+        } else if (h.kind == Hit::Kind::PickerOverwriteNo) {
+            picker_overwrite_active_ = false;
+            picker_overwrite_path_.clear();
+            relayout();
+            invalidate();
+        }
+        return;
+    }
+    if (picker_mode_ != 0 && picker_help_active_) {
+        const Hit h = hit_test(x, y);
+        picker_help_active_ = false;
+        relayout();
+        invalidate();
+        if (h.kind == Hit::Kind::PickerHelpClose)
+            return;
+        return;
+    }
     if (settings_active_) {
         const Hit h = hit_test(x, y);
+        settings_focus_visible_ = false;
         if (h.kind == Hit::Kind::SettingsClose) {
             close_settings();
         } else if (h.kind == Hit::Kind::SettingsUpdate) {
@@ -564,9 +614,68 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         return;
     }
 
-    if (picker_mode_ != 0 && pt_in(layout_.picker_select, x, y)) {
-        picker_confirm();
-        return;
+    if (picker_mode_ != 0) {
+        const Hit h = hit_test(x, y);
+        if (h.kind != Hit::Kind::PickerField) {
+            picker_field_focus_ = false;
+            picker_field_replace_ = false;
+        }
+        if (h.kind == Hit::Kind::PickerSelect) {
+            picker_confirm();
+            return;
+        }
+        if (h.kind == Hit::Kind::PickerCancel) {
+            picker_finish_cancel();
+            return;
+        }
+        if (h.kind == Hit::Kind::PickerField) {
+            if (search_focus_) {
+                search_focus_ = false;
+            }
+            picker_field_focus_ = true;
+            picker_field_replace_ = !picker_field_text_.empty();
+            picker_field_edited_ = false;
+            reset_caret_clock();
+            relayout();
+            invalidate();
+            return;
+        }
+        if (h.kind == Hit::Kind::PickerFilter) {
+            picker_field_focus_ = false;
+            if (!menus_.empty() && menus_[0].kind == MenuKind::PickerFilter)
+                close_menus();
+            else
+                open_anchored_menu(MenuKind::PickerFilter);
+            return;
+        }
+        if (h.kind == Hit::Kind::PickerOrganize) {
+            picker_field_focus_ = false;
+            open_anchored_menu(MenuKind::PickerOrganize);
+            return;
+        }
+        if (h.kind == Hit::Kind::PickerNewFolder) {
+            picker_field_focus_ = false;
+            cmd_new_folder();
+            return;
+        }
+        if (h.kind == Hit::Kind::PickerView) {
+            picker_field_focus_ = false;
+            open_anchored_menu(MenuKind::View);
+            return;
+        }
+        if (h.kind == Hit::Kind::PickerHelp) {
+            picker_field_focus_ = false;
+            close_menus();
+            picker_help_active_ = !picker_help_active_;
+            relayout();
+            invalidate();
+            return;
+        }
+        if (right) {
+            // The compact picker uses Windows' own context conventions; no LightExplorer
+            // shell context menu is exposed from picker mode.
+            return;
+        }
     }
 
     if (right) {
@@ -620,6 +729,11 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
     if (tabs_.empty())
         return;
     Hit h = hit_test(x, y);
+    if (picker_mode_ != 0 && picker_field_focus_ && h.kind != Hit::Kind::PickerField) {
+        picker_field_focus_ = false;
+        picker_field_replace_ = false;
+        h = hit_test(x, y);
+    }
     if (path_edit_active_ && h.kind != Hit::Kind::Address) {
         cancel_path_edit();
         h = hit_test(x, y);
@@ -873,6 +987,25 @@ void ExplorerApp::mouse_wheel(int delta, bool horizontal)
 
 bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
 {
+    if (picker_mode_ != 0 && picker_overwrite_active_) {
+        if (vk == VK_ESCAPE) {
+            picker_overwrite_active_ = false;
+            picker_overwrite_path_.clear();
+            relayout();
+            invalidate();
+        } else if (vk == VK_RETURN) {
+            picker_confirm();
+        }
+        return true;
+    }
+    if (picker_mode_ != 0 && picker_help_active_) {
+        if (vk == VK_ESCAPE || vk == VK_RETURN || vk == VK_SPACE) {
+            picker_help_active_ = false;
+            relayout();
+            invalidate();
+        }
+        return true;
+    }
     if (columns_dialog_active_) {
         if (vk == VK_ESCAPE)
             close_columns_dialog();
@@ -963,6 +1096,23 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         }
         return true;
     }
+    if (picker_mode_ != 0 && picker_field_focus_) {
+        if (vk == VK_RETURN) {
+            picker_field_focus_ = false;
+            picker_field_replace_ = false;
+            picker_confirm();
+        } else if (vk == VK_ESCAPE) {
+            picker_field_focus_ = false;
+            picker_field_replace_ = false;
+            invalidate();
+        } else if (vk == VK_TAB) {
+            picker_field_focus_ = false;
+            picker_field_replace_ = false;
+            invalidate();
+        }
+        // Text field owns key input while focused; printable characters arrive via char_input.
+        return true;
+    }
     if (path_edit_active_) {
         if (vk == VK_RETURN)
             commit_path_edit();
@@ -972,6 +1122,10 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
     }
     if (search_focus_ && vk == VK_ESCAPE) {
         end_search_focus(true);
+        return true;
+    }
+    if (picker_mode_ != 0 && vk == VK_ESCAPE) {
+        picker_finish_cancel();
         return true;
     }
     if (tabs_.empty())
@@ -1000,8 +1154,8 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         case 'V': paste_clipboard(); return true;
         case 'L': begin_path_edit(); return true;
         case 'F': begin_search(); return true;
-        case 'T': new_tab(); return true;
-        case 'W': close_tab(active_); return true;
+        case 'T': if (picker_mode_ == 0) new_tab(); return true;
+        case 'W': if (picker_mode_ == 0) close_tab(active_); return true;
         default: break;
         }
     }
@@ -1055,6 +1209,39 @@ void ExplorerApp::char_input(wchar_t ch)
 {
     if (settings_active_ || columns_dialog_active_ || !menus_.empty())
         return;
+    if (picker_mode_ != 0 && (picker_overwrite_active_ || picker_help_active_))
+        return;
+    if (picker_mode_ != 0 && picker_field_focus_) {
+        if (ch == L'\b') {
+            if (picker_field_replace_) {
+                picker_field_text_.clear();
+                picker_field_replace_ = false;
+            } else if (!picker_field_text_.empty()) {
+                picker_field_text_.pop_back();
+            }
+        } else if (ch >= 32 && ch != 127) {
+            if (picker_field_replace_) {
+                picker_field_text_.clear();
+                picker_field_replace_ = false;
+            }
+            picker_field_text_.push_back(ch);
+        }
+        picker_field_edited_ = true;
+        reset_caret_clock();
+        invalidate();
+        return;
+    }
+    if (picker_mode_ != 0 && !search_focus_ && !path_edit_active_ && !rename_active_ &&
+        ch >= 32 && ch != 127) {
+        // Typing while the list has focus redirects to the file/folder field (replaces current name).
+        picker_field_focus_ = true;
+        picker_field_text_.assign(1, ch);
+        picker_field_replace_ = false;
+        picker_field_edited_ = true;
+        reset_caret_clock();
+        invalidate();
+        return;
+    }
     if (rename_active_) {
         if (ch == L'\b') {
             if (rename_replace_) {
@@ -1070,6 +1257,7 @@ void ExplorerApp::char_input(wchar_t ch)
             }
             rename_text_.push_back(ch);
         }
+        reset_caret_clock();
         invalidate();
         return;
     }
@@ -1088,6 +1276,7 @@ void ExplorerApp::char_input(wchar_t ch)
             }
             path_edit_text_.push_back(ch);
         }
+        reset_caret_clock();
         relayout();
         invalidate();
         return;
@@ -1099,14 +1288,18 @@ void ExplorerApp::char_input(wchar_t ch)
                 return;
             t.search.pop_back();
             t.scroll_y = 0;
-            rebuild_items(active_, false);
+            apply_search_change();
         } else if (ch >= 32 && ch != 127) {
             t.search.push_back(ch);
             t.scroll_y = 0;
-            rebuild_items(active_, false);
+            apply_search_change();
         }
+        reset_caret_clock();
         invalidate();
+        return;
     }
+    if (picker_mode_ == 0 && !search_focus_ && !tabs_.empty() && ch >= 32 && ch != 127)
+        apply_typeahead(ch);
 }
 
 void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_click)
@@ -1173,7 +1366,8 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
         t.search.clear();
         t.scroll_y = 0;
         search_focus_ = true;
-        rebuild_items(active_, false);
+        reset_caret_clock();
+        apply_search_change();
         invalidate();
         return;
     case Hit::Kind::CmdNew:

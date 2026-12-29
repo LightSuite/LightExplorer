@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/model.h"
+#include "core/picker_protocol.h"
 #include "core/platform.h"
 #include "fonts.h"
 #include "gfx.h"
@@ -31,6 +32,8 @@ enum class MenuKind {
     SendToSub,
     ColumnHeader,
     ShellSub,
+    PickerOrganize,
+    PickerFilter,
 };
 
 enum class Command {
@@ -122,6 +125,14 @@ enum class Command {
     ColumnToggle,
     ColumnMore,
     CtxShellCommand,
+    PickerOrganizeCut,
+    PickerOrganizeCopy,
+    PickerOrganizePaste,
+    PickerOrganizeRename,
+    PickerOrganizeDelete,
+    PickerOrganizeSelectAll,
+    PickerOrganizeRefresh,
+    PickerFilterSelect,
 };
 
 // Settings > Updates card state machine (one adaptive primary button + progress bar).
@@ -146,6 +157,15 @@ struct TabState {
     core::GroupField group = core::GroupField::None;
     std::wstring search;
     int scroll_y = 0;
+
+    // Recursive async search state (cached folder index on workers; streaming batches).
+    std::vector<core::FileEntry> search_results;
+    std::shared_ptr<core::CancelToken> search_token;
+    uint64_t search_generation = 0;
+    bool search_active = false;
+    bool search_loading = false;
+    std::wstring search_folder;
+    std::vector<std::wstring> search_preserve;  // selection restored on the first result batch
 
     // Runtime state (rebuilt from the enumeration + view/sort/filter rules).
     std::vector<core::FileEntry> all_entries;  // raw enumeration result
@@ -174,7 +194,7 @@ struct Crumb {
 };
 
 struct NavRow {
-    enum class Kind { Quick, Home, ThisPc, Drive, Network, Recycle };
+    enum class Kind { Quick, Home, ThisPc, Drive, Network, Recycle, OneDrive };
     Kind kind = Kind::Quick;
     std::wstring label;
     std::wstring path;
@@ -226,7 +246,13 @@ struct Layout {
     bool cmd_compact_pills = false;  // narrow window: Sort/View are icon-only
     RECT btn_set_bg{}, btn_rotate_left{}, btn_rotate_right{}, btn_extract_all{};
     RECT btn_sort{}, btn_view{}, btn_more{}, btn_preview{};
+    // Win11 compact picker chrome (literal component: own command bar, footer field/filter/buttons).
+    RECT picker_organize{}, picker_new_folder{}, picker_view{}, picker_help{};
+    RECT picker_footer{}, picker_label{}, picker_field{}, picker_filter{};
     RECT picker_select{};
+    RECT picker_cancel{};
+    RECT picker_help_rect{}, picker_help_close{};
+    RECT picker_overwrite_rect{}, picker_overwrite_yes{}, picker_overwrite_no{};
 
     int content_top = 0;
     int nav_w = 0;          // current physical navigation pane width (0 when hidden)
@@ -254,6 +280,7 @@ struct Layout {
 
     // Settings overlay (Win11 Fluent panel rendered in-window).
     RECT settings_rect{}, settings_card{}, settings_close{}, settings_link{};
+    RECT settings_tile{}, settings_name{}, settings_sub{}, settings_tagline{}, settings_status{}, settings_note{};
     RECT settings_update{}, settings_cancel{}, settings_progress{};
 };
 
@@ -266,6 +293,7 @@ struct MenuItem {
     IconId icon = IconId::None;
     bool checked = false;
     bool radio = false;
+    bool toggle = false;  // on/off state item (reserves the mark column even when unchecked)
     bool enabled = true;
     bool bold = false;
     std::wstring shortcut;
@@ -334,7 +362,9 @@ struct Hit {
         StatusDetails, StatusPreview,
         MenuItem, SubMenuItem,
         ColumnDialogRow, ColumnDialogOk, ColumnDialogCancel,
-        SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink, PickerSelect,
+        SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink, PickerSelect, PickerCancel,
+        PickerOrganize, PickerNewFolder, PickerView, PickerHelp, PickerField, PickerFilter,
+        PickerHelpClose, PickerOverwriteYes, PickerOverwriteNo,
     };
     Kind kind = Kind::None;
     int index = -1;
@@ -347,7 +377,7 @@ class ExplorerApp {
 public:
     ExplorerApp(core::Platform& platform, core::IconProvider* icons = nullptr);
 
-    void initialize();
+    void initialize(bool fresh_window = false);
     void set_dpi(int dpi);
     void set_size(int width, int height);
     int dpi() const { return dpi_; }
@@ -366,10 +396,27 @@ public:
     // the host may batch them into one frame instead of repainting per completed item.
     void set_async_invalidate_callback(std::function<void()> cb) { on_invalidate_async_ = std::move(cb); }
     void set_close_callback(std::function<void()> cb) { on_close_ = std::move(cb); }
-    void set_picker_mode(int mode, const std::wstring& out_path) {
-        picker_mode_ = mode;
-        picker_out_ = out_path;
-    }
+    void set_picker_mode(int mode, const std::wstring& out_path);
+    void set_picker_request(const core::PickerRequest& request);
+    int picker_mode() const { return picker_mode_; }
+    const core::PickerRequest& picker_request() const { return picker_request_; }
+    void picker_auto_finish(const std::wstring& auto_result);
+    const std::wstring& picker_field_text() const { return picker_field_text_; }
+    bool picker_field_focused() const { return picker_field_focus_; }
+    int picker_filter_index() const { return picker_filter_index_; }
+    bool search_loading() const { return !tabs_.empty() && tab().search_loading; }
+    const std::wstring& typeahead_buffer() const { return typeahead_buffer_; }
+    const std::vector<std::wstring>& picker_last_paths() const { return picker_last_paths_; }
+    bool caret_visible() const;
+    int caret_blink_ms() const;
+    void set_caret_blink_override(int ms) { caret_blink_override_ = ms; }
+    bool caret_blinking() const;
+    bool picker_overwrite_active() const { return picker_overwrite_active_; }
+    bool picker_help_active() const { return picker_help_active_; }
+    const std::wstring& picker_title() const { return picker_request_.title; }
+    std::wstring picker_ok_label() const;
+    bool picker_result_written() const { return picker_result_written_; }
+    void picker_cancel() { picker_finish_cancel(); }
     // Host maps client points to screen points (classic shell context menu popup position).
     void set_client_to_screen_callback(std::function<POINT(POINT)> cb) { client_to_screen_ = std::move(cb); }
     // 0 = minimize, 1 = toggle maximize, 2 = close (wired by the Win32 host).
@@ -419,6 +466,7 @@ public:
     const std::wstring& update_status() const { return update_status_; }
     int update_progress() const { return update_progress_; }
     int settings_focus() const { return settings_focus_; }
+    bool settings_focus_visible() const { return settings_focus_visible_; }
     bool settings_update_enabled() const;
     bool settings_cancel_visible() const { return settings_active_ && update_state_ == UpdateUiState::Downloading; }
     // Drives the Updates card (primary adaptive action / cancel / focus activation).
@@ -427,6 +475,18 @@ public:
 
     // LightLink ("explorer") state: call once per second from the host timer (headless-safe).
     void lightlink_tick();
+
+    // Screen-reader focus target (custom-drawn menu row / settings control) for MSAA.
+    struct AccessibleItem {
+        bool active = false;
+        std::wstring name;
+        bool checkable = false;
+        bool checked = false;
+        bool radio = false;
+        bool enabled = true;
+        bool menu = true;
+    };
+    AccessibleItem accessible_item() const;
 
     // ---- accessors (tests / harness) ----
     size_t tab_count() const { return tabs_.size(); }
@@ -510,6 +570,8 @@ private:
     void layout_visuals();
     void layout_columns_dialog();
     void layout_settings();
+    void layout_picker();
+    void layout_picker_overlays();
     void compute_crumbs();
     std::vector<Crumb> build_crumbs(const std::wstring& path) const;
     std::wstring drive_display_for(const std::wstring& root) const;
@@ -538,6 +600,9 @@ private:
     void paint_menus(Canvas& c);
     void paint_columns_dialog(Canvas& c);
     void paint_settings(Canvas& c);
+    void paint_picker_command_bar(Canvas& c);
+    void paint_picker_footer(Canvas& c);
+    void paint_picker_overlays(Canvas& c);
     std::wstring column_value(const core::FileEntry& entry, core::ColumnId id) const;
     int detail_col_fit_width(core::ColumnId id) const;
     void auto_fit_column(core::ColumnId id);
@@ -720,9 +785,43 @@ private:
     uint64_t pending_submenu_since_ = 0;
     uint64_t pending_submenu_delay_ms_ = 400;
 
+    void apply_search_change();
+    void cancel_tab_search(TabState& t);
+    void on_search_batch(int tab_index, uint64_t generation, core::SearchResult result);
+    void reset_caret_clock();
+    bool any_text_edit_focused() const;
+    void clear_typeahead();
+    void apply_typeahead(wchar_t ch);
     bool picker_confirm();
-    int picker_mode_ = 0;  // 0 = normal, 1 = pick folder, 2 = pick files
+    void picker_apply_defaults();
+    void picker_update_field_from_selection();
+    void picker_navigate_field();
+    void picker_finish_ok(const std::vector<std::wstring>& paths);
+    void picker_finish_cancel();
+    void picker_finish_error(const std::wstring& message);
+    std::wstring picker_resolve_save_path(const std::wstring& typed) const;
+    std::wstring settings_status_text() const;
+    std::wstring settings_note_text() const;
+    int picker_mode_ = 0;  // 0 = normal, 1 = pick folder, 2 = open files, 3 = save file
     std::wstring picker_out_;
+    core::PickerRequest picker_request_;
+    std::wstring picker_field_text_;
+    bool picker_field_focus_ = false;
+    bool picker_field_replace_ = false;
+    bool picker_field_edited_ = false;
+    int picker_filter_index_ = 0;
+    bool picker_help_active_ = false;
+    bool picker_overwrite_active_ = false;
+    std::wstring picker_overwrite_path_;
+    std::wstring picker_initial_dir_;
+    bool picker_legacy_ = false;
+    bool picker_result_written_ = false;
+    std::vector<std::wstring> picker_last_paths_;
+    uint64_t caret_epoch_ms_ = 0;
+    int caret_blink_override_ = -1;
+    std::wstring typeahead_buffer_;
+    uint64_t typeahead_last_ms_ = 0;
+    int typeahead_start_index_ = 0;
     bool path_edit_active_ = false;
     std::wstring path_edit_text_;
     bool path_edit_replace_ = false;
@@ -784,6 +883,7 @@ private:
     std::vector<std::wstring> pending_select_;
 
     bool settings_active_ = false;
+    bool settings_focus_visible_ = false;
     int settings_focus_ = 0;  // 0 = adaptive update button, 1 = GitHub link, 2 = Cancel (downloading)
     UpdateUiState update_state_ = UpdateUiState::Idle;
     std::wstring update_status_;

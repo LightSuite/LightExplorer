@@ -30,12 +30,18 @@ public:
                                                     bool show_hidden,
                                                     std::function<void(core::EnumResult)> done) override;
     void cancel_enum(const std::shared_ptr<core::CancelToken>& token) override;
+    std::shared_ptr<core::CancelToken> request_search(const std::wstring& folder, const std::wstring& query,
+                                                      bool show_hidden, uint64_t generation,
+                                                      std::function<void(core::SearchResult)> done) override;
+    void cancel_search(const std::shared_ptr<core::CancelToken>& token) override;
+    void invalidate_search_cache(const std::wstring& path) override;
     void request_drives(std::function<void(std::vector<core::DriveInfo>)> done) override;
     std::shared_ptr<core::CancelToken> request_thumb(const std::wstring& path, int px,
                                                      std::function<void(core::ThumbResult)> done) override;
     void cancel_thumb(const std::shared_ptr<core::CancelToken>& token) override;
     std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) override;
     bool dir_exists(const std::wstring& path) const override;
+    bool file_exists(const std::wstring& path) const override;
 
     core::OpResult create_folder(const std::wstring& dir, const std::wstring& name) override;
     core::OpResult create_text_file(const std::wstring& dir, const std::wstring& name) override;
@@ -135,6 +141,9 @@ public:
     bool folder_verb = false;
     bool default_manager = false;
     bool fail_integration = false;
+    int search_requests = 0;
+    int search_cancels = 0;
+    std::vector<std::wstring> search_queries;
     bool have_settings = false;
     // Real-shell context menu seam: when enabled, the UI renders shell_context_menu_entries
     // instead of built-in fallback items and leaf clicks invoke through the command id.

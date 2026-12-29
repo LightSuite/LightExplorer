@@ -22,6 +22,7 @@
 
 #include "app_version.h"
 #include "core/explorer_integration.h"
+#include "hook/hook_integration.h"
 
 namespace {
 
@@ -122,16 +123,17 @@ std::wstring reg_get_sz(HKEY root, const wchar_t* sub, const wchar_t* name)
     return out;
 }
 
-bool write_embedded_exe(const std::wstring& exe_path)
+bool write_embedded_resource(int resource_id, const std::wstring& target_path, const std::wstring& fallback_source)
 {
     HINSTANCE self = GetModuleHandleW(nullptr);
-    HRSRC res = FindResourceW(self, MAKEINTRESOURCEW(501), RT_RCDATA);
+    HRSRC res = FindResourceW(self, MAKEINTRESOURCEW(resource_id), RT_RCDATA);
     if (!res) {
-        // Running as a standalone (non-embedded) build: copy our own executable.
+        // Running as a standalone (non-embedded) build: copy the sibling build artifact.
         const std::wstring me = self_path();
-        if (_wcsicmp(me.c_str(), exe_path.c_str()) == 0)
+        if (_wcsicmp(me.c_str(), fallback_source.c_str()) == 0)
             return true;
-        if (!CopyFileW(me.c_str(), exe_path.c_str(), FALSE))
+        const std::wstring source = fallback_source.empty() ? me : fallback_source;
+        if (!CopyFileW(source.c_str(), target_path.c_str(), FALSE))
             return false;
         return true;
     }
@@ -140,7 +142,7 @@ bool write_embedded_exe(const std::wstring& exe_path)
     const DWORD size = SizeofResource(self, res);
     if (!data || size == 0)
         return false;
-    HANDLE file = CreateFileW(exe_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE file = CreateFileW(target_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE)
         return false;
     const BYTE* bytes = static_cast<const BYTE*>(data);
@@ -157,8 +159,21 @@ bool write_embedded_exe(const std::wstring& exe_path)
     }
     CloseHandle(file);
     if (!ok)
-        DeleteFileW(exe_path.c_str());
+        DeleteFileW(target_path.c_str());
     return ok;
+}
+
+bool write_embedded_exe(const std::wstring& exe_path)
+{
+    return write_embedded_resource(501, exe_path, self_path());
+}
+
+void remove_or_schedule_delete(const std::wstring& path)
+{
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return;
+    if (!DeleteFileW(path.c_str()))
+        MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
 }
 
 bool create_shortcut(const std::wstring& lnk_path, const std::wstring& target, const wchar_t* args = L"",
@@ -249,6 +264,14 @@ int do_install(Options& o)
             MessageBoxW(nullptr, L"Could not create the installation folder.", L"LightExplorer Setup", MB_ICONERROR);
         return 2;
     }
+    // Update/install recovery: the running hook host is stopped and the hook is unregistered
+    // before any file is replaced; it is re-enabled (with a fresh crash-loop state) afterwards
+    // only if it was enabled before. A failure leaves native Windows dialogs intact.
+    const bool hook_was_enabled = hook::is_enabled(false);
+    if (hook_was_enabled || hook::is_host_running(false, nullptr))
+        hook::disable_integration(false, false);
+    const std::wstring versioned_dll =
+        join(o.dir, std::wstring(L"LightExplorerHook-") + LIGHTEXPLORER_VERSION_WIDE + L".dll");
     bool written = write_embedded_exe(exe);
     if (!written && o.wait_pid != 0) {
         for (int attempt = 0; attempt < 25 && !written; ++attempt) {
@@ -263,6 +286,24 @@ int do_install(Options& o)
                         L"LightExplorer Setup", MB_ICONERROR);
         console_line(L"SETUP_FAIL write_exe");
         return 3;
+    }
+    const std::wstring setup_dir = [&]() {
+        const std::wstring me = self_path();
+        const size_t slash = me.find_last_of(L"\\/");
+        return slash == std::wstring::npos ? std::wstring() : me.substr(0, slash);
+    }();
+    const std::wstring host_path = join(o.dir, L"LightExplorerHookHost.exe");
+    const bool host_written = write_embedded_resource(502, host_path, join(setup_dir, L"build\\LightExplorerHookHost.exe")) ||
+                              write_embedded_resource(502, host_path, join(setup_dir, L"LightExplorerHookHost.exe"));
+    const bool dll_written = write_embedded_resource(503, versioned_dll, join(setup_dir, L"build\\LightExplorerHook.dll")) ||
+                             write_embedded_resource(503, versioned_dll, join(setup_dir, L"LightExplorerHook.dll"));
+    if (!host_written || !dll_written) {
+        console_line(L"SETUP_WARN hook_files_missing");
+    } else if (hook_was_enabled) {
+        const hook::IntegrationResult re =
+            hook::enable_integration(false, o.dir, true);
+        if (re.exit_code != 0)
+            console_line(L"SETUP_WARN hook_reenable");
     }
     if (!o.no_shortcuts) {
         if (!appdata.empty()) {
@@ -408,6 +449,15 @@ int do_uninstall(Options& o)
     const std::wstring installed_exe = join(dir, L"LightExplorer.exe");
     run_installed_explorer_off(installed_exe);
     clean_stale_integration_keys();
+    // Global file-dialog hook: stop host, remove Run autostart + registry config, fail-open
+    // disabled flag, and unregister before removing files (loaded DLL copies scheduled for
+    // reboot deletion if still mapped into running apps).
+    hook::disable_integration(false, true);
+    const std::wstring hook_versioned =
+        join(dir, std::wstring(L"LightExplorerHook-") + LIGHTEXPLORER_VERSION_WIDE + L".dll");
+    remove_or_schedule_delete(join(dir, L"LightExplorerHookHost.exe"));
+    remove_or_schedule_delete(join(dir, L"LightExplorerHook.dll"));
+    remove_or_schedule_delete(hook_versioned);
 
     // Remove our verb keys; restore Explorer's default if LightExplorer was set as default.
     RegDeleteTreeW(HKEY_CURRENT_USER, kVerbDir);
@@ -428,6 +478,8 @@ int do_uninstall(Options& o)
     const std::wstring exe = join(dir, L"LightExplorer.exe");
     if (GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(exe.c_str()))
         ok = FALSE;
+    // If the hook host/DLL are still locked by running apps, deletion was scheduled for reboot;
+    // removal of the app keeps going instead of reporting app_running.
     DeleteFileW(join(dir, L"LightExplorer.ico").c_str());
     RemoveDirectoryW(dir.c_str());
     if (!ok) {

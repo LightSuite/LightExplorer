@@ -330,6 +330,9 @@ bool is_known_screen(const std::wstring& screen)
         L"settings_downloading", L"settings_error", L"settings_installed",
         L"zip_actions", L"known_folder", L"details_columns", L"details_hover", L"details_drag",
         L"column_menu", L"columns_more", L"shell_context", L"details_checkboxes",
+        L"more_options_active", L"more_options_inactive", L"more_options_partial",
+        L"picker_files", L"picker_folder", L"picker_save", L"picker_help",
+        L"picker_organize_menu", L"picker_filter_menu", L"picker_overwrite", L"search_results",
     };
     for (const wchar_t* name : kAll)
         if (screen == name)
@@ -595,6 +598,69 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         app.mouse_up(x + 100, y);
         return app.nav_width() == 322 && app.layout().nav_pane.right == 322;
     }
+    if (screen.rfind(L"more_options", 0) == 0) {
+        app.navigate(home + L"\\Documents");
+        const bool active = screen == L"more_options_active";
+        const bool partial = screen == L"more_options_partial";
+        fake.folder_verb = active || partial;
+        fake.default_manager = active;
+        click_rect(app, app.layout().btn_more);
+        if (app.menus().empty() || app.menus()[0].items.size() <= 9)
+            return false;
+        click_rect(app, app.menus()[0].items[9].rect);
+        if (app.menus().size() != 2 || app.menus()[1].kind != MenuKind::MoreOptions)
+            return false;
+        const MenuItem* verb = menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu");
+        app.mouse_move(cx(verb ? verb->rect : app.menus()[1].items[3].rect),
+                       cy(verb ? verb->rect : app.menus()[1].items[3].rect));
+        return true;
+    }
+    if (screen == L"search_results") {
+        app.navigate(home + L"\\Documents");
+        app.key_down('F', true, false, false);
+        type_text(app, L"notes");
+        return !app.tab().search.empty();
+    }
+    if (screen.rfind(L"picker_", 0) == 0) {
+        core::PickerRequest req;
+        req.mode = screen == L"picker_folder"
+                       ? static_cast<int>(core::PickerMode::PickFolder)
+                       : (screen == L"picker_save" ? static_cast<int>(core::PickerMode::SaveFile)
+                                                   : static_cast<int>(core::PickerMode::OpenFiles));
+        req.title = core::picker_default_title(req.mode);
+        req.ok_label = core::picker_default_ok_label(req.mode);
+        req.initial_dir = home + L"\\Documents";
+        req.multi_select = req.mode == static_cast<int>(core::PickerMode::OpenFiles);
+        req.overwrite_prompt = true;
+        if (core::picker_mode_allows_filters(req.mode)) {
+            req.filters.push_back({ L"All files (*.*)", L"*.*" });
+            req.filters.push_back({ L"Text documents (*.txt;*.md)", L"*.txt;*.md" });
+            req.filters.push_back({ L"Images (*.png;*.jpg)", L"*.png;*.jpg" });
+        }
+        if (req.mode == static_cast<int>(core::PickerMode::SaveFile))
+            req.filename = L"Report.txt";
+        app.set_picker_request(req);
+        app.navigate(home + L"\\Documents");
+        if (screen == L"picker_files") {
+            int ix = 0, iy = 0;
+            if (item_center(app, 0, ix, iy))
+                app.mouse_down(ix, iy, false, false, false, false);
+        } else if (screen == L"picker_save") {
+            click_rect(app, app.layout().picker_field);
+        } else if (screen == L"picker_help") {
+            click_rect(app, app.layout().picker_help);
+        } else if (screen == L"picker_organize_menu") {
+            click_rect(app, app.layout().picker_organize);
+        } else if (screen == L"picker_filter_menu") {
+            click_rect(app, app.layout().picker_filter);
+        } else if (screen == L"picker_overwrite") {
+            // Type an existing file name into the File name field and press Save -> overlay.
+            click_rect(app, app.layout().picker_field);
+            type_text(app, L"Welcome.txt");
+            click_rect(app, app.layout().picker_select);
+        }
+        return app.picker_mode() != 0;
+    }
     if (screen.rfind(L"settings", 0) == 0) {
         app.navigate(home + L"\\Documents");
         app.open_settings();
@@ -671,8 +737,9 @@ bool render_screen(const std::filesystem::path& out_dir, const std::wstring& scr
 {
     AppFixture f;
     const int dpi = variant.dpi;
-    const int w = MulDiv(1200, dpi, 96);
-    const int h = MulDiv(760, dpi, 96);
+    const bool picker_screen = screen.rfind(L"picker_", 0) == 0;
+    const int w = picker_screen ? MulDiv(840, dpi, 96) : MulDiv(1200, dpi, 96);
+    const int h = picker_screen ? MulDiv(600, dpi, 96) : MulDiv(760, dpi, 96);
     boot(f, w, h, dpi, variant.dark ? 2 : 1);
     if (!setup_screen(f, screen)) {
         std::printf("RENDER_FAIL setup %ls\n", screen.c_str());
@@ -1207,6 +1274,54 @@ void flow_menus(FlowReport& r)
     app.key_down(VK_ESCAPE, false, false, false);
     app.key_down(VK_ESCAPE, false, false, false);
     f.fake.dev_flag = false;
+
+    // Options toggles: state comes from the platform (real registry) each time the submenu
+    // opens; partial = unchecked and clicking completes; checked click disables.
+    auto open_options = [&]() {
+        if (!app.menus().empty()) {
+            app.key_down(VK_ESCAPE, false, false, false);
+            app.key_down(VK_ESCAPE, false, false, false);
+        }
+        click_rect(app, app.layout().btn_more);
+        if (!app.menus().empty() && app.menus()[0].items.size() > 9)
+            click_rect(app, app.menus()[0].items[9].rect);
+        return app.menus().size() == 2 && app.menus()[1].kind == MenuKind::MoreOptions;
+    };
+    auto options_toggle = [&](int index) {
+        if (app.menus().size() != 2)
+            return false;
+        const RECT r = app.menus()[1].items[static_cast<size_t>(index)].rect;
+        click_rect(app, r);
+        return true;
+    };
+    const bool opts0 = open_options();
+    const MenuItem* o3 = opts0 ? &app.menus()[1].items[3] : nullptr;
+    const MenuItem* o4 = opts0 ? &app.menus()[1].items[4] : nullptr;
+    r.check("options_unchecked_real_state",
+            opts0 && o3 && o4 && o3->toggle && o4->toggle && !o3->checked && !o4->checked &&
+                o3->label == L"Add 'Open in LightExplorer' to folder menu" &&
+                o4->label == L"Use LightExplorer as default file manager");
+    f.fake.default_manager = true;  // external/partial state appears on the next open
+    open_options();
+    r.check("options_read_each_open",
+            app.menus().size() == 2 && !app.menus()[1].items[3].checked &&
+                app.menus()[1].items[4].checked);
+    f.fake.folder_verb = true;
+    open_options();
+    app.mouse_move(cx(app.menus()[1].items[3].rect), cy(app.menus()[1].items[3].rect));
+    const ExplorerApp::AccessibleItem acc = app.accessible_item();
+    r.check("options_accessible_checked",
+            acc.active && acc.name == L"Add 'Open in LightExplorer' to folder menu" && acc.checkable &&
+                acc.checked);
+    options_toggle(3);  // checked -> disable (default manager stays active)
+    r.check("options_checked_click_disables",
+            !f.fake.folder_verb && f.fake.default_manager);
+    open_options();
+    r.check("options_disabled_state_read", app.menus().size() == 2 &&
+                                               !app.menus()[1].items[3].checked &&
+                                               app.menus()[1].items[4].checked);
+    options_toggle(4);
+    r.check("options_default_click_disables", !f.fake.folder_verb && !f.fake.default_manager);
     app.shutdown();
 }
 
@@ -3498,11 +3613,377 @@ void flow_lightlink(FlowReport& r)
     r.check("lightlink_cleared_on_exit", fake.lightlink_cleared);
 }
 
+std::wstring selected_entry_name(const ExplorerApp& app)
+{
+    const TabState& t = app.tab();
+    const int first = core::first_selected(t.selected);
+    if (first < 0 || static_cast<size_t>(first) >= t.arrangement.items.size())
+        return L"";
+    const int idx = t.arrangement.items[static_cast<size_t>(first)].index;
+    if (idx < 0 || static_cast<size_t>(idx) >= t.entries.size())
+        return L"";
+    return t.entries[static_cast<size_t>(idx)].name;
+}
+
+void flow_picker(FlowReport& r)
+{
+    AppFixture f;
+    boot(f, 840, 600, 96, 1);
+    ExplorerApp& app = *f.app;
+    const std::wstring home = L"C:\\Users\\Alex";
+
+    // Folder mode: literal compact Win11 dialog layout.
+    core::PickerRequest folder_req;
+    folder_req.mode = static_cast<int>(core::PickerMode::PickFolder);
+    folder_req.title = L"Open Folder";
+    folder_req.ok_label = L"Select folder";
+    folder_req.initial_dir = home;
+    app.set_picker_request(folder_req);
+    const Layout& L0 = app.layout();
+    r.check("picker_title_and_ok_label", app.picker_title() == L"Open Folder" && app.picker_ok_label() == L"Select folder");
+    r.check("picker_fields_layout", L0.picker_organize.right > L0.picker_organize.left &&
+                                        L0.picker_new_folder.right > L0.picker_new_folder.left &&
+                                        L0.picker_view.right > L0.picker_view.left &&
+                                        L0.picker_help.right > L0.picker_help.left &&
+                                        L0.picker_field.right > L0.picker_field.left && L0.picker_filter.right == L0.picker_filter.left);
+    r.check("picker_folder_field_full_width", L0.picker_field.right == 840 - 16 &&
+                                                   L0.picker_field.left > L0.picker_label.left);
+    r.check("picker_no_explorer_chrome", L0.tab_rects.empty() && L0.new_tab.right == L0.new_tab.left &&
+                                             L0.btn_preview.right == L0.btn_preview.left &&
+                                             L0.btn_new.right == L0.btn_new.left &&
+                                             L0.status_preview_toggle.right == L0.status_preview_toggle.left &&
+                                             L0.status_details_toggle.right == L0.status_details_toggle.left);
+    r.check("picker_folder_buttons", L0.picker_select.right > L0.picker_select.left &&
+                                         L0.picker_cancel.right > L0.picker_cancel.left &&
+                                         L0.picker_cancel.right < 840 &&
+                                         L0.picker_select.right <= L0.picker_cancel.left);
+    bool nav_labels = L0.nav_rows.size() >= 11;
+    auto has_nav = [&](const wchar_t* label) {
+        for (const auto& row : L0.nav_rows)
+            if (row.label == label)
+                return true;
+        return false;
+    };
+    nav_labels = nav_labels && has_nav(L"Desktop") && has_nav(L"Downloads") && has_nav(L"Documents") &&
+                 has_nav(L"Pictures") && has_nav(L"Music") && has_nav(L"Videos") && has_nav(L"OneDrive") &&
+                 has_nav(L"This PC") && has_nav(L"Network") && has_nav(L"Recycle Bin");
+    r.check("picker_nav_rows_literal", nav_labels);
+    bool nav_fits = true;
+    for (const auto& row : L0.nav_rows)
+        if (row.rect.bottom > L0.picker_footer.top)
+            nav_fits = false;
+    r.check("picker_nav_rows_fit_footer", nav_fits);
+
+    // Hit-test matches the same layout rects.
+    auto kind_at = [&](RECT rc) { return app.hit_test(cx(rc), cy(rc)).kind; };
+    r.check("picker_hit_rects_single_source",
+            kind_at(L0.picker_organize) == Hit::Kind::PickerOrganize &&
+                kind_at(L0.picker_new_folder) == Hit::Kind::PickerNewFolder &&
+                kind_at(L0.picker_view) == Hit::Kind::PickerView &&
+                kind_at(L0.picker_help) == Hit::Kind::PickerHelp &&
+                kind_at(L0.picker_field) == Hit::Kind::PickerField &&
+                kind_at(L0.picker_select) == Hit::Kind::PickerSelect &&
+                kind_at(L0.picker_cancel) == Hit::Kind::PickerCancel);
+
+    // Folder picker lists only folders and confirms the typed folder path.
+    bool only_dirs = !app.tab().entries.empty();
+    for (const auto& e : app.tab().entries)
+        if (!e.is_dir)
+            only_dirs = false;
+    r.check("picker_folder_only_folders", only_dirs && find_arr_index(app, L"Projects") >= 0);
+    click_rect(app, L0.picker_field);
+    type_text(app, home + L"\\Projects");
+    click_rect(app, app.layout().picker_select);
+    r.check("picker_folder_confirm_path", app.picker_result_written() && app.picker_last_paths().size() == 1 &&
+                                              app.picker_last_paths()[0] == home + L"\\Projects" &&
+                                              !app.caret_visible());
+
+    // Files mode: filters, multi-select, organize/view/help, field updates.
+    AppFixture f2;
+    boot(f2, 840, 600, 96, 1);
+    ExplorerApp& app2 = *f2.app;
+    core::PickerRequest files_req;
+    files_req.mode = static_cast<int>(core::PickerMode::OpenFiles);
+    files_req.title = L"Open";
+    files_req.ok_label = L"Open";
+    files_req.initial_dir = home + L"\\Documents";
+    files_req.multi_select = true;
+    files_req.filters = { { L"All files (*.*)", L"*.*" }, { L"Text documents (*.txt;*.md)", L"*.txt;*.md" } };
+    app2.set_picker_request(files_req);
+    r.check("picker_files_filter_present", app2.layout().picker_filter.right > app2.layout().picker_filter.left &&
+                                               app2.hit_test(cx(app2.layout().picker_filter), cy(app2.layout().picker_filter)).kind ==
+                                                   Hit::Kind::PickerFilter);
+    click_rect(app2, app2.layout().picker_filter);
+    r.check("picker_filter_menu_open", !app2.menus().empty() && app2.menus()[0].kind == MenuKind::PickerFilter &&
+                                           app2.menus()[0].items.size() == 2);
+    r.check("picker_filter_choose", click_menu_label(app2, L"Text documents (*.txt;*.md)") &&
+                                        app2.picker_filter_index() == 1 && app2.tab().entries.size() == 3);
+    for (const auto& e : app2.tab().entries)
+        if (!core::picker_entry_allowed(e.name, e.is_dir, L"*.txt;*.md"))
+            r.check("picker_filter_entries_match", false);
+    click_rect(app2, app2.layout().picker_view);
+    r.check("picker_view_menu_compact", !app2.menus().empty() && app2.menus()[0].kind == MenuKind::View &&
+                                            app2.menus()[0].items.size() == 8 &&
+                                            !menu_item_by_label(app2.menus()[0], L"Preview pane"));
+    r.check("picker_view_switch_list", click_menu_label(app2, L"List") && app2.tab().view == core::ViewMode::List);
+    click_rect(app2, app2.layout().picker_organize);
+    r.check("picker_organize_menu", !app2.menus().empty() && app2.menus()[0].kind == MenuKind::PickerOrganize &&
+                                        menu_item_by_label(app2.menus()[0], L"Cut") &&
+                                        menu_item_by_label(app2.menus()[0], L"Copy") &&
+                                        menu_item_by_label(app2.menus()[0], L"Paste") &&
+                                        menu_item_by_label(app2.menus()[0], L"Rename") &&
+                                        menu_item_by_label(app2.menus()[0], L"Delete") &&
+                                        menu_item_by_label(app2.menus()[0], L"Select all") &&
+                                        menu_item_by_label(app2.menus()[0], L"Refresh"));
+    r.check("picker_organize_select_all", click_menu_label(app2, L"Select all") && app2.tab().selected.size() == 3 &&
+                                              core::selected_count(app2.tab().selected) == 3 &&
+                                              app2.picker_field_text() == L"Notes.txt");
+    click_rect(app2, app2.layout().picker_select);
+    r.check("picker_files_multi_confirm", app2.picker_last_paths().size() == 3);
+    click_rect(app2, app2.layout().picker_help);
+    r.check("picker_help_open", app2.picker_help_active() && app2.hit_test(cx(app2.layout().picker_help_close),
+                                                                            cy(app2.layout().picker_help_close)).kind ==
+                                                                   Hit::Kind::PickerHelpClose);
+    click_rect(app2, app2.layout().picker_help_close);
+    r.check("picker_help_close", !app2.picker_help_active());
+    app2.key_down(VK_ESCAPE, false, false, false);
+    r.check("picker_escape_cancel", app2.picker_result_written());
+
+    // Save mode: default extension, overwrite confirmation Yes/No.
+    AppFixture f3;
+    boot(f3, 840, 600, 96, 1);
+    ExplorerApp& app3 = *f3.app;
+    core::PickerRequest save_req;
+    save_req.mode = static_cast<int>(core::PickerMode::SaveFile);
+    save_req.title = L"Save As";
+    save_req.ok_label = L"Save";
+    save_req.initial_dir = home + L"\\Documents";
+    save_req.filename = L"Report";
+    save_req.default_extension = L"txt";
+    save_req.overwrite_prompt = true;
+    save_req.filters = { { L"Text documents (*.txt)", L"*.txt" } };
+    app3.set_picker_request(save_req);
+    click_rect(app3, app3.layout().picker_select);
+    r.check("picker_save_default_extension", app3.picker_last_paths().size() == 1 &&
+                                                 app3.picker_last_paths()[0] == home + L"\\Documents\\Report.txt");
+    // Reset picker result state for the overwrite test via a fresh request on the same app.
+    app3.set_picker_request(save_req);
+    click_rect(app3, app3.layout().picker_field);
+    type_text(app3, L"Welcome.txt");
+    click_rect(app3, app3.layout().picker_select);
+    r.check("picker_overwrite_overlay", app3.picker_overwrite_active() &&
+                                            !app3.picker_result_written() &&
+                                            app3.hit_test(cx(app3.layout().picker_overwrite_no),
+                                                          cy(app3.layout().picker_overwrite_no)).kind ==
+                                                Hit::Kind::PickerOverwriteNo);
+    click_rect(app3, app3.layout().picker_overwrite_no);
+    r.check("picker_overwrite_no", !app3.picker_overwrite_active() && !app3.picker_result_written());
+    click_rect(app3, app3.layout().picker_select);
+    click_rect(app3, app3.layout().picker_overwrite_yes);
+    r.check("picker_overwrite_yes", app3.picker_result_written() && app3.picker_last_paths().size() == 1 &&
+                                        app3.picker_last_paths()[0] == home + L"\\Documents\\Welcome.txt");
+    (void)selected_entry_name;
+}
+
+void flow_search(FlowReport& r)
+{
+    AppFixture f;
+    boot(f);
+    tests::FakePlatform& fake = f.fake;
+    ExplorerApp& app = *f.app;
+    const std::wstring home = L"C:\\Users\\Alex";
+
+    // Recursive search from home finds nested Projects\notes.txt, not just top-level entries.
+    app.navigate(home);
+    app.key_down('F', true, false, false);
+    type_text(app, L"notes");
+    bool found_nested = false;
+    for (const auto& e : app.tab().entries)
+        if (core::iequals(e.path, home + L"\\Projects\\notes.txt"))
+            found_nested = true;
+    r.check("search_query_state", app.search_focused() && app.tab().search == L"notes" &&
+                                      !app.tab().search_loading && app.tab().search_results.size() >= 1);
+    r.check("search_recursive_nested_hit", found_nested && find_arr_index_by_path(app, home + L"\\Projects\\notes.txt") >= 0);
+    r.check("search_matches_actual_name", fake.search_queries.back() == L"notes" && fake.search_requests == 5);
+    // Escape clears and restores the folder view without re-enumerating (Fake still holds entries).
+    app.key_down(VK_ESCAPE, false, false, false);
+    r.check("search_escape_restores_folder", app.tab().search.empty() && !app.tab().search_active &&
+                                                 find_arr_index(app, L"Documents") >= 0 &&
+                                                 fake.search_cancels >= 2);
+
+    // Query change per keystroke cancels the previous token and requests a new generation.
+    app.navigate(home + L"\\Documents");
+    app.key_down('F', true, false, false);
+    const int req_before = fake.search_requests;
+    const int cancel_before = fake.search_cancels;
+    type_text(app, L"wel");
+    r.check("search_per_keystroke_cancel", fake.search_requests == req_before + 3 &&
+                                               fake.search_cancels >= cancel_before + 2 &&
+                                               app.tab().entries.size() == 1 && app.tab().entries[0].name == L"Welcome.txt");
+    // Clear button restores the folder contents.
+    click_rect(app, app.layout().search_clear);
+    r.check("search_clear_restores_items", app.tab().search.empty() && app.tab().entries.size() == 5 &&
+                                               app.search_focused());
+    app.key_down(VK_ESCAPE, false, false, false);
+    // Extensions off still match the actual on-disk name and show stripped display names.
+    app.navigate(home + L"\\Documents");
+    app.key_down('F', true, false, false);
+    type_text(app, L".md");
+    r.check("search_extension_match", app.tab().entries.size() == 1 && app.tab().entries[0].name == L"Project Plan.md");
+}
+
+void flow_input(FlowReport& r)
+{
+    // Caret blink model on every editable field (search, address, rename, picker field).
+    AppFixture f;
+    boot(f);
+    ExplorerApp& app = *f.app;
+    const std::wstring home = L"C:\\Users\\Alex";
+    uint64_t clock = 1000;
+    app.set_animation_clock([&]() { return clock; });
+    app.set_caret_blink_override(500);
+    r.check("caret_override_interval", app.caret_blink_ms() == 500 && !app.caret_visible());
+    app.navigate(home + L"\\Documents");
+    app.key_down('F', true, false, false);
+    r.check("caret_solid_on_search_focus", app.search_focused() && app.caret_visible() && app.caret_blinking());
+    clock = 1499;
+    r.check("caret_visible_before_interval", app.caret_visible());
+    clock = 1500;
+    r.check("caret_off_after_interval", !app.caret_visible());
+    clock = 2000;
+    r.check("caret_on_second_phase", app.caret_visible());
+    clock = 2000;
+    app.char_input(L'w');
+    r.check("caret_typing_resets_solid", app.caret_visible());
+    clock = 2499;
+    r.check("caret_still_solid_after_typing", app.caret_visible());
+    clock = 2500;
+    r.check("caret_off_after_typing_interval", !app.caret_visible());
+    app.key_down(VK_ESCAPE, false, false, false);  // clears search and focus
+    r.check("caret_stops_when_focus_leaves_search", !app.caret_visible() && !app.caret_blinking());
+    // Address/path edit uses the same blink state.
+    app.key_down('L', true, false, false);
+    r.check("caret_path_edit_focus", app.path_edit_active() && app.caret_visible());
+    clock += 500;
+    r.check("caret_path_edit_blink", !app.caret_visible());
+    clock += 500;
+    r.check("caret_path_edit_blink_on", app.caret_visible());
+    app.key_down(VK_ESCAPE, false, false, false);
+    r.check("caret_path_edit_lost", !app.path_edit_active() && !app.caret_visible());
+    // Rename edit uses the same blink state.
+    click_item_by_name(app, L"Welcome.txt");
+    app.key_down(VK_F2, false, false, false);
+    r.check("caret_rename_focus", app.rename_active() && app.caret_visible());
+    clock += 500;
+    r.check("caret_rename_blink", !app.caret_visible());
+    app.char_input(L'x');
+    r.check("caret_rename_typing_resets", app.caret_visible());
+    app.key_down(VK_ESCAPE, false, false, false);
+    r.check("caret_rename_lost", !app.rename_active() && !app.caret_visible());
+    // Picker field uses the same central caret.
+    AppFixture fp;
+    boot(fp, 840, 600, 96, 1);
+    ExplorerApp& picker = *fp.app;
+    uint64_t pclock = 5000;
+    picker.set_animation_clock([&]() { return pclock; });
+    picker.set_caret_blink_override(400);
+    core::PickerRequest req;
+    req.mode = static_cast<int>(core::PickerMode::OpenFiles);
+    req.initial_dir = home + L"\\Documents";
+    picker.set_picker_request(req);
+    click_rect(picker, picker.layout().picker_field);
+    r.check("picker_field_caret_focus", picker.picker_field_focused() && picker.caret_visible());
+    pclock += 400;
+    r.check("picker_field_caret_blink", !picker.caret_visible());
+    picker.char_input(L'a');
+    r.check("picker_field_typing_resets", picker.caret_visible());
+    click_item(picker, 0);
+    r.check("picker_field_focus_leave_stops", !picker.caret_visible() && !picker.picker_field_focused());
+
+    // Type-ahead selection: first match, repeat cycles, wrap, multi-letter buffer, idle timeout.
+    AppFixture ft;
+    boot(ft);
+    ExplorerApp& ta = *ft.app;
+    uint64_t tclock = 1000;
+    ta.set_animation_clock([&]() { return tclock; });
+    for (int i = 1; i <= 5; ++i)
+        ft.fake.put_file(L"C:\\Users\\Alex\\TypeAhead\\archivo" + std::to_wstring(i) + L".txt", 100 + i, 1000);
+    ft.fake.put_file(L"C:\\Users\\Alex\\TypeAhead\\zebra.txt", 105, 1000);
+    ta.navigate(L"C:\\Users\\Alex\\TypeAhead");
+    const int total_items = static_cast<int>(ta.tab().arrangement.items.size());
+    r.check("typeahead_fixture", total_items == 6);
+    tclock += 10;
+    ta.char_input(L'a');
+    r.check("typeahead_first_match", selected_entry_name(ta) == L"archivo1.txt" && ta.typeahead_buffer() == L"a");
+    tclock += 10;
+    ta.char_input(L'a');
+    r.check("typeahead_repeat_next", selected_entry_name(ta) == L"archivo2.txt");
+    tclock += 10;
+    ta.char_input(L'a');
+    ta.char_input(L'a');
+    r.check("typeahead_auto_repeat_cycles", selected_entry_name(ta) == L"archivo4.txt");
+    tclock += 10;
+    ta.char_input(L'a');
+    ta.char_input(L'a');
+    r.check("typeahead_wraps_around", selected_entry_name(ta) == L"archivo1.txt");
+    // Multi-letter prefix accumulates within the idle timeout and searches from session start.
+    tclock += 2000;
+    ta.char_input(L'a');
+    tclock += 20;
+    ta.char_input(L'r');
+    tclock += 20;
+    ta.char_input(L'c');
+    r.check("typeahead_multi_letter_prefix", ta.typeahead_buffer() == L"arc" && selected_entry_name(ta) == L"archivo1.txt");
+    // Timeout starts a new buffer: pressing "z" jumps to zebra (from current selection, wrapping).
+    tclock += 1500;
+    ta.char_input(L'z');
+    r.check("typeahead_idle_timeout_single", ta.typeahead_buffer() == L"z" && selected_entry_name(ta) == L"zebra.txt");
+    // Works in other views (List) and scrolls a far item into view.
+    for (int i = 0; i < 40; ++i)
+        ft.fake.put_file(L"C:\\Users\\Alex\\Many\\item" + std::to_wstring(i) + L".txt", 50, 2000);
+    ta.navigate(L"C:\\Users\\Alex\\Many");
+    menu_choose(ta, ta.layout().btn_view, { L"List" });
+    tclock += 1500;
+    type_text(ta, L"item39");
+    bool visible = false;
+    const int sel_index = core::first_selected(ta.tab().selected);
+    const Visual* sel_visual = nullptr;
+    for (const auto& v : ta.visuals())
+        if (!v.header && v.item == sel_index)
+            sel_visual = &v;
+    if (sel_visual) {
+        const RECT vp = ta.layout().content_viewport;
+        const int top = static_cast<int>(vp.top + sel_visual->rect.top) - ta.tab().scroll_y;
+        const int bottom = static_cast<int>(vp.top + sel_visual->rect.bottom) - ta.tab().scroll_y;
+        visible = top >= vp.top && bottom <= vp.bottom;
+    }
+    r.check("typeahead_multi_letter_scrolls_into_view", selected_entry_name(ta) == L"item39.txt" && visible);
+    // Does not trigger while search or address field or a menu owns the keyboard.
+    ta.key_down('F', true, false, false);
+    type_text(ta, L"item3");
+    r.check("typeahead_disabled_in_search", selected_entry_name(ta) == L"item39.txt" &&
+                                                ta.tab().search == L"item3" && ta.search_focused());
+    ta.key_down(VK_ESCAPE, false, false, false);
+    ta.key_down('L', true, false, false);
+    ta.char_input(L'z');
+    r.check("typeahead_disabled_in_address", selected_entry_name(ta) == L"" && ta.path_edit_active() &&
+                                                 ta.path_edit_text() == L"z");
+}
+
 void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
 {
     FlowReport report;
     report.flow = "";
-    if (name == L"nav") {
+    if (name == L"picker") {
+        report.flow = "picker";
+        flow_picker(report);
+    } else if (name == L"search") {
+        report.flow = "search";
+        flow_search(report);
+    } else if (name == L"input") {
+        report.flow = "input";
+        flow_input(report);
+    } else if (name == L"nav") {
         static const char* kName = "nav";
         report.flow = kName;
         flow_nav(report);
@@ -3551,9 +4032,9 @@ int run_flows(const std::filesystem::path& out_dir, const std::wstring& selector
     std::error_code ec;
     std::filesystem::create_directories(out_dir, ec);
     std::vector<FlowReport> reports;
-    const wchar_t* const kFlows[] = { L"nav",     L"menus",   L"tabs",     L"selection", L"marquee", L"icons",
-                                      L"theme",   L"fileops", L"context",  L"delete",    L"settings", L"lightlink",
-                                      L"columns" };
+    const wchar_t* const kFlows[] = { L"picker",  L"search",  L"input",   L"nav",     L"menus",   L"tabs",
+                                      L"selection", L"marquee", L"icons", L"theme", L"fileops", L"context",
+                                      L"delete", L"settings", L"lightlink", L"columns" };
     if (selector == L"all" || selector.empty()) {
         for (const wchar_t* flow : kFlows)
             run_flow(flow, reports);
