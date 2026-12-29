@@ -1,5 +1,8 @@
 # LightExplorer — Pending / Known Gaps
 
+- Lote 1 UI changes are committed on `main` (`fd216c3`) but `app_version.h`/manifests stay at
+  0.1.14 (existing `v0.1.14` tag predates them): bump to `v0.1.15` and package/release in a
+  later pass. Remaining long UI passes are listed under Known visual gaps in `AGENTS.md`.
 - Recursive search: the search box filters the current folder incrementally; background
   recursive search with cancellation is not implemented yet.
 - Shell `IContextMenu` integration: the in-app Win11-style context menu covers common verbs
