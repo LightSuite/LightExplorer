@@ -12,7 +12,6 @@ Windows 11 File Explorer (left) vs LightExplorer 0.1.21 (right), independent col
 | Heavy folder (304 items) | 2.39 s | **0.30 s** |
 | Search `evanescence` in `F:\SoulseekQt` | 4.98 s | **1.75 s** |
 
-Frames captured per window with `PrintWindow`. Windows Search indexing is disabled on this PC (Explorer's yellow warning is hidden in the GIF); LightExplorer searches without an index.
 
 ## Features
 
