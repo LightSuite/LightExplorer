@@ -46,6 +46,8 @@ public:
     // Source-over fill of a solid colour with 0..255 alpha (marquee band, overlays).
     void fill_rect_alpha(int l, int t, int r, int b, COLORREF color, int alpha);
     void round_fill(int l, int t, int r, int b, int radius, COLORREF color);
+    // Solid fill clipped only by a rounded top-right outer window corner (caption hover).
+    void fill_rect_top_right_rounded(int l, int t, int r, int b, int radius, COLORREF color);
     // Anti-aliased rounded rect filled with a vertical gradient (top -> bottom).
     void round_fill_vertical(int l, int t, int r, int b, int radius, COLORREF top, COLORREF bottom);
     void boxed(int l, int t, int r, int b, int radius, COLORREF fill, COLORREF edge);

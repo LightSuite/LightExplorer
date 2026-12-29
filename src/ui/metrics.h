@@ -18,7 +18,9 @@ constexpr int kTabMaxW = 240;
 constexpr int kNewTabOffset = 23;  // "+" center is 23 px right of the last tab edge
 constexpr int kNewTabW = 32;
 constexpr int kCaptionW = 46;
-constexpr int kCaptionH = 32;  // Win11 caption button hit rect, centered in the 40 px strip
+constexpr int kCaptionH = 32;  // Win11 caption button hit rect, flush to window top/right edges
+constexpr int kCaptionY = 0;
+constexpr int kWindowCornerRadius = 8;  // outer top-right window corner clip for caption hover
 
 constexpr int kNavRowH = 48;
 constexpr int kNavDividerH = 1;

@@ -105,7 +105,7 @@ void ExplorerApp::relayout_tabs()
     layout_.tab_strip = { 0, 0, client_w_, S(kTabStripH) };
     const int capW = S(kCaptionW);
     const int capH = S(kCaptionH);
-    const int capTop = (S(kTabStripH) - capH) / 2;
+    const int capTop = S(kCaptionY);
     layout_.caption_close = { client_w_ - capW, capTop, client_w_, capTop + capH };
     layout_.caption_max = { client_w_ - 2 * capW, capTop, client_w_ - capW, capTop + capH };
     layout_.caption_min = { client_w_ - 3 * capW, capTop, client_w_ - 2 * capW, capTop + capH };

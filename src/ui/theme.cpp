@@ -364,8 +364,8 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
         t.drive_title = RGB(245, 245, 245);
         t.drive_free = RGB(174, 174, 174);
         t.group_header = lighten(accent, 0.35);
-        t.caption_hover = blend_color(RGB(66, 68, 72), system_accent, 0.08);
-        t.caption_pressed = blend_color(RGB(82, 85, 89), system_accent, 0.08);
+        t.caption_hover = blend_color(RGB(58, 58, 58), system_accent, 0.02);
+        t.caption_pressed = blend_color(RGB(74, 74, 74), system_accent, 0.02);
         t.caption_close_hover = RGB(196, 43, 28);
         t.caption_close_pressed = RGB(170, 34, 22);
         t.caption_close_glyph = white;
@@ -506,8 +506,8 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
     t.drive_title = t.text;
     t.drive_free = t.item_sub;
     t.group_header = darken(accent, 0.22);
-    t.caption_hover = blend_color(RGB(226, 229, 232), system_accent, 0.07);
-    t.caption_pressed = blend_color(RGB(210, 214, 218), system_accent, 0.08);
+    t.caption_hover = blend_color(RGB(227, 227, 227), system_accent, 0.012);
+    t.caption_pressed = blend_color(RGB(209, 209, 209), system_accent, 0.012);
     t.caption_close_hover = RGB(196, 43, 28);
     t.caption_close_pressed = RGB(170, 34, 22);
     t.caption_close_glyph = white;

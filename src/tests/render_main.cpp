@@ -324,7 +324,8 @@ bool is_known_screen(const std::wstring& screen)
         L"thispc", L"folder", L"view_menu", L"sort_menu", L"pictures_preview", L"new_menu",
         L"details", L"details_group", L"context", L"context_bg", L"more_menu",
         L"submenu", L"show_sub", L"tiles", L"list", L"content", L"medium", L"small", L"xl", L"search",
-        L"rename", L"group_grid", L"home", L"marquee", L"caption_hover", L"sidebar_resized",
+        L"rename", L"group_grid", L"home", L"marquee", L"caption_hover", L"caption_hover_min",
+        L"caption_hover_max", L"caption_hover_restore", L"sidebar_resized",
         L"settings", L"settings_checking", L"settings_uptodate", L"settings_available",
         L"settings_downloading", L"settings_error", L"settings_installed",
         L"zip_actions", L"known_folder", L"details_columns", L"details_hover", L"details_drag",
@@ -560,9 +561,17 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         app.mouse_move(x0 - 150, y0 - 250);
         return app.marquee_active();
     }
-    if (screen == L"caption_hover") {
+    if (screen == L"caption_hover" || screen == L"caption_hover_min" || screen == L"caption_hover_max" ||
+        screen == L"caption_hover_restore") {
         app.navigate(L"C:\\");
-        const RECT r = app.layout().caption_close;
+        if (screen == L"caption_hover_restore")
+            app.set_window_state(0, 0, 0, 0, true);
+        app.relayout();
+        const RECT r = screen == L"caption_hover_min"
+                           ? app.layout().caption_min
+                           : (screen == L"caption_hover_max" || screen == L"caption_hover_restore")
+                                 ? app.layout().caption_max
+                                 : app.layout().caption_close;
         app.mouse_move(cx(r), cy(r));
         return true;
     }
@@ -1649,17 +1658,121 @@ void flow_theme(FlowReport& r)
             dpx[static_cast<size_t>(dvp.bottom - 20) * 1200 + (dvp.left + 30)] == pixel(d.theme().content));
 
     const Layout& L = a.layout();
-    r.check("caption_rects_46x32", (L.caption_close.right - L.caption_close.left) == 46 &&
-                                       (L.caption_close.bottom - L.caption_close.top) == 32 &&
-                                       L.caption_close.right == 1200 && L.caption_max.right == L.caption_close.left &&
-                                       L.caption_min.right == L.caption_max.left);
-    r.check("caption_centered_in_strip", L.caption_close.top == 4 && L.caption_close.bottom == 36);
+    r.check("caption_rects_46x32",
+            (L.caption_close.right - L.caption_close.left) == 46 &&
+                (L.caption_close.bottom - L.caption_close.top) == 32 && L.caption_close.right == 1200 &&
+                L.caption_max.right == L.caption_close.left && L.caption_min.right == L.caption_max.left &&
+                L.caption_close.left == 1200 - 46);
+    r.check("caption_flush_top_right",
+            L.caption_close.top == 0 && L.caption_close.bottom == 32 && L.caption_max.top == 0 &&
+                L.caption_max.bottom == 32 && L.caption_min.top == 0 && L.caption_min.bottom == 32 &&
+                L.caption_close.right == L.width && L.caption_max.left == L.width - 2 * 46 &&
+                L.caption_min.left == L.width - 3 * 46);
     r.check("caption_hit_rects",
             a.hit_test(cx(L.caption_close), cy(L.caption_close)).kind == Hit::Kind::CaptionClose &&
                 a.hit_test(cx(L.caption_max), cy(L.caption_max)).kind == Hit::Kind::CaptionMax &&
-                a.hit_test(cx(L.caption_min), cy(L.caption_min)).kind == Hit::Kind::CaptionMin);
+                a.hit_test(cx(L.caption_min), cy(L.caption_min)).kind == Hit::Kind::CaptionMin &&
+                a.hit_test(L.caption_close.left + 1, 0).kind == Hit::Kind::CaptionClose &&
+                a.hit_test(L.caption_close.right - 1, 0).kind == Hit::Kind::CaptionClose);
     a.shutdown();
     d.shutdown();
+
+    // Caption hover reference checks at 96/144 DPI in light + dark: 46x32 flush top/right,
+    // full-rect neutral hover for min/max, close #C42B1C full rect with outer top-right corner
+    // clip (square when maximized), white X / dark neutral glyphs optically centered.
+    for (int dpi : { 96, 144 }) {
+        for (int mode : { 1, 2 }) {
+            AppFixture fc;
+            const int w = MulDiv(1200, dpi, 96);
+            const int h = MulDiv(760, dpi, 96);
+            boot(fc, w, h, dpi, mode);
+            tests::FakePlatform& fcp = fc.fake;
+            (void)fcp;
+            ExplorerApp& ca = *fc.app;
+            ca.navigate(L"C:\\");
+            const int scw = MulDiv(46, dpi, 96);
+            const int sch = MulDiv(32, dpi, 96);
+            const int rad = MulDiv(8, dpi, 96);
+            const int nudge = MulDiv(2, dpi, 96);
+            const RECT close = ca.layout().caption_close;
+            const RECT mx = ca.layout().caption_max;
+            const RECT mn = ca.layout().caption_min;
+            const bool flush = close.left == w - scw && close.right == w && close.top == 0 &&
+                               close.bottom == sch && mx.left == w - 2 * scw && mx.right == close.left &&
+                               mx.top == 0 && mx.bottom == sch && mn.left == w - 3 * scw &&
+                               mn.right == mx.left && mn.top == 0 && mn.bottom == sch;
+
+            auto count_in_rect = [&](const std::vector<uint32_t>& pix, const RECT& r, bool bright) {
+                int count = 0;
+                for (int y = r.top; y < r.bottom; ++y) {
+                    for (int x = r.left; x < r.right; ++x) {
+                        const uint32_t v = pix[static_cast<size_t>(y) * static_cast<size_t>(w) + x];
+                        const int sum = static_cast<int>((v >> 16) & 255) + static_cast<int>((v >> 8) & 255) +
+                                        static_cast<int>(v & 255);
+                        if (bright ? sum > 460 : sum < 260)
+                            ++count;
+                    }
+                }
+                return count;
+            };
+            const auto pix = [](COLORREF c) {
+                return 0xFF000000u | (static_cast<uint32_t>(GetRValue(c)) << 16) |
+                       (static_cast<uint32_t>(GetGValue(c)) << 8) | static_cast<uint32_t>(GetBValue(c));
+            };
+            // Close hover: flush full rect, rounded outer top-right corner clip, white X.
+            ca.mouse_move(cx(close), cy(close));
+            auto p = render_pixels(ca, w, h, dpi);
+            const uint32_t close_col = pix(ca.theme().caption_close_hover);
+            const bool close_ok =
+                p[close.left + MulDiv(6, dpi, 96)] == close_col &&
+                p[static_cast<size_t>(sch - 1) * w + (w - 1)] == close_col &&
+                p[static_cast<size_t>(sch / 2) * w + (w - 1)] == close_col &&
+                p[w - 1] != close_col && p[w - 2] != close_col &&
+                p[w - rad - nudge] == close_col &&
+                p[static_cast<size_t>(sch) * w + (w - 1)] != close_col &&
+                p[static_cast<size_t>(sch / 2) * w + (close.left - 1)] != close_col &&
+                count_in_rect(p, close, true) > 0;
+            // Min/Max hover: full 46x32 neutral fill, all four corners including top edge.
+            ca.mouse_move(cx(mn), cy(mn));
+            auto pmin = render_pixels(ca, w, h, dpi);
+            const uint32_t hover_col = pix(ca.theme().caption_hover);
+            const bool min_ok =
+                pmin[mn.left + nudge] == hover_col && pmin[mn.right - 1] == hover_col &&
+                pmin[static_cast<size_t>(sch - 1) * w + (mn.left + nudge)] == hover_col &&
+                pmin[static_cast<size_t>(sch - 1) * w + (mn.right - 1)] == hover_col &&
+                pmin[static_cast<size_t>(sch) * w + (mn.right - 1)] != hover_col &&
+                pmin[mn.left - 1] != hover_col && count_in_rect(pmin, mn, mode == 2) > 0;
+            ca.mouse_move(cx(mx), cy(mx));
+            auto pmax = render_pixels(ca, w, h, dpi);
+            const bool max_ok =
+                pmax[mx.left + nudge] == hover_col && pmax[mx.right - 1] == hover_col &&
+                pmax[static_cast<size_t>(sch - 1) * w + (mx.left + nudge)] == hover_col &&
+                pmax[static_cast<size_t>(sch - 1) * w + (mx.right - 1)] == hover_col &&
+                pmax[static_cast<size_t>(sch) * w + (mx.right - 1)] != hover_col &&
+                count_in_rect(pmax, mx, mode == 2) > 0;
+            // Maximized: restore pair glyph + square outer corner (no radius gap).
+            ca.set_window_state(0, 0, w, h, true);
+            ca.relayout();
+            const RECT rmx = ca.layout().caption_max;
+            ca.mouse_move(cx(rmx), cy(rmx));
+            auto prest = render_pixels(ca, w, h, dpi);
+            const bool restore_ok =
+                prest[rmx.left + nudge] == hover_col && prest[rmx.right - 1] == hover_col &&
+                prest[static_cast<size_t>(sch - 1) * w + (rmx.right - 1)] == hover_col &&
+                count_in_rect(prest, rmx, mode == 2) > 0;
+            const RECT rclose = ca.layout().caption_close;
+            ca.mouse_move(cx(rclose), cy(rclose));
+            auto pmaxclose = render_pixels(ca, w, h, dpi);
+            const bool max_close_ok =
+                pmaxclose[w - 1] == close_col && pmaxclose[w - nudge] == close_col &&
+                pmaxclose[static_cast<size_t>(sch - 1) * w + (w - 1)] == close_col &&
+                count_in_rect(pmaxclose, rclose, true) > 0;
+            const std::string nm = std::string("caption_hover_") + (mode == 2 ? "dark_" : "light_") +
+                                   std::to_string(dpi);
+            r.check(nm.c_str(), flush && close_ok && min_ok && max_ok && restore_ok && max_close_ok);
+            ca.shutdown();
+        }
+    }
 }
 
 void flow_fileops(FlowReport& r)

@@ -65,10 +65,10 @@ verbatim for this repo. Summary of non-negotiables:
   light-96 primary screens; `all` = light/dark x 96/144 matrix; extras incl. `home`,
   `marquee`, `caption_hover`, `settings*`, `submenu`, `zip_actions`, `known_folder`,
   `details_columns`, `details_hover`, `details_drag`, `column_menu`, `columns_more`,
-  `shell_context`);
+  `shell_context`, `caption_hover{_min,_max,_restore}`);
   `--flows build\qa\flows [flow|all]` (nav, menus, tabs, selection, marquee, icons, theme,
   fileops, context, delete, settings, lightlink, columns -> `ASSERT`,
-  `FLOWS_DONE flows=13 checks=340`). No `--qa` flag.
+  `FLOWS_DONE flows=13 checks=344`). No `--qa` flag.
 - Real-file DEV fixtures: `python scripts\make-fixtures.py [--out <dir>]` (default
   `build\qa\fixtures`; dev-only, never packaged). Use it + `LightExplorer-DEV.exe --dev
   --path <folder>` for PrintWindow smoke of real icons/thumbnails/previews/toggles.
@@ -135,10 +135,13 @@ verbatim for this repo. Summary of non-negotiables:
   `core::run_explorer_integration` (0 ok/idempotent, 2 conflict/error, 3 DEV blocked) and
   setup creates Start Menu `LightExplorer (ON)` / `LightExplorer (OFF)` shortcuts from the
   shared `core::explorer_start_menu_shortcuts` specs (same list drives uninstall cleanup).
-- Caption buttons: 46x32 logical hit rects centered in the 40 px strip (close rightmost),
-  Win11 glyphs (~10 px close/min/max at DPI-scaled ~1 px stroke), subtle min/max hover/pressed
-  tokens, `#C42B1C` close hover with white X; pressed caption state uses mouse capture and
-  activates on release over the same button.
+- Caption buttons: 46x32 logical hit/fill rects flush to window top/right edges (y=0..32,
+  close rightmost at client_w, max at -2w, min at -3w), full-rect hover/pressed fills reaching
+  top/right (no inset pill), close `#C42B1C` / pressed `#AA2216` with white X clipped only by
+  the outer top-right rounded window corner (`kWindowCornerRadius=8`, square when maximized),
+  neutral min/max hover/pressed tokens, ~10 px dark-neutral/white glyphs optically centered on
+  the 32 px band (restore pair = two overlapping squares); pressed caption uses mouse capture
+  and activates on release over the same button.
 - Version: single source `src\app_version.h`; keep `resources\app.manifest` and
   `src\setup\setup.manifest` synchronized (`X.Y.Z.0`).
 - Docs: one line per task in `docs/agents/memory.md`; reusable lessons only in

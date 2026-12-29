@@ -1,7 +1,10 @@
 # LightExplorer — QA Coverage
 
 Reference map of automated checks. `PASS` means the check ran and passed in
-`build\LightExplorer-tests.exe` or `build\LightExplorerRender.exe` (2026-12-29, v0.1.13:
+`build\LightExplorer-tests.exe` or `build\LightExplorerRender.exe` (2026-12-29, v0.1.14:
+Win11 caption buttons 46x32 logical flush to top/right (y=0..32), full-rect hover fills clipped
+only by the outer top-right rounded corner (square when maximized), white X on `#C42B1C` /
+`#AA2216`, neutral min/max hover, restore pair, verified at 96/144 DPI light+dark; v0.1.13:
 custom delete confirmation removed — Delete/Shift+Delete call `delete_items` once and show
 only the native IFileOperation dialog; Details view ordered `{id,width,visible}` column model
 with NO auto-fill (explicit logical widths, trailing space allowed), drag resize/reorder,
@@ -56,7 +59,13 @@ error task dialog, Fluent toolbar glyphs).
   on/off, sync enum, 4:3 thumbnails, archive logs (compress/extract, new window, folder
   options, add network location).
 
-## Windowless harness flows (`--flows build\qa\flows`, `FLOWS_DONE flows=13 checks=340 failures=0`)
+## Windowless harness flows (`--flows build\qa\flows`, `FLOWS_DONE flows=13 checks=344 failures=0`)
+- 0.1.14 caption checks (`theme`): `caption_rects_46x32`, `caption_flush_top_right` (y=0..32,
+  close.right == width, max/min flush side-by-side, same top/bottom), `caption_hit_rects`
+  (including top edge pixels); `caption_hover_{light,dark}_{96,144}` render-pixel checks:
+  full-rect close hover `#C42B1C` touching top/right/bottom/left edges, outer top-right corner
+  clipped (not red at corner arc), white X pixels; min/max hover neutral full rect all four
+  corners + glyph pixels; maximized restore-pair glyph + square corner (red reaches w-1,0).
 - 0.1.13 `columns` (39 checks = 13 per DPI at 96 / 144 / 192 = 100% / 150% / 200%):
   default explicit widths (Name 280 / Date modified 160 / Type 160 / Size 90 logical),
   header/cell same x/width, no auto-fill (last.right < pane.right, no hscroll), drag reorder
@@ -182,7 +191,8 @@ error task dialog, Fluent toolbar glyphs).
 - Extras: `details`, `details_group`, `group_grid`, `context` (richer Win11 file menu),
   `context_bg` (empty-background Win11 context menu), `more_menu`,
   `show_sub`, `tiles`, `list`, `content`, `medium`, `small`, `xl`, `search`, `rename`,
-  `home`, `marquee`, `caption_hover`, `sidebar_resized`, `zip_actions` (Archive.zip selected:
+  `home`, `marquee`, `caption_hover` (close), `caption_hover_min`, `caption_hover_max`,
+  `caption_hover_restore` (maximized), `sidebar_resized`, `zip_actions` (Archive.zip selected:
   Sort/View + Extract all after View), `known_folder` (Documents: monitor > Documents),
   `details_columns` (Details header normal), `details_hover` (Date modified hover pill),
   `details_drag` (Date modified blue drag pill with chevron + insertion marker),
@@ -192,6 +202,11 @@ error task dialog, Fluent toolbar glyphs).
   `settings` (idle), `settings_checking`, `settings_uptodate`, `settings_available`,
   `settings_downloading` (42% progress + Cancel), `settings_error`, `settings_installed`.
   Selector supports `screen@variant` (e.g. `context_bg@dark-96`, `settings@dark-96`).
+- Inspected 0.1.14 (targeted crops light/dark-96 + light-144): `caption_hover` (close red
+  #C42B1C 46x32 flush top/right, outer top-right corner rounded clip, white X centered),
+  `caption_hover_min`/`caption_hover_max` (neutral ~#E1E2E3 full 46x32 rect flush top, dark
+  translucent-neutral rect, dark/light glyph centered), `caption_hover_restore` (restore pair
+  two overlapping squares, maximized square corner), no gaps/insets around hover fills.
 - Inspected 0.1.13 (targeted light-96 + dark-96): `details_columns` (explicit widths 280/160/
   160/90 logical, empty space right of last Size column — no auto-fill — thin 1 px separators,
   Name sort chevron, header/cell aligned), `details_hover` (Date modified rounded hover pill),

@@ -276,9 +276,10 @@ void ExplorerApp::paint_tab_strip(Canvas& c)
         }
     }
 
-    // Caption buttons: 46x32 logical hit rects centered in the 40 px strip (close rightmost).
-    // Win11 glyph metrics: close X ~10-11 px span, minimize ~10 px line, maximize/restore
-    // ~10 px square, all at a ~1 px stroke that scales with DPI.
+    // Caption buttons: 46x32 logical hit/fill rects flush to the window top/right edges
+    // (close rightmost); hover fills the full rect, clipped only by the outer top-right
+    // rounded window corner (square when maximized). Win11 glyph metrics: close X ~10-11 px
+    // span, minimize ~10 px line, maximize/restore ~10 px square at a DPI-scaled ~1 px stroke.
     const COLORREF cap_color = theme_.dark ? theme_.text : theme_.title_text_active;
     const int stroke = std::max(1, S(1));
     const int span = S(10);
@@ -299,9 +300,11 @@ void ExplorerApp::paint_tab_strip(Canvas& c)
         const RECT r = layout_.caption_close;
         const bool hovered = hover_.kind == Hit::Kind::CaptionClose;
         const bool pressed = pressed_.kind == Hit::Kind::CaptionClose && hovered;
-        if (hovered)
-            c.fill_rect(r.left, r.top, r.right, r.bottom,
-                        pressed ? theme_.caption_close_pressed : theme_.caption_close_hover);
+        if (hovered) {
+            const int corner = window_maximized_ ? 0 : S(kWindowCornerRadius);
+            c.fill_rect_top_right_rounded(r.left, r.top, r.right, r.bottom, corner,
+                                          pressed ? theme_.caption_close_pressed : theme_.caption_close_hover);
+        }
         const int cx = (r.left + r.right) / 2;
         const int cy = (r.top + r.bottom) / 2;
         const COLORREF glyph = hovered ? theme_.caption_close_glyph : cap_color;

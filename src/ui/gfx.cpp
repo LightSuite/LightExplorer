@@ -415,6 +415,58 @@ void Canvas::round_fill(int l, int t, int r, int b, int radius, COLORREF color)
     }
 }
 
+void Canvas::fill_rect_top_right_rounded(int l, int t, int r, int b, int radius, COLORREF color)
+{
+    l -= ox_;
+    t -= oy_;
+    r -= ox_;
+    b -= oy_;
+    if (r <= l || b <= t || !pixels_)
+        return;
+    if (radius <= 0) {
+        fill_rect(l + ox_, t + oy_, r + ox_, b + oy_, color);
+        return;
+    }
+    radius = std::min(radius, std::min(r - l, b - t));
+    const int cr = GetRValue(color);
+    const int cg = GetGValue(color);
+    const int cb = GetBValue(color);
+    const uint32_t value = (static_cast<uint32_t>(cr) << 16) |
+                           (static_cast<uint32_t>(cg) << 8) | static_cast<uint32_t>(cb);
+    const int y0 = std::max(t, 0);
+    const int y1 = std::min(b, h_);
+    const int x0 = std::max(l, 0);
+    const int x1 = std::min(r, w_);
+    if (x1 <= x0 || y1 <= y0)
+        return;
+    const std::vector<uint8_t>* lut = corner_cover_lut(radius);
+    const int corner_cx = r - radius;
+    const int corner_cy = t + radius;
+    for (int y = y0; y < y1; ++y) {
+        uint32_t* row = pixels_ + static_cast<size_t>(y) * static_cast<size_t>(stride_);
+        if (y >= corner_cy) {
+            std::fill_n(row + x0, static_cast<size_t>(x1 - x0), value);
+            continue;
+        }
+        const int split = std::clamp(corner_cx, x0, x1);
+        if (split > x0)
+            std::fill_n(row + x0, static_cast<size_t>(split - x0), value);
+        for (int x = split; x < x1; ++x) {
+            const int cover = corner_cover(lut, radius, x - corner_cx, y - corner_cy);
+            if (cover >= 16) {
+                row[x] = value;
+            } else if (cover > 0) {
+                const uint32_t old = row[x];
+                const int nr = (cr * cover + static_cast<int>((old >> 16) & 255) * (16 - cover)) / 16;
+                const int ng = (cg * cover + static_cast<int>((old >> 8) & 255) * (16 - cover)) / 16;
+                const int nb = (cb * cover + static_cast<int>(old & 255) * (16 - cover)) / 16;
+                row[x] = (static_cast<uint32_t>(nr) << 16) | (static_cast<uint32_t>(ng) << 8) |
+                         static_cast<uint32_t>(nb);
+            }
+        }
+    }
+}
+
 void Canvas::round_fill_vertical(int l, int t, int r, int b, int radius, COLORREF top, COLORREF bottom)
 {
     l -= ox_;
