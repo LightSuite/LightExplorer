@@ -281,18 +281,25 @@ IntegrationResult enable_integration(bool dev, const std::wstring& app_dir, bool
     }
     clear_disabled_flag(dev);
     reset_health_state(dev);
-    write_string(dev, L"ExePath", exe);
-    write_string(dev, L"ExeArgs", dev ? L"--dev" : L"");
-    write_string(dev, L"DllPath", dll);
-    write_string(dev, L"HostPath", host);
-    write_string(dev, L"DataDir", paths.state_dir);
-    write_dword(dev, L"Enabled", 1);
-    write_dword(dev, L"DevTest", dev ? 1 : 0);
-    write_dword(dev, L"HostPid", 0);
+    bool writes_ok = true;
+    writes_ok = write_string(dev, L"ExePath", exe) && writes_ok;
+    writes_ok = write_string(dev, L"ExeArgs", dev ? L"--dev" : L"") && writes_ok;
+    writes_ok = write_string(dev, L"DllPath", dll) && writes_ok;
+    writes_ok = write_string(dev, L"HostPath", host) && writes_ok;
+    writes_ok = write_string(dev, L"DataDir", paths.state_dir) && writes_ok;
+    writes_ok = write_dword(dev, L"Enabled", 1) && writes_ok;
+    writes_ok = write_dword(dev, L"DevTest", dev ? 1 : 0) && writes_ok;
+    writes_ok = write_dword(dev, L"HostPid", 0) && writes_ok;
     if (dev)
-        write_string(dev, L"DevAllow", dev_allow);
+        writes_ok = write_string(dev, L"DevAllow", dev_allow) && writes_ok;
     else
         remove_run_value(true);
+    if (!writes_ok) {
+        r.exit_code = 2;
+        r.error = true;
+        r.message = L"Could not write the file-dialog hook configuration.";
+        return r;
+    }
 
     if (dev) {
         r.exit_code = 0;
@@ -303,12 +310,22 @@ IntegrationResult enable_integration(bool dev, const std::wstring& app_dir, bool
     // Production: per-user autostart + launch the hook host now.
     HKEY run = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, paths.run_key.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &run,
-                        nullptr) == ERROR_SUCCESS) {
-        const std::wstring cmd = L"\"" + host + L"\" --hook-host";
-        RegSetValueExW(run, paths.run_value.c_str(), 0, REG_SZ,
-                       reinterpret_cast<const BYTE*>(cmd.c_str()),
-                       static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
-        RegCloseKey(run);
+                        nullptr) != ERROR_SUCCESS) {
+        r.exit_code = 2;
+        r.error = true;
+        r.message = L"Could not register the file-dialog hook autostart.";
+        return r;
+    }
+    const std::wstring cmd = L"\"" + host + L"\" --hook-host";
+    const LONG run_rc = RegSetValueExW(run, paths.run_value.c_str(), 0, REG_SZ,
+                                       reinterpret_cast<const BYTE*>(cmd.c_str()),
+                                       static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(run);
+    if (run_rc != ERROR_SUCCESS) {
+        r.exit_code = 2;
+        r.error = true;
+        r.message = L"Could not register the file-dialog hook autostart.";
+        return r;
     }
     if (launch_host) {
         std::wstring cmd = L"\"" + host + L"\" --hook-host";

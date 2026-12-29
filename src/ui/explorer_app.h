@@ -284,6 +284,20 @@ struct Layout {
     RECT settings_update{}, settings_cancel{}, settings_progress{};
 };
 
+struct InitialWindowPlacement {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+};
+
+// First-show bounds for the main (non-picker) window. Fresh installs keep the Settings
+// sentinel x/y = -1: their default 1220x780 placement is logical and scales with the
+// effective UI DPI. Saved placements are already physical pixels and restore as-is.
+InitialWindowPlacement initial_main_window_placement(const core::Settings& saved, int dpi,
+                                                     int work_left, int work_top,
+                                                     int work_width, int work_height);
+
 struct MenuItem {
     enum class Kind { Item, Separator };
     Kind kind = Kind::Item;

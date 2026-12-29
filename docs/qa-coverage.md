@@ -71,8 +71,12 @@ error task dialog, Fluent toolbar glyphs).
   full-rect close hover `#C42B1C` touching top/right/bottom/left edges, outer top-right corner
   clipped (not red at corner arc), white X pixels; min/max hover neutral full rect all four
   corners + glyph pixels; maximized restore-pair glyph + square corner (red reaches w-1,0).
-- 0.1.13 `columns` (39 checks = 13 per DPI at 96 / 144 / 192 = 100% / 150% / 200%):
-  default explicit widths (Name 280 / Date modified 160 / Type 160 / Size 90 logical),
+- 0.1.13/0.1.15 `columns` (43 checks = 14 per DPI at 96 / 144 / 192 = 100% / 150% / 200% +
+  `layout_fresh_scales_with_ui_dpi`):
+  fresh-launch first layout at default DPI-scaled 1220x780 matches relayout and a resize
+  round-trip (full-width chrome/status/caption rects, command bar above status);
+  `initial_main_window_placement` scales fresh sentinel placement by effective UI DPI and keeps
+  saved physical placements; default explicit widths (Name 280 / Date modified 160 / Type 160 / Size 90 logical),
   header/cell same x/width, no auto-fill (last.right < pane.right, no hscroll), drag reorder
   Date modified after Type by id (widths unchanged), click-sort, hide/show Type by menu
   (order/widths unchanged, exact 15-item ColumnHeader menu incl. Default), divider drag resize

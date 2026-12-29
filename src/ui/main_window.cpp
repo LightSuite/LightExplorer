@@ -480,15 +480,10 @@ bool MainWindow::create()
     }
     apply_theme();
 
-    int w = saved.window_w > 0 ? saved.window_w : MulDiv(1220, dpi_, 96);
-    int h = saved.window_h > 0 ? saved.window_h : MulDiv(780, dpi_, 96);
-    w = std::clamp(w, MulDiv(640, dpi_, 96), 16384);
-    h = std::clamp(h, MulDiv(480, dpi_, 96), 16384);
-    int x = saved.window_x;
-    int y = saved.window_y;
     const int work_w = work.right > work.left ? work.right - work.left : GetSystemMetrics(SM_CXSCREEN);
     const int work_h = work.bottom > work.top ? work.bottom - work.top : GetSystemMetrics(SM_CYSCREEN);
     const bool maximize_picker = saved.maximized;
+    int w = 0, h = 0, x = 0, y = 0;
     if (picker) {
         const RECT wa = work.right > work.left ? work : RECT{ 0, 0, work_w, work_h };
         w = std::clamp(MulDiv(ui::metrics::kPickerW, dpi_, 96), MulDiv(560, dpi_, 96),
@@ -497,16 +492,13 @@ bool MainWindow::create()
                        std::max(MulDiv(440, dpi_, 96), static_cast<int>(wa.bottom - wa.top)));
         x = wa.left + std::max(0, (static_cast<int>(wa.right - wa.left) - w) / 2);
         y = wa.top + std::max(0, (static_cast<int>(wa.bottom - wa.top) - h) / 2);
-    } else if (x < -10000 || y < -10000 || x > 30000 || y > 30000 || (saved.window_x < 0)) {
-        const RECT wa = work.right > work.left ? work : RECT{ 0, 0, work_w, work_h };
-        x = wa.left + std::max(0, (static_cast<int>(wa.right - wa.left) - w) / 2);
-        y = wa.top + std::max(0, (static_cast<int>(wa.bottom - wa.top) - h) / 2);
     } else {
-        // Keep the title strip reachable if monitors changed since the last session.
-        if (x > work_w - 160)
-            x = std::max(0, work_w - w);
-        if (y > work_h - 80)
-            y = std::max(0, work_h - h);
+        const ui::InitialWindowPlacement placement =
+            ui::initial_main_window_placement(saved, dpi_, work.left, work.top, work_w, work_h);
+        x = placement.x;
+        y = placement.y;
+        w = placement.width;
+        h = placement.height;
     }
     SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     (void)maximize_picker;
@@ -771,15 +763,33 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_NCCREATE:
         return DefWindowProcW(hwnd_, msg, wparam, lparam);
     case WM_NCCALCSIZE:
+        // Keep the custom frame's client area equal to the full window rect (except the
+        // invisible resize-frame inset when maximized). Both wParam forms matter:
+        // CreateWindowExW first queries with wParam=FALSE (plain RECT*); falling through to
+        // DefWindowProc there subtracts the stock caption/border, shrinking the first client
+        // rect and clipping the top/bottom chrome until the first resize re-runs this with
+        // wParam=TRUE.
         if (wparam == TRUE) {
+            auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
             if (IsZoomed(hwnd_)) {
-                auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
                 int fx = 0, fy = 0;
                 frame_insets_for_dpi(monitor_dpi_ > 0 ? monitor_dpi_ : 96, fx, fy);
                 params->rgrc[0].left += fx;
                 params->rgrc[0].right -= fx;
                 params->rgrc[0].top += fy;
                 params->rgrc[0].bottom -= fy;
+            }
+            return 0;
+        }
+        if (lparam) {
+            auto* rc = reinterpret_cast<RECT*>(lparam);
+            if (IsZoomed(hwnd_)) {
+                int fx = 0, fy = 0;
+                frame_insets_for_dpi(monitor_dpi_ > 0 ? monitor_dpi_ : 96, fx, fy);
+                rc->left += fx;
+                rc->right -= fx;
+                rc->top += fy;
+                rc->bottom -= fy;
             }
             return 0;
         }

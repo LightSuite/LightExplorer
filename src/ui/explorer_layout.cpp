@@ -86,6 +86,43 @@ MenuStyle ExplorerApp::menu_style(MenuKind kind)
     return s;
 }
 
+InitialWindowPlacement initial_main_window_placement(const core::Settings& saved, int dpi,
+                                                     int work_left, int work_top,
+                                                     int work_width, int work_height)
+{
+    if (dpi <= 0)
+        dpi = 96;
+    const bool fresh_placement = saved.window_x < 0 && saved.window_y < 0;
+    const int saved_w = saved.window_w > 0 ? saved.window_w : 1220;
+    const int saved_h = saved.window_h > 0 ? saved.window_h : 780;
+    int width = fresh_placement ? MulDiv(saved_w, dpi, 96) : saved_w;
+    int height = fresh_placement ? MulDiv(saved_h, dpi, 96) : saved_h;
+    width = std::clamp(width, MulDiv(640, dpi, 96), 16384);
+    height = std::clamp(height, MulDiv(480, dpi, 96), 16384);
+
+    InitialWindowPlacement out;
+    out.width = width;
+    out.height = height;
+    const int work_w = work_width > 0 ? work_width : width;
+    const int work_h = work_height > 0 ? work_height : height;
+    int x = saved.window_x;
+    int y = saved.window_y;
+    if (fresh_placement || x < -10000 || y < -10000 || x > 30000 || y > 30000 ||
+        saved.window_x < 0) {
+        x = work_left + std::max(0, (work_w - width) / 2);
+        y = work_top + std::max(0, (work_h - height) / 2);
+    } else {
+        // Keep the title strip reachable if monitors changed since the last session.
+        if (x > work_w - 160)
+            x = std::max(0, work_w - width);
+        if (y > work_h - 80)
+            y = std::max(0, work_h - height);
+    }
+    out.x = x;
+    out.y = y;
+    return out;
+}
+
 void ExplorerApp::clamp_scroll(TabState& t)
 {
     const int top = std::max(0, scroll_max_);

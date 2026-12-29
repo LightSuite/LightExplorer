@@ -183,8 +183,7 @@ $hookDll = Join-Path $Build 'LightExplorerHook.dll'
 $hookDllInputs = @($hookDllObjs) + @($hookCoreObjs)
 if (Test-NeedsLink $hookDll $hookDllInputs) {
     Write-Host '  LINK build\LightExplorerHook.dll'
-    & g++ -shared -std=c++17 -O2 @hookDllInputs -o $hookDll `
-        '-Wl,-Bstatic' '-lstdc++' '-lwinpthread' '-lgcc' '-lgcc_eh' '-Wl,-Bdynamic' `
+    & g++ -shared -static -std=c++17 -O2 @hookDllInputs -o $hookDll `
         -lshell32 -lole32 -loleaut32 -luuid -ladvapi32 -luser32 -lshlwapi
     if ($LASTEXITCODE -ne 0) { throw 'hook dll link failed' }
     Assert-StaticRuntime $hookDll
@@ -221,7 +220,7 @@ if (Needs-Resource $setupRes @('resources\LightExplorerSetup.rc', 'resources\Lig
     & windres -I src -I resources resources\LightExplorerSetup.rc -O coff -o $setupRes
     if ($LASTEXITCODE -ne 0) { throw 'setup resource compile failed' }
 }
-$setupObjs = Build-Objects @('src\setup\setup.cpp', 'src\hook\hook_integration.cpp') 'setup'
+$setupObjs = Build-Objects @('src\setup\setup.cpp', 'src\hook\hook_integration.cpp', 'src\ui\gfx.cpp', 'src\ui\text.cpp', 'src\ui\theme.cpp') 'setup'
 $setupExe = Join-Path $Build 'LightExplorerSetup.exe'
 if (Test-NeedsLink $setupExe ($setupObjs + @($setupRes) + $coreObjs)) {
     Write-Host '  LINK build\LightExplorerSetup.exe'

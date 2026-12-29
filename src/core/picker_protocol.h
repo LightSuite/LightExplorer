@@ -51,6 +51,9 @@ std::wstring picker_default_title(int mode);
 std::wstring picker_default_ok_label(int mode);
 bool picker_mode_allows_filters(int mode);
 
+// Converts Win32 control-label mnemonics to display text (`&&` -> `&`, single `&` removed).
+std::wstring picker_strip_mnemonics(const std::wstring& label);
+
 // Line protocol: `key=value` lines (filters as repeated `filter=<name>|<pattern>` lines).
 std::wstring picker_request_serialize(const PickerRequest& request);
 PickerRequest picker_request_parse(const std::wstring& text);

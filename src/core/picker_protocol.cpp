@@ -122,6 +122,23 @@ std::wstring picker_default_ok_label(int mode)
     return L"Open";
 }
 
+std::wstring picker_strip_mnemonics(const std::wstring& label)
+{
+    std::wstring out;
+    out.reserve(label.size());
+    for (size_t i = 0; i < label.size(); ++i) {
+        if (label[i] == L'&') {
+            if (i + 1 < label.size() && label[i + 1] == L'&') {
+                out.push_back(L'&');
+                ++i;
+            }
+            continue;
+        }
+        out.push_back(label[i]);
+    }
+    return out;
+}
+
 bool picker_mode_allows_filters(int mode)
 {
     return mode == static_cast<int>(PickerMode::OpenFiles) || picker_mode_is_save(mode);
@@ -168,7 +185,7 @@ PickerRequest picker_request_parse(const std::wstring& text)
         } else if (key == L"default_extension") {
             r.default_extension = value;
         } else if (key == L"ok_label") {
-            r.ok_label = value;
+            r.ok_label = picker_strip_mnemonics(value);
         } else if (key == L"multi_select") {
             r.multi_select = value == L"1" || iequals(value, L"true");
         } else if (key == L"overwrite_prompt") {

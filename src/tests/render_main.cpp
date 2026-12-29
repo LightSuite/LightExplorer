@@ -3305,6 +3305,42 @@ void flow_columns(FlowReport& r)
         boot(f, w, h, dpi, 1);
         tests::FakePlatform& fake = f.fake;
         ExplorerApp& app = *f.app;
+        // Fresh-install launch: first layout at the default DPI-scaled window size must already
+        // equal relayout and a resize round-trip at the same size (no stale/clipped first frame).
+        {
+            AppFixture ff;
+            const int fw = MulDiv(1220, dpi, 96);
+            const int fh = MulDiv(780, dpi, 96);
+            boot(ff, fw, fh, dpi, 1);
+            ExplorerApp& fa = *ff.app;
+            auto same_rect = [](const RECT& a, const RECT& b) {
+                return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+            };
+            auto same_layout = [&](const Layout& a, const Layout& b) {
+                return a.width == b.width && a.height == b.height &&
+                       same_rect(a.tab_strip, b.tab_strip) && same_rect(a.caption_close, b.caption_close) &&
+                       same_rect(a.caption_max, b.caption_max) && same_rect(a.caption_min, b.caption_min) &&
+                       same_rect(a.nav_row, b.nav_row) && same_rect(a.address, b.address) &&
+                       same_rect(a.command_bar, b.command_bar) && same_rect(a.status, b.status) &&
+                       same_rect(a.content, b.content) && same_rect(a.content_viewport, b.content_viewport) &&
+                       same_rect(a.nav_pane, b.nav_pane) && same_rect(a.scrollbar_track, b.scrollbar_track);
+            };
+            const Layout first = fa.layout();
+            fa.relayout();
+            const bool relayout_same = same_layout(first, fa.layout());
+            fa.set_size(fw - MulDiv(24, dpi, 96), fh - MulDiv(24, dpi, 96));
+            fa.set_size(fw, fh);
+            const bool resize_same = same_layout(first, fa.layout());
+            const int cap_w = MulDiv(46, dpi, 96);
+            r.check(name("first_layout_stable").c_str(),
+                    first.width == fw && first.height == fh && first.tab_strip.right == fw &&
+                        first.status.right == fw && first.status.bottom == fh &&
+                        first.caption_close.right == fw &&
+                        first.caption_close.right - first.caption_close.left == cap_w &&
+                        first.command_bar.bottom <= first.status.top &&
+                        first.status.top >= first.content.top && relayout_same && resize_same);
+            fa.shutdown();
+        }
         app.navigate(docs);
         menu_choose(app, app.layout().btn_view, { L"Details" });
         auto rect_w = [](const RECT& x) { return static_cast<int>(x.right - x.left); };
@@ -3554,6 +3590,26 @@ void flow_columns(FlowReport& r)
     test_dpi(96, "100");
     test_dpi(144, "150");
     test_dpi(192, "200");
+
+    // Fresh-install window placement: the Settings sentinel x/y=-1 scales the default
+    // 1220x780 logical size by the effective UI DPI; a saved placement stays physical.
+    core::Settings fresh;
+    const InitialWindowPlacement p96 = initial_main_window_placement(fresh, 96, 0, 0, 1920, 1040);
+    const InitialWindowPlacement p97 = initial_main_window_placement(fresh, 97, 0, 0, 1920, 1048);
+    const InitialWindowPlacement p144 = initial_main_window_placement(fresh, 144, 0, 0, 2560, 1400);
+    core::Settings saved_win;
+    saved_win.window_x = 120;
+    saved_win.window_y = 80;
+    saved_win.window_w = 1400;
+    saved_win.window_h = 900;
+    const InitialWindowPlacement ps = initial_main_window_placement(saved_win, 144, 0, 0, 2560, 1400);
+    r.check("layout_fresh_scales_with_ui_dpi",
+            p96.width == 1220 && p96.height == 780 && p96.x == (1920 - 1220) / 2 &&
+                p96.y == (1040 - 780) / 2 && p97.width == MulDiv(1220, 97, 96) &&
+                p97.width == 1233 && p97.height == MulDiv(780, 97, 96) &&
+                p144.width == MulDiv(1220, 144, 96) &&
+                p144.height == MulDiv(780, 144, 96) && ps.x == 120 && ps.y == 80 &&
+                ps.width == 1400 && ps.height == 900);
 }
 
 void flow_lightlink(FlowReport& r)

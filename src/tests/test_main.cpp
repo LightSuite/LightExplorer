@@ -751,6 +751,13 @@ void test_picker_hook_recovery_caret()
               back.filters.size() == 2 && back.filters[0].pattern == L"*.txt;*.md" &&
               back.filters[1].name == L"All files (*.*)",
           "picker.request_roundtrip");
+    check(core::picker_strip_mnemonics(L"&Open") == L"Open" &&
+              core::picker_strip_mnemonics(L"&Select folder") == L"Select folder" &&
+              core::picker_strip_mnemonics(L"Save && exit") == L"Save & exit" &&
+              core::picker_strip_mnemonics(L"Open") == L"Open",
+          "picker.mnemonics_strip");
+    const core::PickerRequest mnemonics_req = core::picker_request_parse(L"mode=2\r\nok_label=&Open\r\n");
+    check(mnemonics_req.ok_label == L"Open", "picker.request_ok_label_mnemonics");
     const core::PickerRequest legacy = core::picker_request_parse(L"mode=1\r\n");
     check(legacy.mode == 1 && legacy.title == L"Open Folder" && legacy.ok_label == L"Select folder" &&
               legacy.filters.empty(),
