@@ -17,8 +17,6 @@
 #include "app_version.h"
 #include "core/explorer_integration.h"
 #include "core/model.h"
-#include "core/picker_protocol.h"
-#include "hook/hook_integration.h"
 #include "platform/win32_platform.h"
 #include "ui/main_window.h"
 #include "ui/text.h"
@@ -123,17 +121,6 @@ std::wstring known_folder_path(REFKNOWNFOLDERID id)
     return out;
 }
 
-std::wstring executable_dir()
-{
-    wchar_t buf[MAX_PATH * 4]{};
-    const DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
-    if (n == 0)
-        return L"";
-    std::wstring path(buf, n);
-    const size_t slash = path.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? L"" : path.substr(0, slash);
-}
-
 bool launch_real_explorer(const std::wstring& arg)
 {
     wchar_t windir[MAX_PATH]{};
@@ -229,9 +216,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     std::wstring navigate_path;
     int picker_mode = 0;
     std::wstring picker_out;
-    core::PickerRequest picker_request;
-    bool has_picker_request = false;
-    bool hook_on = false, hook_off = false, hook_status = false;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
@@ -239,12 +223,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             const std::wstring arg = argv[i];
             if (core::parse_explorer_cli_flag(arg, integration_flags)) {
                 continue;
-            } else if (arg == L"--hook-on") {
-                hook_on = true;
-            } else if (arg == L"--hook-off") {
-                hook_off = true;
-            } else if (arg == L"--hook-status") {
-                hook_status = true;
             } else if (arg == L"--dev") {
                 dev_mode = true;
             } else if (arg == L"--version") {
@@ -262,21 +240,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             } else if ((arg == L"--pick-folder" || arg == L"--pick-files") && i + 1 < argc) {
                 picker_mode = arg == L"--pick-folder" ? 1 : 2;
                 picker_out = argv[++i];
-            } else if ((arg == L"--picker" || arg == L"--picker-request") && i + 1 < argc) {
-                // Hook bridge protocol: request file (UTF-16LE key=value) carries mode, title,
-                // initial dir, filters, owner, result/ready paths and optional DEV auto-result.
-                const std::wstring request_path = argv[++i];
-                std::wstring text;
-                if (!core::read_picker_text_file(request_path, text)) {
-                    return 2;
-                }
-                picker_request = core::picker_request_parse(text);
-                if (picker_request.result_path.empty()) {
-                    picker_request.result_path = picker_request.legacy_out_path;
-                    picker_request.legacy_out_path.clear();
-                }
-                has_picker_request = true;
-                picker_mode = picker_request.mode;
             } else if (!arg.empty() && arg[0] == L'/') {
                 // Explorer-style switches when invoked through App Paths (e.g. /select,<file>).
                 std::wstring lower;
@@ -323,21 +286,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         if (resolve_shell_start(start_path) == 1)
             return 0;
     }
-    if (!has_picker_request && picker_mode != 0) {
-        // Legacy --pick-folder/--pick-files callers (LightTaskMgr): same output file contract.
-        core::PickerRequest legacy;
-        legacy.mode = picker_mode;
-        legacy.legacy_out_path = picker_out;
-        legacy.title = core::picker_default_title(picker_mode);
-        legacy.ok_label = core::picker_default_ok_label(picker_mode);
-        legacy.multi_select = picker_mode == static_cast<int>(core::PickerMode::OpenFiles);
-        legacy.initial_dir = start_path;
-        if (core::picker_mode_allows_filters(picker_mode))
-            legacy.filters.push_back(core::PickerFilter{ L"All files (*.*)", L"*.*" });
-        picker_request = legacy;
-        has_picker_request = true;
-    }
-
     const core::AppIdentity identity = core::app_identity(dev_mode);
 
     if (dev_mode) {
@@ -378,23 +326,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         start_path = navigate_path;
     }
 
-    if (hook_on || hook_off || hook_status) {
-        if ((hook_on ? 1 : 0) + (hook_off ? 1 : 0) + (hook_status ? 1 : 0) > 1) {
-            notify_cli_result(L"Choose one of --hook-on, --hook-off, --hook-status.", true,
-                              integration_flags.silent);
-            return core::kExplorerCliError;
-        }
-        hook::IntegrationResult result;
-        if (hook_status)
-            result = hook::status_integration(dev_mode);
-        else if (hook_off)
-            result = hook::disable_integration(dev_mode, false);
-        else
-            result = hook::enable_integration(dev_mode, executable_dir(), !dev_mode);
-        notify_cli_result(result.message, result.error, integration_flags.silent);
-        return result.exit_code;
-    }
-
     if (integration_flags.on || integration_flags.off) {
         if (integration_flags.on && integration_flags.off) {
             notify_cli_result(L"Choose either --explorer-on or --explorer-off, not both.", true,
@@ -414,7 +345,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     }
 
     // Pickers bypass single-instance reuse/mutex: multiple apps may own modal pickers at once.
-    const bool picker_launch = has_picker_request || picker_mode != 0;
+    const bool picker_launch = picker_mode != 0;
     if (picker_launch)
         new_window = true;
 
@@ -495,8 +426,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 
     int exit_code = 0;
     {
-        MainWindow window(instance, dev_mode, start_path, picker_mode, picker_out, picker_request,
-                          has_picker_request);
+        MainWindow window(instance, dev_mode, start_path, picker_mode, picker_out);
         if (window.create())
             exit_code = window.run();
         else

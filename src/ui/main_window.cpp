@@ -308,11 +308,9 @@ private:
 }  // namespace
 
 MainWindow::MainWindow(HINSTANCE instance, bool dev, std::wstring start_path, int picker_mode,
-                       std::wstring picker_out, core::PickerRequest picker_request,
-                       bool has_picker_request)
+                       std::wstring picker_out)
     : instance_(instance), dev_(dev), start_path_(std::move(start_path)), picker_mode_(picker_mode),
-      picker_out_(std::move(picker_out)), picker_request_(std::move(picker_request)),
-      has_picker_request_(has_picker_request)
+      picker_out_(std::move(picker_out))
 {
 }
 
@@ -342,7 +340,7 @@ bool MainWindow::create()
                                                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
-    if (picker_mode_ != 0 || has_picker_request_)
+    if (picker_mode_ != 0)
         wc.lpszClassName = dev_ ? L"LightExplorerPickerDevWindow" : L"LightExplorerPickerWindow";
     else
         wc.lpszClassName = id.window_class;
@@ -353,24 +351,14 @@ bool MainWindow::create()
     // behavior; WM_NCCALCSIZE still returns the full window rect as client area.
     const DWORD style = WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
     channel_ = std::make_shared<std::atomic<HWND>>(nullptr);
-    const bool picker = picker_mode_ != 0 || has_picker_request_;
-    const std::wstring picker_title = has_picker_request_ && !picker_request_.title.empty()
-                                          ? picker_request_.title
-                                          : core::picker_default_title(has_picker_request_ ? picker_request_.mode : picker_mode_);
-    const std::wstring window_title = picker ? picker_title : std::wstring(id.window_title);
+    const bool picker = picker_mode_ != 0;
+    const std::wstring window_title = picker ? core::picker_default_title(picker_mode_) : std::wstring(id.window_title);
     hwnd_ = CreateWindowExW(picker ? WS_EX_TOOLWINDOW : 0, wc.lpszClassName, window_title.c_str(), style,
                             0, 0, picker ? MulDiv(ui::metrics::kPickerW, 96, 96) : 1220,
                             picker ? 600 : 780, nullptr, nullptr, instance_, this);
     if (!hwnd_)
         return false;
     channel_->store(hwnd_);
-    if (picker && has_picker_request_ && !picker_request_.owner.empty()) {
-        const unsigned long long value = _wcstoui64(picker_request_.owner.c_str(), nullptr, 10);
-        owner_hwnd_ = reinterpret_cast<HWND>(static_cast<ULONG_PTR>(value));
-        if (owner_hwnd_ && !IsWindow(owner_hwnd_))
-            owner_hwnd_ = nullptr;
-    }
-
     // Worker threads only touch the shared channel (never MainWindow), so a late completion
     // after shutdown is simply dropped.
     std::shared_ptr<std::atomic<HWND>> channel = channel_;
@@ -393,8 +381,8 @@ bool MainWindow::create()
     }
 
     icons_ = platform::create_shell_icon_provider(dispatch);
-    // Compact picker centers on the owning window's monitor; the main window uses itself.
-    HWND anchor_hwnd = (picker && owner_hwnd_ && IsWindow(owner_hwnd_)) ? owner_hwnd_ : hwnd_;
+    // Compact picker centers on the current monitor.
+    HWND anchor_hwnd = hwnd_;
     monitor_dpi_ = static_cast<int>(GetDpiForWindow(anchor_hwnd));
     if (monitor_dpi_ <= 0)
         monitor_dpi_ = static_cast<int>(GetDpiForWindow(hwnd_));
@@ -465,9 +453,7 @@ bool MainWindow::create()
     // Read the saved window placement before the app falls back to defaults.
     const core::Settings saved = platform_->load_settings();
     app_->initialize(picker_mode_ == 0);
-    if (has_picker_request_)
-        app_->set_picker_request(picker_request_);
-    else if (picker_mode_ != 0)
+    if (picker_mode_ != 0)
         app_->set_picker_mode(picker_mode_, picker_out_);
     if (!picker && !start_path_.empty())
         app_->navigate(start_path_);
@@ -519,29 +505,8 @@ bool MainWindow::create()
     UpdateWindow(hwnd_);
     if (cloaked)
         apply_window_cloak(hwnd_, false);
-    if (picker) {
-        if (owner_hwnd_ && IsWindow(owner_hwnd_)) {
-            SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner_hwnd_));
-            // Never synchronously EnableWindow() another process's owner here: when the picker
-            // is launched by the global file-dialog hook, the owner's UI thread is blocked inside
-            // Show()/run_bridge waiting for us, so a cross-process EnableWindow deadlocks both
-            // sides. The hook keeps the owner modal and re-enables it on return.
-            DWORD owner_pid = 0;
-            GetWindowThreadProcessId(owner_hwnd_, &owner_pid);
-            if (owner_pid == GetCurrentProcessId() && IsWindowEnabled(owner_hwnd_)) {
-                EnableWindow(owner_hwnd_, FALSE);
-                owner_disabled_ = true;
-            }
-        }
+    if (picker)
         SetForegroundWindow(hwnd_);
-        if (has_picker_request_ && !picker_request_.ready_path.empty() && !picker_ready_written_) {
-            core::write_picker_text_file(picker_request_.ready_path, L"\uFEFFREADY\r\n");
-            picker_ready_written_ = true;
-        }
-        // DEV-only controlled test hook: auto-answer the picker without UI interaction.
-        if (dev_ && has_picker_request_ && !picker_request_.auto_result.empty() && app_)
-            app_->picker_auto_finish(picker_request_.auto_result);
-    }
     if (animate_open) {
         open_fade_start_ = GetTickCount64();
         open_timer_ = SetTimer(hwnd_, kOpenFadeTimerId, kCloseFadeFrameMs, nullptr);
@@ -1106,9 +1071,8 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_CLOSE:
         if (closing_)
             return 0;
-        // Closing a picker via the caption X counts as Cancel (writes the cancel result before
-        // exit, so the hook never mistakes it for a crash and falls back to the native dialog).
-        if ((picker_mode_ != 0 || has_picker_request_) && app_ && !app_->picker_result_written())
+        // Closing a picker via the caption X counts as Cancel.
+        if (picker_mode_ != 0 && app_ && !app_->picker_result_written())
             app_->picker_cancel();
         if (open_timer_) {
             KillTimer(hwnd_, kOpenFadeTimerId);
@@ -1136,10 +1100,6 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     case WM_DESTROY:
         destroyed_ = true;
-        if (owner_disabled_ && owner_hwnd_ && IsWindow(owner_hwnd_)) {
-            EnableWindow(owner_hwnd_, TRUE);
-            owner_disabled_ = false;
-        }
         if (animation_timer_) {
             KillTimer(hwnd_, kAnimationTimerId);
             animation_timer_ = 0;

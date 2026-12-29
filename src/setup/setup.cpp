@@ -8,16 +8,14 @@
 //   --no-launch                   Disable the "Launch LightExplorer after installing" option
 //   --no-shortcuts                Disable Desktop + Start Menu shortcuts
 //   --no-desktop | --no-startmenu Granular shortcut opt-outs
-//   --no-shell                    Disable default file manager + file-dialog hook options
+//   --no-shell                    Disable the default file manager option
 //   --default-manager | --no-default-manager
-//   --hook | --no-hook            Enable/disable the global file-dialog hook explicitly
 //   --dir <path>                  Install directory override
 //   --wait-pid <pid>              Wait for the running app to exit before replacing files
 //   --relaunch                    Launch the installed app after a successful silent install
 //
-// Payload: LightExplorer.exe embedded as RCDATA 501, LightExplorerHookHost.exe 502,
-// LightExplorerHook.dll 503 (written under a versioned DLL name). The installer is
-// per-user (no administrator rights) and every integration is HKCU-only and reversible.
+// Payload: LightExplorer.exe embedded as RCDATA 501. The installer is per-user (no
+// administrator rights) and every integration is HKCU-only and reversible.
 
 #include <algorithm>
 #include <cstdio>
@@ -42,7 +40,6 @@
 
 #include "app_version.h"
 #include "core/explorer_integration.h"
-#include "hook/hook_integration.h"
 #include "ui/fonts.h"
 #include "ui/gfx.h"
 #include "ui/text.h"
@@ -63,23 +60,18 @@ struct Options {
     int opt_startmenu = -1;
     int opt_launch = -1;
     int opt_default_manager = -1;
-    int opt_hook = -1;
 };
 
 struct InstallChoices {
     bool desktop = true;
     bool startmenu = true;
     bool default_manager = true;
-    bool hook = true;
     bool launch = true;
 };
 
 struct DetectedState {
     bool installed_before = false;
     bool default_manager_owned = false;
-    bool hook_configured = false;
-    bool hook_enabled = false;
-    unsigned long hook_choice = 0;
 };
 
 const wchar_t* kAppName = L"LightExplorer";
@@ -99,7 +91,6 @@ enum : int {
     kCtlOptDesktop = 10,
     kCtlOptStartMenu = 11,
     kCtlOptDefaultManager = 12,
-    kCtlOptHook = 13,
     kCtlOptLaunch = 14,
 };
 
@@ -330,14 +321,6 @@ bool write_embedded_exe(const std::wstring& exe_path)
     return write_embedded_resource(501, exe_path, self_path());
 }
 
-void remove_or_schedule_delete(const std::wstring& path)
-{
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
-        return;
-    if (!DeleteFileW(path.c_str()))
-        MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-}
-
 bool create_shortcut(const std::wstring& lnk_path, const std::wstring& target, const wchar_t* args = L"",
                      const wchar_t* description = L"LightExplorer")
 {
@@ -403,12 +386,9 @@ Options parse_args()
             else if (arg == L"--launch") o.opt_launch = 1;
             else if (arg == L"--no-default-manager" || arg == L"--explorer-off") o.opt_default_manager = 0;
             else if (arg == L"--default-manager" || arg == L"--explorer-on") o.opt_default_manager = 1;
-            else if (arg == L"--no-hook" || arg == L"--no-picker-hook") o.opt_hook = 0;
-            else if (arg == L"--hook" || arg == L"--picker-hook") o.opt_hook = 1;
             else if (arg == L"--no-shell") {
                 o.legacy_no_shell = true;
                 o.opt_default_manager = 0;
-                o.opt_hook = 0;
             }
             else if (arg == L"--relaunch") o.relaunch = true;
             else if (arg == L"--wait-pid" && i + 1 < argc) o.wait_pid = wcstoul(argv[++i], nullptr, 10);
@@ -449,10 +429,6 @@ DetectedState detect_state(const std::wstring& dir)
     d.installed_before = file_exists(join(dir, L"LightExplorer.exe")) ||
                          !reg_get_sz(HKEY_CURRENT_USER, kUninstallKey, L"InstallLocation").empty();
     d.default_manager_owned = reg_key_exists(HKEY_CURRENT_USER, kIntegrationBackupKey);
-    d.hook_configured = !hook::read_string(false, L"ExePath").empty() ||
-                        !hook::read_string(false, L"DllPath").empty();
-    d.hook_enabled = hook::is_enabled(false);
-    d.hook_choice = reg_get_dw(HKEY_CURRENT_USER, kSetupKey, L"HookChoice");
     return d;
 }
 
@@ -464,42 +440,7 @@ InstallChoices resolve_choices(const Options& o, const DetectedState& d)
     c.launch = o.opt_launch >= 0 ? o.opt_launch == 1 : true;
     const bool auto_default_manager = d.installed_before ? d.default_manager_owned : true;
     c.default_manager = o.opt_default_manager >= 0 ? o.opt_default_manager == 1 : auto_default_manager;
-    bool auto_hook = true;
-    if (d.installed_before) {
-        if (d.hook_configured)
-            auto_hook = d.hook_enabled;
-        else if (d.hook_choice == 2)
-            auto_hook = false;
-    }
-    c.hook = o.opt_hook >= 0 ? o.opt_hook == 1 : auto_hook;
     return c;
-}
-
-void remove_old_hook_copies(const std::wstring& dir, const std::wstring& keep_name)
-{
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(join(dir, L"LightExplorerHook-*.dll").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE)
-        return;
-    do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
-            _wcsicmp(fd.cFileName, keep_name.c_str()) != 0)
-            remove_or_schedule_delete(join(dir, fd.cFileName));
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-}
-
-void remove_all_hook_copies(const std::wstring& dir)
-{
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(join(dir, L"LightExplorerHook-*.dll").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE)
-        return;
-    do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
-            remove_or_schedule_delete(join(dir, fd.cFileName));
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
 }
 
 // Fallback restore of Windows' original folder/drive handlers if the installed exe cannot be
@@ -634,15 +575,6 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
         return fail(L"create_dir", L"Could not create the installation folder:\n" + o.dir, 2);
 
     const std::wstring exe = join(o.dir, L"LightExplorer.exe");
-    // Stop the running hook host and mark the hook disabled before replacing any file so
-    // in-flight injections fail open to native Windows dialogs while files are updated.
-    const bool hook_was_enabled = hook::is_enabled(false);
-    const bool hook_host_running = hook::is_host_running(false, nullptr);
-    const bool hook_configured = !hook::read_string(false, L"ExePath").empty() ||
-                                 !hook::read_string(false, L"DllPath").empty();
-    if (hook_was_enabled || hook_host_running)
-        hook::disable_integration(false, false);
-
     bool written = write_embedded_exe(exe);
     if (!written && o.wait_pid != 0) {
         for (int attempt = 0; attempt < 25 && !written; ++attempt) {
@@ -654,43 +586,12 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
         return fail(L"write_exe",
                     L"Could not write LightExplorer.exe. Close any running LightExplorer and try again.", 3);
 
-    const std::wstring setup_dir = parent_dir(self_path());
-    const std::wstring host_path = join(o.dir, L"LightExplorerHookHost.exe");
-    const std::wstring versioned_name = std::wstring(L"LightExplorerHook-") + LIGHTEXPLORER_VERSION_WIDE + L".dll";
-    const std::wstring versioned_dll = join(o.dir, versioned_name);
-    const bool host_written = write_embedded_resource(502, host_path, join(setup_dir, L"build\\LightExplorerHookHost.exe")) ||
-                              write_embedded_resource(502, host_path, join(setup_dir, L"LightExplorerHookHost.exe"));
-    const bool dll_written = write_embedded_resource(503, versioned_dll, join(setup_dir, L"build\\LightExplorerHook.dll")) ||
-                             write_embedded_resource(503, versioned_dll, join(setup_dir, L"LightExplorerHook.dll"));
-    if (dll_written)
-        remove_old_hook_copies(o.dir, versioned_name);
-
     std::wstring warnings;
     auto add_warning = [&](const std::wstring& text) {
         if (!warnings.empty())
             warnings += L"\n";
         warnings += text;
     };
-
-    bool hook_active = false;
-    if (c.hook) {
-        if (!host_written || !dll_written) {
-            add_warning(L"File-dialog hook files could not be written; native Windows dialogs remain active.");
-            console_line(L"SETUP_WARN hook_files_missing");
-        } else {
-            const hook::IntegrationResult re = hook::enable_integration(false, o.dir, true);
-            hook_active = re.exit_code == 0;
-            if (!hook_active) {
-                add_warning(L"File-dialog hook could not be started; native Windows dialogs remain active.");
-                console_line(L"SETUP_WARN hook_enable");
-            }
-        }
-    } else {
-        if (hook_was_enabled || hook_host_running || hook_configured)
-            hook::disable_integration(false, false);
-    }
-    // Remember the explicit setup choice for updates where no hook configuration exists yet.
-    reg_set_dw(HKEY_CURRENT_USER, kSetupKey, L"HookChoice", c.hook ? 1u : 2u);
 
     bool default_manager_ok = false;
     if (file_exists(exe)) {
@@ -777,8 +678,6 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     summary += L"\nDefault file manager: ";
     summary += c.default_manager ? (default_manager_ok ? L"LightExplorer" : L"unchanged (Windows Explorer remains)")
                                  : L"Windows Explorer";
-    summary += L"\nFile dialogs: ";
-    summary += hook_active ? L"LightExplorer" : (c.hook ? L"Windows (hook unavailable)" : L"Windows");
     std::wstring sc;
     if (c.desktop)
         sc += L"Desktop";
@@ -815,18 +714,11 @@ int do_uninstall_core(const Options& o, std::wstring& status, bool& error)
     if (!desktop.empty())
         DeleteFileW(join(desktop, core::explorer_desktop_shortcut_name()).c_str());
 
-    // Global file-dialog hook: stop host, remove Run autostart + registry config, fail-open
-    // disabled flag, and unregister before removing files.
-    hook::disable_integration(false, true);
-
     // Restore Windows Explorer as the default file manager before the exe is removed (and
     // restore from the integration backup if the exe is already missing/locked).
     const std::wstring installed_exe = join(dir, L"LightExplorer.exe");
     run_installed_explorer_flag(installed_exe, L"--explorer-off");
     clean_stale_integration_keys();
-    remove_or_schedule_delete(join(dir, L"LightExplorerHookHost.exe"));
-    remove_or_schedule_delete(join(dir, L"LightExplorerHook.dll"));
-    remove_all_hook_copies(dir);
 
     // Remove our verb keys; restore Explorer's default if LightExplorer was set as default.
     RegDeleteTreeW(HKEY_CURRENT_USER, kVerbDir);
@@ -847,8 +739,6 @@ int do_uninstall_core(const Options& o, std::wstring& status, bool& error)
     BOOL ok = TRUE;
     if (GetFileAttributesW(installed_exe.c_str()) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(installed_exe.c_str()))
         ok = FALSE;
-    // If the hook host/DLL are still locked by running apps, deletion was scheduled for reboot;
-    // removal of the app keeps going instead of reporting app_running.
     DeleteFileW(join(dir, L"LightExplorer.ico").c_str());
     RemoveDirectoryW(dir.c_str());
     if (!ok) {
@@ -874,7 +764,6 @@ struct SetupState {
     bool opt_desktop = true;
     bool opt_start_menu = true;
     bool opt_default_manager = true;
-    bool opt_hook = true;
     bool opt_launch = true;
     bool installed_before = false;
     bool install_ok = false;
@@ -894,7 +783,7 @@ struct SetupState {
     int focus_control = kCtlNone;
     RECT rc_title{}, rc_subtitle{}, rc_heading{}, rc_note{}, rc_section{}, rc_location{},
         rc_prompt{}, rc_status{};
-    RECT rc_opt_desktop{}, rc_opt_startmenu{}, rc_opt_default_manager{}, rc_opt_hook{}, rc_opt_launch{};
+    RECT rc_opt_desktop{}, rc_opt_startmenu{}, rc_opt_default_manager{}, rc_opt_launch{};
     RECT rc_primary{}, rc_secondary{};
     int s(int v) const { return MulDiv(v, dpi, 96); }
 };
@@ -1007,7 +896,6 @@ void layout_setup(SetupState& st, int w, int h)
     st.rc_opt_desktop = RECT{};
     st.rc_opt_startmenu = RECT{};
     st.rc_opt_default_manager = RECT{};
-    st.rc_opt_hook = RECT{};
     st.rc_opt_launch = RECT{};
     st.rc_primary = RECT{};
     st.rc_secondary = RECT{};
@@ -1044,8 +932,6 @@ void layout_setup(SetupState& st, int w, int h)
     st.rc_opt_startmenu = RECT{ left, y, right, y + st.s(32) };
     y += st.s(32);
     st.rc_opt_default_manager = RECT{ left, y, right, y + st.s(32) };
-    y += st.s(32);
-    st.rc_opt_hook = RECT{ left, y, right, y + st.s(32) };
     y += st.s(32);
     st.rc_opt_launch = RECT{ left, y, right, y + st.s(32) };
     y += st.s(32);
@@ -1158,8 +1044,8 @@ void paint_setup(SetupState& st, HDC dc, int w, int h)
     if (uninstall) {
         draw_wrapped(c, st.fonts.app_body,
                      L"Remove LightExplorer from this computer?\n\nThis removes the installed files, "
-                     L"shortcuts (including the ON/OFF shortcuts), the file-dialog hook and any default "
-                     L"file manager changes. Your settings in %LOCALAPPDATA%\\LightExplorer are kept.",
+                     L"shortcuts (including the ON/OFF shortcuts) and any default file manager changes. "
+                     L"Your settings in %LOCALAPPDATA%\\LightExplorer are kept.",
                      st.rc_prompt, st.theme.text_secondary, st.s(20), 5);
         if (!st.status.empty()) {
             const int line_h = st.s(20);
@@ -1197,8 +1083,6 @@ void paint_setup(SetupState& st, HDC dc, int w, int h)
                  kCtlOptStartMenu, st.opt_start_menu);
     paint_option(st.rc_opt_default_manager, L"Make LightExplorer the default file manager",
                  kCtlOptDefaultManager, st.opt_default_manager);
-    paint_option(st.rc_opt_hook, L"Use LightExplorer file dialogs in other apps",
-                 kCtlOptHook, st.opt_hook);
     paint_option(st.rc_opt_launch, L"Launch LightExplorer after installing", kCtlOptLaunch, st.opt_launch);
 
     if (!st.status.empty()) {
@@ -1222,7 +1106,6 @@ int hit_control(const SetupState& st, POINT pt)
         if (point_in(st.rc_opt_desktop, pt)) return kCtlOptDesktop;
         if (point_in(st.rc_opt_startmenu, pt)) return kCtlOptStartMenu;
         if (point_in(st.rc_opt_default_manager, pt)) return kCtlOptDefaultManager;
-        if (point_in(st.rc_opt_hook, pt)) return kCtlOptHook;
         if (point_in(st.rc_opt_launch, pt)) return kCtlOptLaunch;
     }
     if (point_in(st.rc_primary, pt))
@@ -1260,7 +1143,6 @@ void cycle_focus(SetupState& st, bool forward)
             ids.push_back(kCtlOptDesktop);
             ids.push_back(kCtlOptStartMenu);
             ids.push_back(kCtlOptDefaultManager);
-            ids.push_back(kCtlOptHook);
             ids.push_back(kCtlOptLaunch);
         }
         ids.push_back(kCtlPrimary);
@@ -1300,7 +1182,6 @@ void do_install_ui(SetupState& st)
     c.desktop = st.opt_desktop;
     c.startmenu = st.opt_start_menu;
     c.default_manager = st.opt_default_manager;
-    c.hook = st.opt_hook;
     c.launch = st.opt_launch;
     std::wstring status;
     bool error = false;
@@ -1359,10 +1240,6 @@ void activate_control(SetupState& st, int id)
         break;
     case kCtlOptDefaultManager:
         st.opt_default_manager = !st.opt_default_manager;
-        InvalidateRect(st.hwnd, nullptr, FALSE);
-        break;
-    case kCtlOptHook:
-        st.opt_hook = !st.opt_hook;
         InvalidateRect(st.hwnd, nullptr, FALSE);
         break;
     case kCtlOptLaunch:
@@ -1644,7 +1521,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         st->opt_desktop = choices.desktop;
         st->opt_start_menu = choices.startmenu;
         st->opt_default_manager = choices.default_manager;
-        st->opt_hook = choices.hook;
         st->opt_launch = choices.launch;
     }
 
@@ -1659,7 +1535,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     wc.lpszClassName = L"LightExplorer.Setup";
     RegisterClassExW(&wc);
 
-    const int cw = st->s(560), ch = st->s(472);
+    const int cw = st->s(560), ch = st->s(440);
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;

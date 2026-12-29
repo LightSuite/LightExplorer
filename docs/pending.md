@@ -1,5 +1,7 @@
 # LightExplorer — Pending / Known Gaps
 
+- Global file-dialog injection (`LightExplorerHook` host/DLL, setup option, `--hook-*`) was removed in v0.1.18 after live testing failed in Windows 11 Notepad (no dialog), Paint/Windows Media Player/other apps (native dialog) while VSCode only intercepted in controlled runs. Research/findings: no supported Windows API replaces third-party file dialogs globally; alternatives are Windhawk-style process injector with per-process targeting, HKCU COM CLSID shim (`IFileDialog` only, elevated excluded), or hiding native `#32770` dialog with own picker (limited); x64 only, AppContainer/PickerHost/WinRT broker pickers and elevated apps need native fallback. Any future attempt must be a new opt-in experiment with fail-open recovery and must never touch shell/Start/Search hosts. The picker window itself remains available through `--pick-folder <out>` / `--pick-files <out>`.
+
 - Shell `IContextMenu` integration: the in-app Win11-style context menu covers common verbs
   (Open, Open with, Cut, Copy, Rename, Delete, Show in File Explorer, Properties, image
   actions); third-party shell extensions and "Send to" are not exposed.

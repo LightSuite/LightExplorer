@@ -156,9 +156,8 @@ if (-not $SkipTests) {
 }
 
 # ---- 4. Application + DEV copy ----
-$hookIntegrationObjs = Build-Objects @('src\hook\hook_integration.cpp') 'hook_integration'
 $appExe = Join-Path $Build 'LightExplorer.exe'
-$appInputs = @($mainObjs) + @($coreObjs) + @($platformObjs) + @($uiObjs) + @($hookIntegrationObjs) + @($res)
+$appInputs = @($mainObjs) + @($coreObjs) + @($platformObjs) + @($uiObjs) + @($res)
 if (Test-NeedsLink $appExe $appInputs) {
     Write-Host '  LINK build\LightExplorer.exe'
     & g++ @linkCommon @appInputs -o $appExe @libs
@@ -175,52 +174,14 @@ try {
     Write-Warning "Could not update $devExe (locked by a running DEV instance?): $($_.Exception.Message)"
 }
 
-# ---- 4b. Global file-dialog hook DLL + host (x64) ----
-$hookCoreSources = @('src\core\model.cpp', 'src\core\picker_protocol.cpp', 'src\core\hook_recovery.cpp')
-$hookCoreObjs = Build-Objects $hookCoreSources 'hook_core'
-$hookDllObjs = Build-Objects @('src\hook\hook_dll.cpp') 'hook_dll'
-$hookDll = Join-Path $Build 'LightExplorerHook.dll'
-$hookDllInputs = @($hookDllObjs) + @($hookCoreObjs)
-if (Test-NeedsLink $hookDll $hookDllInputs) {
-    Write-Host '  LINK build\LightExplorerHook.dll'
-    & g++ -shared -static -std=c++17 -O2 @hookDllInputs -o $hookDll `
-        -lshell32 -lole32 -loleaut32 -luuid -ladvapi32 -luser32 -lshlwapi
-    if ($LASTEXITCODE -ne 0) { throw 'hook dll link failed' }
-    Assert-StaticRuntime $hookDll
-}
-$hookHostObjs = Build-Objects @('src\hook\hook_host.cpp', 'src\hook\hook_integration.cpp') 'hook_host'
-$hookHostExe = Join-Path $Build 'LightExplorerHookHost.exe'
-$hookHostInputs = @($hookHostObjs) + @($hookCoreObjs)
-if (Test-NeedsLink $hookHostExe $hookHostInputs) {
-    Write-Host '  LINK build\LightExplorerHookHost.exe'
-    & g++ @linkCommon @hookHostInputs -o $hookHostExe @libs
-    if ($LASTEXITCODE -ne 0) { throw 'hook host link failed' }
-    Assert-StaticRuntime $hookHostExe
-}
-$hookHostDev = Join-Path $Build 'LightExplorerHookHost-DEV.exe'
-try {
-    Copy-Item -LiteralPath $hookHostExe -Destination $hookHostDev -Force -ErrorAction Stop
-} catch {
-    Write-Warning "Could not update $hookHostDev (locked by a running DEV hook host?): $($_.Exception.Message)"
-}
-# Controlled GUI target for DEV hook/recovery tests (never packaged).
-$targetObjs = Build-Objects @('src\tests\hook_test_target.cpp') 'hook_target'
-$targetExe = Join-Path $Build 'LightExplorerTestTarget.exe'
-if (Test-NeedsLink $targetExe $targetObjs) {
-    Write-Host '  LINK build\LightExplorerTestTarget.exe'
-    & g++ @linkCommon @targetObjs -o $targetExe @libs -lcomdlg32
-    if ($LASTEXITCODE -ne 0) { throw 'hook test target link failed' }
-    Assert-StaticRuntime $targetExe
-}
-
-# ---- 5. Setup / uninstaller (embeds build\LightExplorer.exe as RCDATA 501, hook files 502/503) ----
+# ---- 5. Setup / uninstaller (embeds build\LightExplorer.exe as RCDATA 501) ----
 $setupRes = Join-Path $Build 'lightexplorer_setup.res'
-if (Needs-Resource $setupRes @('resources\LightExplorerSetup.rc', 'resources\LightExplorer.ico', 'src\setup\setup.manifest', 'src\app_version.h', $appExe, $hookHostExe, $hookDll)) {
+if (Needs-Resource $setupRes @('resources\LightExplorerSetup.rc', 'resources\LightExplorer.ico', 'src\setup\setup.manifest', 'src\app_version.h', $appExe)) {
     Write-Host '  RC resources\LightExplorerSetup.rc'
     & windres -I src -I resources resources\LightExplorerSetup.rc -O coff -o $setupRes
     if ($LASTEXITCODE -ne 0) { throw 'setup resource compile failed' }
 }
-$setupObjs = Build-Objects @('src\setup\setup.cpp', 'src\hook\hook_integration.cpp', 'src\ui\gfx.cpp', 'src\ui\text.cpp', 'src\ui\theme.cpp') 'setup'
+$setupObjs = Build-Objects @('src\setup\setup.cpp', 'src\ui\gfx.cpp', 'src\ui\text.cpp', 'src\ui\theme.cpp') 'setup'
 $setupExe = Join-Path $Build 'LightExplorerSetup.exe'
 if (Test-NeedsLink $setupExe ($setupObjs + @($setupRes) + $coreObjs)) {
     Write-Host '  LINK build\LightExplorerSetup.exe'

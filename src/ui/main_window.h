@@ -30,8 +30,7 @@ class ExplorerApp;
 class MainWindow {
 public:
     MainWindow(HINSTANCE instance, bool dev, std::wstring start_path, int picker_mode = 0,
-               std::wstring picker_out = {}, core::PickerRequest picker_request = {},
-               bool has_picker_request = false);
+               std::wstring picker_out = {});
     ~MainWindow();
 
     bool create();
@@ -55,11 +54,6 @@ private:
     std::wstring start_path_;
     int picker_mode_ = 0;
     std::wstring picker_out_;
-    core::PickerRequest picker_request_;
-    bool has_picker_request_ = false;
-    HWND owner_hwnd_ = nullptr;
-    bool owner_disabled_ = false;
-    bool picker_ready_written_ = false;
     std::unique_ptr<platform::Win32Platform> platform_;
     std::unique_ptr<core::IconProvider> icons_;
     std::unique_ptr<ui::ExplorerApp> app_;

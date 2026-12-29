@@ -4,7 +4,6 @@
 #include <vector>
 
 #include "core/caret_blink.h"
-#include "core/hook_recovery.h"
 #include "core/model.h"
 #include "core/picker_protocol.h"
 #include "core/ui_scale.h"
@@ -787,82 +786,6 @@ void test_picker_hook_recovery_caret()
               core::picker_entry_allowed(L"Sub", true, L"*.txt") &&
               !core::picker_entry_allowed(L"image.png", false, L"*.txt;*.md"),
           "picker.patterns");
-
-    // Crash-loop / health recovery state machine.
-    core::HookHealth health;
-    const uint64_t t0 = 1000;
-    core::hook_health_record_failure(health, t0, L"picker_error");
-    core::hook_health_record_failure(health, t0 + 100, L"picker_error");
-    check(!core::hook_health_should_disable(health, t0 + 200) && health.failures_in_window == 2,
-          "hook.health_two_failures_ok");
-    core::hook_health_record_success(health, t0 + 150);
-    check(health.consecutive_failures == 0 && health.failures_in_window == 2, "hook.health_success_resets_streak");
-    core::hook_health_record_failure(health, t0 + 300, L"exit");
-    check(core::hook_health_should_disable(health, t0 + 400), "hook.health_crash_loop_threshold");
-    check(core::hook_health_disable(health, t0 + 400, L"crash_loop:exit") && !health.enabled &&
-              !core::hook_health_should_disable(health, t0 + 500),
-          "hook.health_disable");
-    const core::HookHealth parsed_health = core::hook_health_parse(core::hook_health_serialize(health));
-    check(!parsed_health.enabled && parsed_health.total_failures == 3 && parsed_health.disabled_reason == L"crash_loop:exit",
-          "hook.health_roundtrip");
-    core::HookHealth window_health;
-    core::hook_health_record_failure(window_health, 10, L"a");
-    core::hook_health_record_failure(window_health, 20, L"b");
-    core::hook_health_record_failure(window_health, 20 + core::kHookFailureWindowMs + 1, L"c");
-    check(window_health.failures_in_window == 1 && !core::hook_health_should_disable(window_health, 30 + core::kHookFailureWindowMs),
-          "hook.health_window_resets");
-    core::HookHealth event_health;
-    check(core::hook_health_apply_event(event_health, core::hook_event_line(false, 50, L"ready_timeout"), 100) &&
-              event_health.failures_in_window == 1 && event_health.disabled_reason == L"ready_timeout",
-          "hook.event_apply_fail");
-    core::hook_health_record_success(event_health, 110);
-    check(event_health.consecutive_successes == 1 && !core::hook_health_should_disable(event_health, 120),
-          "hook.event_success_decays");
-
-    // Target policy: generic user-app allow, generic Windows-tree/shell/AppContainer/elevated/own
-    // exclusions (no per-app allowlist); DEV allowlist.
-    core::HookPolicyInput p;
-    p.image_name = L"Code.exe";
-    p.image_path = L"C:\\Users\\Alex\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe";
-    check(core::hook_target_decision(p).inject, "hook.policy_vscode_allowed");
-    p.image_name = L"Notepad.exe";
-    p.image_path = L"C:\\Program Files\\WindowsApps\\Microsoft.WindowsNotepad_1.0\\Notepad\\Notepad.exe";
-    check(core::hook_target_decision(p).inject, "hook.policy_notepad_packaged_allowed");
-    p.image_name = L"notepad.exe";
-    p.image_path = L"C:\\Windows\\System32\\notepad.exe";
-    check(!core::hook_target_decision(p).inject, "hook.policy_windows_tree_denied");
-    p.image_name = L"explorer.exe";
-    p.image_path = L"C:\\Windows\\explorer.exe";
-    check(!core::hook_target_decision(p).inject, "hook.policy_explorer_denied");
-    p.image_name = L"SearchHost.exe";
-    p.image_path = L"C:\\Windows\\SystemApps\\MicrosoftWindows.Client.CBS_1\\SearchHost.exe";
-    check(!core::hook_target_decision(p).inject, "hook.policy_shell_search_denied");
-    p.image_name = L"LightExplorer.exe";
-    p.image_path = L"C:\\Apps\\LightExplorer.exe";
-    check(!core::hook_target_decision(p).inject, "hook.policy_self_denied");
-    p.image_name = L"cmd.exe";
-    p.image_path = L"C:\\Windows\\System32\\cmd.exe";
-    check(!core::hook_target_decision(p).inject, "hook.policy_system32_denied");
-    p.image_name = L"Code.exe";
-    p.image_path = L"C:\\VSCode\\Code.exe";
-    p.elevated = true;
-    check(!core::hook_target_decision(p).inject, "hook.policy_elevated_denied");
-    p.elevated = false;
-    p.app_container = true;
-    check(!core::hook_target_decision(p).inject, "hook.policy_appcontainer_denied");
-    p.app_container = false;
-    p.dev_test_mode = true;
-    p.dev_allow_list = L"LightExplorerTestTarget.exe";
-    check(!core::hook_target_decision(p).inject, "hook.policy_dev_allowlist_blocks_others");
-    p.image_name = L"LightExplorerTestTarget.exe";
-    p.image_path = L"C:\\build\\LightExplorerTestTarget.exe";
-    check(core::hook_target_decision(p).inject, "hook.policy_dev_allowlist_allows_target");
-    const core::HookPaths prod_paths = core::hook_paths(false, L"C:\\Local");
-    const core::HookPaths dev_paths = core::hook_paths(true, L"C:\\Local");
-    check(prod_paths.registry_key != dev_paths.registry_key && !prod_paths.run_key.empty() &&
-              dev_paths.run_key.empty() && prod_paths.disabled_file != dev_paths.disabled_file &&
-              prod_paths.state_file.find(L"LightExplorer\\hook") != std::wstring::npos,
-          "hook.paths_isolated_dev");
 
     // Centralized caret blink model.
     check(core::caret_blink_interval_ms(0xFFFFFFFFu) == 0 && core::caret_blink_interval_ms(0) == 530 &&
