@@ -107,6 +107,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     bool new_window = false;
     core::ExplorerCliFlags integration_flags;
     std::wstring start_path;
+    std::wstring navigate_path;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
@@ -120,6 +121,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 version_flag = true;
             } else if (arg == L"--new-window") {
                 new_window = true;
+            } else if (arg == L"--navigate" && i + 1 < argc) {
+                navigate_path = argv[++i];
+            } else if (arg.rfind(L"--navigate=", 0) == 0) {
+                navigate_path = arg.substr(11);
             } else if (arg == L"--path" && i + 1 < argc) {
                 start_path = argv[++i];
             } else if (arg.rfind(L"--path=", 0) == 0) {
@@ -148,6 +153,27 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         write_console_line(std::wstring(L"LightExplorer ") + LIGHTEXPLORER_VERSION_WIDE +
                            (dev_mode ? L" (DEV)" : L""));
         return 0;
+    }
+
+    if (!navigate_path.empty()) {
+        // Background navigation for an existing window: no focus, no input.
+        if (HWND existing = FindWindowW(identity.window_class, nullptr)) {
+            if (navigate_path.size() < 32000) {
+                COPYDATASTRUCT cds{};
+                cds.dwData = 0x4C454E41UL;  // 'LENA'
+                cds.cbData = static_cast<DWORD>((navigate_path.size() + 1) * sizeof(wchar_t));
+                cds.lpData = const_cast<wchar_t*>(navigate_path.c_str());
+                DWORD_PTR result = 0;
+                if (SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                        SMTO_ABORTIFHUNG, 3000, &result) &&
+                    result)
+                    return 0;
+                return 2;
+            }
+            return 2;
+        }
+        // No window yet: open normally at the requested folder.
+        start_path = navigate_path;
     }
 
     if (integration_flags.on || integration_flags.off) {

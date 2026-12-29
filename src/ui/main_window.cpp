@@ -502,6 +502,17 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (app_)
             app_->char_input(static_cast<wchar_t>(wparam));
         return 0;
+    case WM_COPYDATA: {
+        const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+        if (cds && cds->dwData == 0x4C454E41UL && cds->lpData && cds->cbData >= sizeof(wchar_t) &&
+            app_) {
+            const std::wstring path(static_cast<const wchar_t*>(cds->lpData));
+            if (!path.empty())
+                app_->navigate(path);
+            return TRUE;
+        }
+        return FALSE;
+    }
     case kWmTask: {
         auto* task = reinterpret_cast<std::function<void()>*>(lparam);
         if (task) {

@@ -4,6 +4,13 @@ Ultra-light native Win32 (C++17) file manager with Windows 11 File Explorer look
 No Electron, no runtime, no installer dependencies: a single static executable built with
 MinGW-w64 UCRT64.
 
+> **0.1.7 highlights**: system-tinted Mica-style title/tab strip derived at runtime from the
+> user's wallpaper and colorization, native Win11 context menu contour/palette
+> (1 px hairline border, 6 px radius, accent chevrons, `Undo Delete Ctrl+Z`), resizable
+> navigation pane with persisted width, Win11-style window (minimize/maximize/restore/close)
+> and menu/submenu open animations, and a background `--navigate <path>` helper used by the
+> demo recording. Earlier 0.1.3-0.1.6 details follow.
+>
 > **0.1.3 caption + real-fixture readiness**: Win11-sized DPI-scaled caption buttons
 > (46x32 logical hit rects, ~10 px close/minimize/maximize glyphs, subtle min/max hover,
 > `#C42B1C` close hover with white X + pressed states), serialized shell icon/thumbnail
@@ -55,6 +62,18 @@ MinGW-w64 UCRT64.
   `--silent`) run without opening the window (exit codes 0 ok/idempotent, 2 conflict/error,
   3 blocked in DEV) and are exposed as `LightExplorer (ON)` / `LightExplorer (OFF)` Start
   Menu shortcuts.
+
+## Side-by-side demo
+
+![Windows 11 File Explorer vs LightExplorer](docs/screenshots/demo.gif)
+
+Real Windows 11 File Explorer (left) and LightExplorer (right) opening and navigating the same
+synthetic, neutral 1,200-file folders on a mechanical HDD (`Music Library\All Tracks`,
+`Torrent Downloads\Completed`, `Photo Archive\All Photos`, `Music Library`, `Documents`).
+The fixture is generated locally (no personal files); the navigation pane and breadcrumb
+prefix are masked in the capture to keep machine/user names private. Frames are captured per
+window (`PrintWindow`), with navigation driven programmatically (no desktop recording, no
+keyboard/mouse injection).
 
 ## Screenshots
 
