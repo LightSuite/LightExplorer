@@ -368,6 +368,7 @@ bool is_known_screen(const std::wstring& screen)
         L"preview_multi", L"preview_resized", L"preview_clicked", L"details_hscroll",
         L"folder_options_general", L"folder_options_view", L"single_click_hover",
         L"tabs_overflow", L"large_generic", L"edit_menu", L"folder_size", L"pin_drag",
+        L"folder_size_menu", L"content_mixed",
     };
     for (const wchar_t* name : kAll)
         if (screen == name)
@@ -521,6 +522,37 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         click_item_by_name(app, L"Project Plan.md");
         return true;
     }
+    if (screen == L"content_mixed") {
+        const uint64_t t0 = 134116992000000000ull;
+        const std::wstring mixed = home + L"\\Mixed";
+        fake.put_dir(mixed, t0);
+        fake.put_dir(mixed + L"\\Projects", t0 - 90000000ull);
+        fake.put_file(mixed + L"\\Beach.jpg", 645ull * 1024, t0);
+        fake.put_file(mixed + L"\\Mountains.png", 1840ull * 1024, t0 - 360000000ull);
+        fake.put_file(mixed + L"\\Project Plan.md", 2048, t0 - 720000000ull);
+        fake.put_file(mixed + L"\\Budget.xlsx", 48213, t0 - 1080000000ull);
+        app.navigate(mixed);
+        menu_choose(app, app.layout().btn_view, { L"Content" });
+        click_item_by_name(app, L"Project Plan.md");
+        return true;
+    }
+    if (screen == L"folder_size_menu") {
+        app.navigate(home);
+        menu_choose(app, app.layout().btn_view, { L"Details" });
+        app.relayout();
+        if (app.layout().detail_cols.empty())
+            return false;
+        const RECT hdr = app.layout().detail_cols[0].rect;
+        click(app, cx(hdr), cy(hdr), false, false, true);
+        if (!click_menu_label(app, L"Folder size"))
+            return false;
+        app.relayout();
+        if (!app.column_visible(core::ColumnId::FolderSize))
+            return false;
+        const RECT hdr2 = app.layout().detail_cols[0].rect;
+        click(app, cx(hdr2), cy(hdr2), false, false, true);
+        return app.menus().size() == 1 && app.menus()[0].kind == MenuKind::ColumnHeader;
+    }
     if (screen == L"medium" || screen == L"small" || screen == L"xl") {
         app.navigate(L"C:\\");
         const wchar_t* label = screen == L"medium" ? L"Medium icons" : (screen == L"small" ? L"Small icons" : L"Extra large icons");
@@ -666,7 +698,7 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
             return false;
         if (!app.columns_dialog_active() || app.layout().col_dialog_rows.size() <= 3)
             return false;
-        click_rect(app, app.layout().col_dialog_rows[3]);
+        click_rect(app, app.layout().col_dialog_rows[0]);  // Folder size (grouped with Size)
         click_rect(app, app.layout().col_dialog_ok);
         if (!app.column_visible(core::ColumnId::FolderSize))
             return false;
@@ -4922,7 +4954,7 @@ void flow_columns(FlowReport& r)
                      cy(col_rect(core::ColumnId::DateModified)));
         click(app, cx(col_rect(core::ColumnId::Name)), cy(col_rect(core::ColumnId::Name)), false, false, true);
         click_menu_label(app, L"More\u2026");
-        click_rect(app, app.layout().col_dialog_rows[0]);
+        click_rect(app, app.layout().col_dialog_rows[1]);  // Folder path
         click_rect(app, app.layout().col_dialog_ok);
         const auto saved = app.columns();
         app.shutdown();
@@ -6193,7 +6225,7 @@ void flow_folder_size(FlowReport& r)
     click_menu_label(app, L"More\u2026");
     if (!app.columns_dialog_active() || app.layout().col_dialog_rows.size() <= 3)
         return;
-    click_rect(app, app.layout().col_dialog_rows[3]);
+    click_rect(app, app.layout().col_dialog_rows[0]);  // Folder size is first in More columns
     click_rect(app, app.layout().col_dialog_ok);
     bool persisted_on = false;
     for (const auto& c : fake.settings.columns)
@@ -6308,6 +6340,53 @@ void flow_folder_size(FlowReport& r)
                 fake.folder_size_cancels >= cancels_before_hide + 7 &&
                 app.folder_size_pending() == 0 && persisted_off &&
                 fake.folder_size_requests == req_before_refresh + 7);
+    // Re-enable through the restyled More columns dialog with keyboard only (Tab/Space/Tab->OK/Enter);
+    // Folder size must sit right after Size in the visible columns and header menu.
+    app.relayout();
+    const RECT hdr_reopen = app.layout().detail_cols[0].rect;
+    click(app, cx(hdr_reopen), cy(hdr_reopen), false, false, true);
+    click_menu_label(app, L"More\u2026");
+    bool dlg_keyboard = app.columns_dialog_active();
+    if (dlg_keyboard) {
+        app.key_down(VK_TAB, false, false, false);
+        const bool focus0 = app.columns_dialog_focus_visible() && app.columns_dialog_focus() == 0;
+        app.key_down(VK_SPACE, false, false, false);
+        for (int i = 0; i < 4; ++i)
+            app.key_down(VK_TAB, false, false, false);
+        const bool focus_ok = app.columns_dialog_focus() == 4;
+        app.key_down(VK_RETURN, false, false, false);
+        dlg_keyboard = focus0 && focus_ok && !app.columns_dialog_active() &&
+                       app.column_visible(core::ColumnId::FolderSize);
+    }
+    app.relayout();
+    int idx_size = -1, idx_fsize = -1;
+    for (size_t i = 0; i < app.layout().detail_cols.size(); ++i) {
+        if (app.layout().detail_cols[i].id == core::ColumnId::Size)
+            idx_size = static_cast<int>(i);
+        if (app.layout().detail_cols[i].id == core::ColumnId::FolderSize)
+            idx_fsize = static_cast<int>(i);
+    }
+    r.check("more_columns_keyboard_and_order",
+            dlg_keyboard && idx_size >= 0 && idx_fsize == idx_size + 1);
+    const RECT hdr_again = app.layout().detail_cols[0].rect;
+    click(app, cx(hdr_again), cy(hdr_again), false, false, true);
+    bool menu_order = false;
+    if (app.menus().size() == 1 && app.menus()[0].kind == MenuKind::ColumnHeader) {
+        std::vector<std::wstring> labels;
+        for (const auto& it : app.menus()[0].items)
+            if (it.kind == MenuItem::Kind::Item)
+                labels.push_back(it.label);
+        auto pos = [&](const wchar_t* s) -> int {
+            for (size_t i = 0; i < labels.size(); ++i)
+                if (labels[i] == s)
+                    return static_cast<int>(i);
+            return -1;
+        };
+        menu_order = pos(L"Size") >= 0 && pos(L"Folder size") == pos(L"Size") + 1 &&
+                     pos(L"Date created") == pos(L"Folder size") + 1;
+    }
+    r.check("column_menu_folder_size_after_size", menu_order);
+    app.key_down(VK_ESCAPE, false, false, false);
 }
 
 void flow_pin_drag(FlowReport& r)
@@ -6495,6 +6574,393 @@ void flow_pin_drag(FlowReport& r)
     a->shutdown();
 }
 
+void flow_quick_access(FlowReport& r)
+{
+    AppFixture f;
+    boot(f);
+    ExplorerApp* a = f.app.get();
+    tests::FakePlatform& fake = f.fake;
+    const std::wstring home = L"C:\\Users\\Alex";
+    const std::wstring docs = home + L"\\Documents";
+    const std::wstring projects = home + L"\\Projects";
+    const std::wstring welcome = docs + L"\\Welcome.txt";
+    const std::wstring notes = docs + L"\\Notes.txt";
+    const std::wstring desktop = home + L"\\Desktop";
+    const std::wstring downloads = home + L"\\Downloads";
+    const std::wstring music = home + L"\\Music";
+    const std::wstring videos = home + L"\\Videos";
+    const std::wstring pictures = home + L"\\Pictures";
+    auto row_for = [&](const std::wstring& path) -> const NavRow* {
+        for (const auto& row : a->layout().nav_rows)
+            if (row.kind == NavRow::Kind::Quick && core::iequals(row.path, path))
+                return &row;
+        return nullptr;
+    };
+    auto index_of = [&](const std::wstring& path) -> int {
+        const auto& pins = a->pinned_folders();
+        for (size_t i = 0; i < pins.size(); ++i)
+            if (core::iequals(pins[i], path))
+                return static_cast<int>(i);
+        return -1;
+    };
+    auto count_of = [&](const std::wstring& path) -> int {
+        int n = 0;
+        for (const auto& p : a->pinned_folders())
+            if (core::iequals(p, path))
+                ++n;
+        return n;
+    };
+    auto reload = [&]() {
+        f.app.reset();
+        f.app = std::make_unique<ExplorerApp>(f.fake, &f.fake_icons);
+        f.app->set_dpi(96);
+        f.app->set_size(1200, 760);
+        f.app->initialize();
+        a = f.app.get();
+    };
+    auto drag_row_to_y = [&](const std::wstring& path, int y) -> bool {
+        const NavRow* row = row_for(path);
+        if (!row)
+            return false;
+        const int x = static_cast<int>(row->rect.left) + 40;
+        const int y0 = (row->rect.top + row->rect.bottom) / 2;
+        a->mouse_move(x, y0);
+        a->mouse_down(x, y0, false, false, false, false);
+        a->mouse_move(x, y0 + 8);
+        a->mouse_move(x, y);
+        return a->nav_drag_active();
+    };
+
+    // Pin a folder through the standard content context menu: appends at the end.
+    a->navigate(home);
+    click_item_by_name(*a, L"Projects", false, false, true);
+    const bool pin_menu = a->menus().size() == 1 &&
+                          menu_item_by_label(a->menus()[0], L"Pin to Quick access") != nullptr;
+    const bool pinned_projects = pin_menu && click_menu_label(*a, L"Pin to Quick access") &&
+                                 index_of(projects) == 6 && count_of(projects) == 1;
+    r.check("pin_appends_end", pinned_projects);
+
+    // Reorder default known folders and pinned items together by dragging (default below pin).
+    bool drag_started = drag_row_to_y(docs, static_cast<int>(a->layout().nav_pane.bottom) - 80);
+    const bool indicator = drag_started && a->nav_drop_index() >= 0 && a->nav_drop_y() >= 0;
+    if (drag_started) {
+        const int tx = 40;
+        const int ty = static_cast<int>(a->layout().nav_pane.bottom) - 80;
+        a->mouse_up(tx, ty);
+    }
+    r.check("reorder_default_below_pin", indicator && index_of(docs) == 6 && index_of(projects) == 5);
+    // Drag Projects to the very top (above defaults).
+    const RECT first_rect = a->layout().nav_rows.front().rect;
+    const bool drag2 = drag_row_to_y(projects, static_cast<int>(first_rect.top) + 1);
+    if (drag2)
+        a->mouse_up(static_cast<int>(a->layout().nav_pane.left) + 40, static_cast<int>(first_rect.top) + 1);
+    r.check("reorder_pin_above_defaults", drag2 && index_of(projects) == 0 && index_of(desktop) == 1);
+    // Esc cancels a sidebar reorder without changing order.
+    const std::vector<std::wstring> before_esc = a->pinned_folders();
+    const NavRow* music_row = row_for(music);
+    bool esc_ok = false;
+    if (music_row) {
+        const int x = static_cast<int>(music_row->rect.left) + 40;
+        const int y0 = (music_row->rect.top + music_row->rect.bottom) / 2;
+        a->mouse_move(x, y0);
+        a->mouse_down(x, y0, false, false, false, false);
+        a->mouse_move(x, y0 + 10);
+        a->mouse_move(x, static_cast<int>(first_rect.top) + 2);
+        esc_ok = a->nav_drag_active();
+        a->key_down(VK_ESCAPE, false, false, false);
+        a->mouse_up(x, static_cast<int>(first_rect.top) + 2);
+    }
+    r.check("reorder_esc_cancels", esc_ok && a->pinned_folders() == before_esc);
+
+    // Order persists across reload/restart.
+    reload();
+    r.check("reorder_persists_reload", index_of(projects) == 0 && index_of(docs) == 6 &&
+                                           row_for(projects) != nullptr && row_for(projects)->label == L"Projects");
+
+    // Drag from content inserts AT the drop position (not always appended); bottom appends.
+    a->navigate(docs);
+    int wx = 0, wy = 0;
+    const int welcome_idx = find_arr_index(*a, L"Welcome.txt");
+    const NavRow* row0 = a->layout().nav_rows.empty() ? nullptr : &a->layout().nav_rows[0];
+    const NavRow* row1 = a->layout().nav_rows.size() > 1 ? &a->layout().nav_rows[1] : nullptr;
+    int drop_y = row0 ? static_cast<int>(row0->rect.bottom) + 2 : 0;
+    bool insert_started = false;
+    if (welcome_idx >= 0 && item_center(*a, welcome_idx, wx, wy) && row0 && row1) {
+        a->mouse_move(wx, wy);
+        a->mouse_down(wx, wy, false, false, false, false);
+        a->mouse_move(wx + 24, wy + 12);
+        a->mouse_move(cx(a->layout().nav_pane), drop_y);
+        insert_started = a->item_drag_active() && a->item_drag_over_sidebar() &&
+                         a->item_drop_index() == 1 && a->item_drop_y() >= 0;
+        a->mouse_up(cx(a->layout().nav_pane), drop_y);
+    }
+    r.check("drag_pin_inserts_at_drop_index", insert_started && index_of(welcome) == 1);
+    const int notes_idx = find_arr_index(*a, L"Notes.txt");
+    bool append_started = false;
+    if (notes_idx >= 0 && item_center(*a, notes_idx, wx, wy)) {
+        const RECT nav = a->layout().nav_pane;
+        const int empty_y = static_cast<int>(nav.bottom) - 30;
+        a->mouse_move(wx, wy);
+        a->mouse_down(wx, wy, false, false, false, false);
+        a->mouse_move(wx + 24, wy + 12);
+        a->mouse_move(cx(nav), empty_y);
+        append_started = a->item_drag_active() && a->item_drag_over_sidebar() &&
+                         a->item_drop_index() == static_cast<int>(a->pinned_folders().size());
+        a->mouse_up(cx(nav), empty_y);
+    }
+    r.check("drag_pin_empty_area_appends", append_started && index_of(notes) ==
+                                                          static_cast<int>(a->pinned_folders().size()) - 1);
+
+    // Sidebar context menu: default known folder can be unpinned and remembered as removed.
+    const NavRow* drow = row_for(desktop);
+    bool default_unpin = false;
+    if (drow) {
+        click(*a, cx(drow->rect), cy(drow->rect), false, false, true);
+        const Menu* m = a->menus().empty() ? nullptr : &a->menus()[0];
+        const bool items_ok = m && m->kind == MenuKind::NavContext &&
+                              menu_item_by_label(*m, L"Open") &&
+                              menu_item_by_label(*m, L"Open file location") == nullptr &&
+                              menu_item_by_label(*m, L"Unpin from Quick access");
+        default_unpin = items_ok && click_menu_label(*a, L"Unpin from Quick access") &&
+                        row_for(desktop) == nullptr &&
+                        std::find(a->quick_removed_defaults().begin(), a->quick_removed_defaults().end(), 0) !=
+                            a->quick_removed_defaults().end();
+    }
+    r.check("unpin_default_remembers_removed", default_unpin);
+    reload();
+    r.check("default_removed_persists", row_for(desktop) == nullptr &&
+                                             std::find(a->quick_removed_defaults().begin(),
+                                                       a->quick_removed_defaults().end(), 0) !=
+                                                 a->quick_removed_defaults().end());
+
+    // Right-click a known folder in content/Home restores it (Pin to Quick access).
+    a->navigate(home);
+    click_item_by_name(*a, L"Desktop", false, false, true);
+    bool restored_by_content = a->menus().size() == 1 &&
+                               menu_item_by_label(a->menus()[0], L"Pin to Quick access") != nullptr &&
+                               click_menu_label(*a, L"Pin to Quick access") && count_of(desktop) == 1;
+    r.check("restore_known_folder_from_home", restored_by_content);
+
+    // Pinned file: standard context menu (Open / Open file location / Unpin), click opens
+    // with default shell app; pinned folder click navigates and highlights the row.
+    const NavRow* wrow = row_for(welcome);
+    bool file_menu = false;
+    if (wrow) {
+        click(*a, cx(wrow->rect), cy(wrow->rect), false, false, true);
+        const Menu* m = a->menus().empty() ? nullptr : &a->menus()[0];
+        file_menu = m && m->kind == MenuKind::NavContext &&
+                    menu_item_by_label(*m, L"Open") != nullptr &&
+                    menu_item_by_label(*m, L"Open file location") != nullptr &&
+                    menu_item_by_label(*m, L"Unpin from Quick access") != nullptr;
+        a->key_down(VK_ESCAPE, false, false, false);
+    }
+    r.check("pinned_file_context_items", file_menu);
+    wrow = row_for(welcome);
+    if (wrow) {
+        fake.ops_log.clear();
+        click(*a, cx(wrow->rect), cy(wrow->rect));
+    }
+    const bool opened_file = std::find(fake.ops_log.begin(), fake.ops_log.end(), L"open:" + welcome) !=
+                             fake.ops_log.end();
+    r.check("open_pinned_file_calls_shell", opened_file);
+    const NavRow* prow = row_for(projects);
+    if (prow)
+        click(*a, cx(prow->rect), cy(prow->rect));
+    const NavRow* prow_after = row_for(projects);
+    r.check("open_pinned_folder_navigates_highlight",
+            core::iequals(a->tab().path, projects) && prow_after && prow_after->selected);
+    // "Open file location" on the pinned file navigates to its parent and selects it.
+    wrow = row_for(welcome);
+    if (wrow) {
+        click(*a, cx(wrow->rect), cy(wrow->rect), false, false, true);
+        click_menu_label(*a, L"Open file location");
+    }
+    r.check("pinned_file_open_location", core::iequals(a->tab().path, docs));
+
+    // Unpin a pinned file; then unpin every default and restore them in default order via the
+    // sidebar context menu / Folder Options action.
+    wrow = row_for(welcome);
+    bool unpin_file = false;
+    if (wrow) {
+        click(*a, cx(wrow->rect), cy(wrow->rect), false, false, true);
+        unpin_file = click_menu_label(*a, L"Unpin from Quick access") && row_for(welcome) == nullptr;
+    }
+    r.check("unpin_pinned_file", unpin_file);
+    for (const auto& def : { desktop, downloads, docs, pictures, music, videos }) {
+        for (int guard = 0; guard < 3; ++guard) {
+            const NavRow* row = row_for(def);
+            if (!row)
+                break;
+            click(*a, cx(row->rect), cy(row->rect), false, false, true);
+            if (!click_menu_label(*a, L"Unpin from Quick access"))
+                break;
+        }
+    }
+    bool all_defaults_gone = true;
+    for (const auto& def : { desktop, downloads, docs, pictures, music, videos })
+        all_defaults_gone = all_defaults_gone && row_for(def) == nullptr;
+    r.check("unpin_all_defaults", all_defaults_gone && a->quick_removed_defaults().size() == 6);
+    // Sidebar non-Quick right-click -> Restore Quick access defaults.
+    const NavRow* non_quick = nullptr;
+    for (const auto& row : a->layout().nav_rows)
+        if (row.kind == NavRow::Kind::Home) {
+            non_quick = &row;
+            break;
+        }
+    bool restored_all = false;
+    if (non_quick) {
+        click(*a, cx(non_quick->rect), cy(non_quick->rect), false, false, true);
+        restored_all = a->menus().size() == 1 && a->menus()[0].kind == MenuKind::NavRestoreContext &&
+                       menu_item_by_label(a->menus()[0], L"Restore Quick access defaults") != nullptr &&
+                       click_menu_label(*a, L"Restore Quick access defaults");
+    }
+    std::vector<std::wstring> default_order;
+    for (const auto& row : a->layout().nav_rows) {
+        if (row.kind == NavRow::Kind::Quick && row.folder_kind >= 0)
+            default_order.push_back(row.path);
+    }
+    const std::vector<std::wstring> expect_defaults = { desktop, downloads, docs, pictures, music, videos };
+    r.check("restore_defaults_sidebar", restored_all && default_order == expect_defaults &&
+                                            a->quick_removed_defaults().empty());
+    // Folder Options "Restore Quick access defaults" button restores again.
+    const NavRow* mrow = row_for(music);
+    if (mrow) {
+        click(*a, cx(mrow->rect), cy(mrow->rect), false, false, true);
+        click_menu_label(*a, L"Unpin from Quick access");
+    }
+    a->open_folder_options();
+    const bool fo_button = a->layout().fo_restore_quick.right > a->layout().fo_restore_quick.left;
+    if (fo_button)
+        click_rect(*a, a->layout().fo_restore_quick);
+    const bool fo_restored = row_for(music) != nullptr;
+    a->close_folder_options();
+    r.check("restore_defaults_folder_options", fo_button && fo_restored);
+    // Missing pinned paths are pruned on validation while cloud/OneDrive pins survive.
+    auto* pfake = &f.fake;
+    pfake->onedrive_folder_path = home + L"\\OneDrive";
+    core::Settings corrupted = pfake->settings;
+    corrupted.pinned.push_back(L"C:\\Missing\\Gone");
+    corrupted.pinned.push_back(home + L"\\OneDrive\\CloudDocs");
+    corrupted.quick_model = true;
+    pfake->set_settings(corrupted);
+    reload();
+    r.check("validate_prunes_missing_keeps_cloud", row_for(L"C:\\Missing\\Gone") == nullptr &&
+                                                    row_for(home + L"\\OneDrive\\CloudDocs") != nullptr);
+    pfake->onedrive_folder_path.clear();
+    a->shutdown();
+}
+
+void flow_content_view(FlowReport& r)
+{
+    AppFixture f;
+    boot(f);
+    ExplorerApp& app = *f.app;
+    tests::FakePlatform& fake = f.fake;
+    const std::wstring home = L"C:\\Users\\Alex";
+    const std::wstring mixed = home + L"\\Mixed";
+    const uint64_t t0 = 134116992000000000ull;
+    fake.put_dir(mixed, t0);
+    fake.put_dir(mixed + L"\\Projects", t0 - 90000000ull);
+    fake.put_file(mixed + L"\\Beach.jpg", 645ull * 1024, t0);
+    fake.put_file(mixed + L"\\Mountains.png", 1840ull * 1024, t0 - 360000000ull);
+    fake.put_file(mixed + L"\\Project Plan.md", 2048, t0 - 720000000ull);
+    app.navigate(mixed);
+    menu_choose(app, app.layout().btn_view, { L"Content" });
+    app.relayout();
+    render_pixels(app, 1200, 760, 96);
+    const RECT vp = app.layout().content_viewport;
+    const int vp_w = static_cast<int>(vp.right - vp.left);
+    bool rows_ok = !app.visuals().empty();
+    int prev_bottom = -1;
+    int item_rows = 0;
+    for (const auto& v : app.visuals()) {
+        if (v.header)
+            continue;
+        ++item_rows;
+        rows_ok = rows_ok && v.rect.left == 0 && v.rect.right == vp_w &&
+                  v.rect.bottom - v.rect.top == MulDiv(ui::metrics::kContentRowH, app.dpi(), 96) &&
+                  (prev_bottom < 0 || v.rect.top == prev_bottom);
+        prev_bottom = v.rect.bottom;
+    }
+    r.check("content_row_geometry", rows_ok);
+    r.check("content_row_count", item_rows == 4);
+    auto entry_named = [&](const wchar_t* name) -> const core::FileEntry* {
+        for (const auto& e : app.tab().entries)
+            if (core::iequals(e.name, name))
+                return &e;
+        return nullptr;
+    };
+    const core::FileEntry* beach = entry_named(L"Beach.jpg");
+    const core::FileEntry* projects = entry_named(L"Projects");
+    const core::FileEntry* md = entry_named(L"Project Plan.md");
+    std::wstring l, rr;
+    if (beach)
+        app.content_metadata(*beach, l, rr);
+    const bool beach_meta = beach && l.find(L"Type: ") != std::wstring::npos &&
+                            l.find(L"Dimensions: 1024 x 1024") != std::wstring::npos &&
+                            rr == L"Size: " + core::format_size(645ull * 1024);
+    if (projects)
+        app.content_metadata(*projects, l, rr);
+    const bool folder_meta = projects && l == L"Date modified: " + core::format_filetime(projects->mtime) &&
+                             rr.empty();
+    if (md)
+        app.content_metadata(*md, l, rr);
+    const bool file_meta = md && l.find(L"Type: ") != std::wstring::npos &&
+                           l.find(L"Dimensions:") == std::wstring::npos &&
+                           rr == L"Size: " + core::format_size(2048);
+    r.check("content_metadata_strings", beach_meta && folder_meta && file_meta);
+    r.check("content_thumbnail_requests", fake.thumb_requests >= 3 && app.thumb_cache_size() >= 2);
+    // Selection, inline rename and metadata/geometry still work in Content rows.
+    int bx = 0, by = 0;
+    const int beach_idx = find_arr_index(app, L"Beach.jpg");
+    bool clicked = beach_idx >= 0 && item_center(app, beach_idx, bx, by);
+    if (clicked)
+        click(app, bx, by);
+    r.check("content_click_selects", clicked && core::selected_count(app.tab().selected) == 1 &&
+                                          selected_name_for(app.tab()) == L"Beach.jpg");
+    app.key_down(VK_F2, false, false, false);
+    const bool rename_active = app.rename_active();
+    type_text(app, L"Bay.jpg");
+    app.key_down(VK_RETURN, false, false, false);
+    const bool renamed = !app.rename_active() && find_arr_index(app, L"Bay.jpg") >= 0;
+    r.check("content_inline_rename", rename_active && renamed);
+    // Keyboard navigation moves between Content rows.
+    const int first_idx = find_arr_index(app, L"Bay.jpg");
+    if (first_idx >= 0) {
+        click_item_by_name(app, L"Bay.jpg");
+        app.key_down(VK_DOWN, false, false, false);
+    }
+    r.check("content_keyboard_nav", core::selected_count(app.tab().selected) == 1 &&
+                                         selected_name_for(app.tab()) != L"Bay.jpg");
+    // Drag from a Content row arms the shared pin drag; Esc cancels.
+    const int pid = find_arr_index(app, L"Projects");
+    int px = 0, py = 0;
+    bool drag_ok = false;
+    if (pid >= 0 && item_center(app, pid, px, py)) {
+        app.mouse_move(px, py);
+        app.mouse_down(px, py, false, false, false, false);
+        app.mouse_move(px + 20, py + 10);
+        app.mouse_move(cx(app.layout().nav_pane), cy(app.layout().nav_pane));
+        drag_ok = app.item_drag_active() && app.item_drag_over_sidebar();
+        app.key_down(VK_ESCAPE, false, false, false);
+        app.mouse_up(cx(app.layout().nav_pane), cy(app.layout().nav_pane));
+    }
+    r.check("content_drag_pin_armed", drag_ok && !app.item_drag_active());
+    // "Always show icons, never thumbnails" suppresses Content thumbnails/requests.
+    const int req_before = fake.thumb_requests;
+    app.open_folder_options();
+    click_rect(app, app.layout().fo_tab_view);
+    click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::AlwaysShowIcons)]);
+    click_rect(app, app.layout().fo_ok);
+    app.relayout();
+    render_pixels(app, 1200, 760, 96);
+    r.check("content_always_show_icons_no_thumbs",
+            app.always_show_icons() && app.thumb_cache_size() == 0 &&
+                fake.thumb_requests == req_before &&
+                core::selected_count(app.tab().selected) == 1);
+    app.shutdown();
+}
+
 void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
 {
     FlowReport report;
@@ -6566,6 +7032,12 @@ void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
     } else if (name == L"pin_drag") {
         report.flow = "pin_drag";
         flow_pin_drag(report);
+    } else if (name == L"quick_access") {
+        report.flow = "quick_access";
+        flow_quick_access(report);
+    } else if (name == L"content_view") {
+        report.flow = "content_view";
+        flow_content_view(report);
     }
     reports.push_back(report);
 }
@@ -6579,7 +7051,7 @@ int run_flows(const std::filesystem::path& out_dir, const std::wstring& selector
                                       L"selection", L"marquee", L"icons", L"theme", L"fileops", L"context",
                                       L"delete", L"settings", L"folder_options", L"state_machine", L"lightlink",
                                       L"columns", L"preview", L"edit_context", L"folder_size",
-                                      L"pin_drag" };
+                                      L"pin_drag", L"quick_access", L"content_view" };
     if (selector == L"all" || selector.empty()) {
         for (const wchar_t* flow : kFlows)
             run_flow(flow, reports);

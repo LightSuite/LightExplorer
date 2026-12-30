@@ -86,6 +86,13 @@ struct ColumnPref {
 std::vector<ColumnPref> default_column_prefs();
 int column_default_width(ColumnId id);
 int column_min_width(ColumnId id);
+// Canonical grouped order: Name, Date modified, Type, Size, Folder size, Date created,
+// Authors, Categories, Tags, Title, Folder path, File extension, Attributes.
+std::vector<ColumnId> canonical_column_order();
+// Columns offered by the "More columns" dialog, in canonical grouped order.
+std::vector<ColumnId> extra_column_order();
+// Migrates the legacy default (Folder size stuck at the end) to just after Size.
+void migrate_column_order(std::vector<ColumnPref>& columns);
 
 struct FileEntry {
     std::wstring name;       // on-disk name
@@ -96,6 +103,8 @@ struct FileEntry {
     bool is_hidden = false;
     bool is_image = false;
     bool is_text = false;
+    int image_w = 0;  // original image dimensions when known (0 = unknown)
+    int image_h = 0;
     uint64_t size = 0;
     uint64_t mtime = 0;  // FILETIME as uint64
     uint64_t ctime = 0;  // FILETIME as uint64
@@ -157,7 +166,11 @@ struct Settings {
     int theme_mode = 0;  // 0 system, 1 light, 2 dark
     std::vector<std::wstring> tabs;
     int active_tab = 0;
-    std::vector<std::wstring> pinned;  // quick access folder paths (known folder keys or paths)
+    // Quick access: one ordered list mixing default known folders (by path) and pinned
+    // files/folders; hidden defaults are remembered as removed so they stay unpinned.
+    std::vector<std::wstring> pinned;
+    std::vector<int> quick_removed_defaults;  // KnownFolder indexes hidden by the user
+    bool quick_model = false;                 // settings contain the newer quick_removed key
     // Details-view columns: one ordered list { id, width_logical, visible }. Name is always
     // present/visible; widths are explicit logical px (never auto-filled by layout).
     std::vector<ColumnPref> columns = default_column_prefs();
@@ -206,6 +219,7 @@ std::wstring thumb_cache_key(const std::wstring& path, uint64_t mtime, int px);
 std::wstring preview_cache_key(const std::wstring& path, uint64_t mtime, uint64_t size);
 std::wstring display_name(const std::wstring& name, bool is_dir, bool show_extensions);
 bool is_image_file(const std::wstring& name);
+bool is_video_file(const std::wstring& name);
 bool is_audio_file(const std::wstring& name);
 bool is_archive_file(const std::wstring& name);
 bool is_text_file(const std::wstring& name);

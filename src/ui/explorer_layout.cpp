@@ -667,10 +667,12 @@ void ExplorerApp::relayout_nav_pane()
     layout_.nav_rows.clear();
     layout_.has_nav_sep = false;
     layout_.nav_sep_y = 0;
+    layout_.nav_scroll_max = 0;
     if (tabs_.empty() || !show_nav_pane_)
         return;
     const TabState& t = tab();
     if (picker_mode_ != 0) {
+        nav_scroll_ = 0;
         // Literal Win11 picker navigation pane:
         // Desktop / Downloads / Documents / Pictures / Music / Videos / OneDrive /
         // This PC / drives / Network / Recycle Bin.
@@ -738,6 +740,8 @@ void ExplorerApp::relayout_nav_pane()
         row.has_chevron = interactive_chevron;
         row.chevron = row.has_chevron ? RECT{ S(4), y + S(4), S(28), y + S(28) } : RECT{};
         row.folder_kind = folder_kind;
+        row.is_file = kind == NavRow::Kind::Quick && folder_kind < 0 &&
+                      !platform_.dir_exists(path) && platform_.file_exists(path);
         layout_.nav_rows.push_back(row);
         y += row_h;
     };
@@ -766,6 +770,22 @@ void ExplorerApp::relayout_nav_pane()
     }
     add_row(NavRow::Kind::Network, L"Network", L"::network", true, false, -1);
     add_row(NavRow::Kind::Recycle, L"Recycle Bin", L"::recycle", false, false, -1);
+
+    // Vertical nav scroll when the ordered Quick access list + fixed rows overflow the pane.
+    const int viewport_bottom = static_cast<int>(layout_.nav_pane.bottom) - S(4);
+    const int max_scroll = std::max(0, y - viewport_bottom);
+    layout_.nav_scroll_max = max_scroll;
+    nav_scroll_ = std::clamp(nav_scroll_, 0, max_scroll);
+    if (nav_scroll_ > 0) {
+        for (NavRow& row : layout_.nav_rows) {
+            row.rect.top -= nav_scroll_;
+            row.rect.bottom -= nav_scroll_;
+            row.chevron.top -= nav_scroll_;
+            row.chevron.bottom -= nav_scroll_;
+        }
+        if (layout_.has_nav_sep)
+            layout_.nav_sep_y -= nav_scroll_;
+    }
 }
 
 void ExplorerApp::layout_picker()
@@ -906,10 +926,7 @@ void ExplorerApp::layout_visuals()
     const int tile_w = (tile_cols == 1) ? std::min(vp_w, S(kTileCellW)) : S(kTileCellW);
     const int tile_h = S(compact ? kTileHCompact : kTileH);
 
-    const int tcols = vp_w >= S(620) ? 2 : 1;
-    const int tgap = S(12);
-    const int tcell_w = std::max(S(120), (vp_w - tgap * (tcols - 1)) / tcols);
-    const int tcell_h = S(kTileContentH);
+    const int content_row_h = S(kContentRowH);
     const int detail_row = S(compact ? 24 : kRowH);
     const int list_row = S(compact ? 22 : kListRowH);
 
@@ -978,17 +995,9 @@ void ExplorerApp::layout_visuals()
                 ++col;
             }
         } else if (content) {
-            const int c = col % tcols;
-            const int x = c * (tcell_w + tgap);
-            r = { x, y, x + tcell_w, y + tcell_h };
-            row_h = tcell_h;
-            if (c == tcols - 1) {
-                y += row_h;
-                col = 0;
-                row_h = 0;
-            } else {
-                ++col;
-            }
+            // Windows 11 Content view: single full-width column, one item per 64 px row.
+            r = { 0, y, vp_w, y + content_row_h };
+            y += content_row_h;
         } else {
             const int rh = details ? detail_row : list_row;
             r = { 0, y, vp_w, y + rh };
@@ -1021,38 +1030,42 @@ void ExplorerApp::layout_visuals()
 
 void ExplorerApp::layout_columns_dialog()
 {
+    // Native Windows 11 dialog surface (App profile: 16 margin/padding, 8 radius, 1 px border,
+    // 20/28 subtitle title, 32 px option rows with 20 px checkboxes, 32 px action buttons).
     layout_.col_dialog_rect = {};
     layout_.col_dialog_ok = {};
     layout_.col_dialog_cancel = {};
     layout_.col_dialog_rows.clear();
     if (!columns_dialog_active_)
         return;
-    const int extra_first = static_cast<int>(core::ColumnId::FolderPath);
-    const int count = static_cast<int>(core::ColumnId::Count);
-    const int row_count = std::max(0, count - extra_first);
-    const int w = std::min(S(340), std::max(S(260), client_w_ - S(24)));
-    const int pad = S(24);
-    const int title_h = S(52);
+    const int row_count = static_cast<int>(core::extra_column_order().size());
+    const int pad = S(16);
+    const int w = std::min(S(360), std::max(S(280), client_w_ - 2 * pad));
+    const int title_h = S(kAppSubtitleLine);
     const int row_h = S(32);
     const int btn_h = S(kButtonH);
-    const int h = title_h + S(4) + row_count * row_h + S(14) + btn_h + S(16);
+    const int list_top_pad = S(12);
+    const int footer_gap = S(16);
+    const int h = pad + title_h + list_top_pad + row_count * row_h + footer_gap + btn_h + pad;
     const int l = (client_w_ - w) / 2;
     const int t = (client_h_ - h) / 2;
     layout_.col_dialog_rect = { l, t, l + w, t + h };
-    int y = t + title_h + S(4);
+    int y = t + pad + title_h + list_top_pad;
     for (int i = 0; i < row_count; ++i) {
         layout_.col_dialog_rows.push_back(RECT{ l + S(8), y, l + w - S(8), y + row_h });
         y += row_h;
     }
-    const int btn_y = t + h - S(16) - btn_h;
+    const int btn_y = t + h - pad - btn_h;
     const int right = l + w - pad;
-    const int ok_w = std::max(S(88), static_cast<int>(text_measure(fonts_.body_strong, L"OK").cx) +
-                                          S(kButtonPadX) * 2);
-    const int cancel_w = std::max(S(88), static_cast<int>(text_measure(fonts_.body_strong, L"Cancel").cx) +
-                                              S(kButtonPadX) * 2);
+    const int ok_w = std::max(S(96), static_cast<int>(text_measure(fonts_.app_body_strong, L"OK").cx) +
+                                         S(24));
+    const int cancel_w = std::max(S(96), static_cast<int>(text_measure(fonts_.app_body_strong, L"Cancel").cx) +
+                                              S(24));
     layout_.col_dialog_cancel = { right - cancel_w, btn_y, right, btn_y + btn_h };
     layout_.col_dialog_ok = { layout_.col_dialog_cancel.left - S(8) - ok_w, btn_y,
                               layout_.col_dialog_cancel.left - S(8), btn_y + btn_h };
+    if (columns_dialog_focus_ >= row_count + 2)
+        columns_dialog_focus_ = row_count + 1;
 }
 
 void ExplorerApp::layout_settings()
@@ -1165,6 +1178,7 @@ void ExplorerApp::layout_folder_options()
     layout_.fo_group_nav = {};
     layout_.fo_group_pins = {};
     layout_.fo_import_pins = {};
+    layout_.fo_restore_quick = {};
     layout_.fo_restore = {};
     layout_.fo_ok = {};
     layout_.fo_apply = {};
@@ -1191,7 +1205,7 @@ void ExplorerApp::layout_folder_options()
     };
     const int general_browse_h = group_height(2, 0);
     const int general_click_h = group_height(2, 0);
-    const int general_pins_h = group_height(1, 0);
+    const int general_pins_h = group_height(2, 0);
     const int view_files_h = group_height(6, S(kAppBodyLine));  // 4 checkboxes + 2 radios + label
     const int view_nav_h = group_height(2, 0);
     const int general_content_h =
@@ -1227,6 +1241,13 @@ void ExplorerApp::layout_folder_options()
         const int row_top = layout_.fo_group_pins.top + group_top_pad + group_title_h + S(4);
         layout_.fo_import_pins = { layout_.fo_group_pins.left + S(12), row_top,
                                    layout_.fo_group_pins.left + S(12) + import_w, row_top + row_h };
+        const int restore_w = std::max(
+            S(96), static_cast<int>(text_measure(fonts_.app_body_strong,
+                                                 L"Restore Quick access defaults").cx) +
+                       S(24));
+        layout_.fo_restore_quick = { layout_.fo_group_pins.left + S(12), row_top + row_h,
+                                     layout_.fo_group_pins.left + S(12) + restore_w,
+                                     row_top + 2 * row_h };
     }
 
     // View tab groups.
@@ -1292,6 +1313,7 @@ void ExplorerApp::layout_folder_options()
     shift(layout_.fo_group_nav);
     shift(layout_.fo_group_pins);
     shift(layout_.fo_import_pins);
+    shift(layout_.fo_restore_quick);
     for (RECT& rect : layout_.fo_option_rects)
         shift(rect);
     shift(layout_.fo_restore);
@@ -1312,6 +1334,7 @@ void ExplorerApp::layout_folder_options()
         add_option(FolderOption::SingleClick);
         add_option(FolderOption::DoubleClick);
         folder_options_focus_order_.push_back(Hit{ Hit::Kind::FolderOptionsImportPins, -1 });
+        folder_options_focus_order_.push_back(Hit{ Hit::Kind::FolderOptionsRestoreQuick, -1 });
     } else {
         add_option(FolderOption::AlwaysShowIcons);
         add_option(FolderOption::CompactView);

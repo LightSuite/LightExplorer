@@ -31,6 +31,8 @@ struct ThumbResult {
     int size = 0;
     int w = 0;
     int h = 0;
+    int image_w = 0;  // original source dimensions when known (Content view metadata)
+    int image_h = 0;
     std::vector<uint32_t> bgra;  // premultiplied BGRA, stride = w
     bool ok = false;
     bool cancelled = false;

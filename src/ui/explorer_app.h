@@ -38,6 +38,7 @@ enum class MenuKind {
     PickerFilter,
     EditContext,
     NavContext,
+    NavRestoreContext,
 };
 
 enum class Command {
@@ -101,6 +102,11 @@ enum class Command {
     CtxOpenNewWindow,
     CtxPinFavorite,
     CtxUnpinQuickAccess,
+    CtxUnpinSelectedQuickAccess,
+    CtxNavOpen,
+    CtxNavOpenLocation,
+    CtxOpenFileLocation,
+    CtxRestoreQuickDefaults,
     CtxExtractAll,
     CtxCompressZip,
     CtxCopyPath,
@@ -218,6 +224,7 @@ struct NavRow {
     bool has_chevron = false;  // interactive expand/collapse (This PC)
     bool show_chevron = false; // decorative disclosure chevron
     int folder_kind = -1;      // KnownFolder index for quick rows
+    bool is_file = false;      // pinned Quick access file (open with default shell app)
 };
 
 struct DetailCol {
@@ -277,6 +284,7 @@ struct Layout {
     std::vector<NavRow> nav_rows;
     int nav_sep_y = 0;
     bool has_nav_sep = false;
+    int nav_scroll_max = 0;   // physical px nav pane overflow (drag auto-scroll / wheel)
 
     RECT content_viewport{};
     RECT details_header{};
@@ -305,6 +313,7 @@ struct Layout {
     RECT fo_group_browse{}, fo_group_click{}, fo_group_files{}, fo_group_nav{}, fo_group_pins{};
     std::vector<RECT> fo_option_rects;  // indexed by FolderOption
     RECT fo_import_pins{};
+    RECT fo_restore_quick{};
     RECT fo_restore{}, fo_ok{}, fo_apply{}, fo_cancel{};
 };
 
@@ -419,7 +428,7 @@ struct Hit {
         MenuItem, SubMenuItem,
         ColumnDialogRow, ColumnDialogOk, ColumnDialogCancel,
         FolderOptionsTab, FolderOptionsRow, FolderOptionsOk, FolderOptionsApply, FolderOptionsCancel,
-        FolderOptionsRestore, FolderOptionsImportPins,
+        FolderOptionsRestore, FolderOptionsImportPins, FolderOptionsRestoreQuick,
         SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink, PickerSelect, PickerCancel,
         PickerOrganize, PickerNewFolder, PickerView, PickerHelp, PickerField, PickerFilter,
         PickerHelpClose, PickerOverwriteYes, PickerOverwriteNo,
@@ -659,7 +668,24 @@ public:
     bool item_drag_over_sidebar() const { return item_drag_active_ && item_drag_over_sidebar_; }
     // Pins path-based Quick access entries (files/folders), prunes missing pins, dedupes
     // case-insensitively, persists settings and refreshes the sidebar. Returns added count.
-    int pin_paths(const std::vector<std::wstring>& paths);
+    // drop_index < 0 appends; otherwise inserts AT the drop slot in the visible Quick order.
+    int pin_paths(const std::vector<std::wstring>& paths, int drop_index = -1);
+    // Restores hidden default known folders in default order (Desktop..Videos). Returns count.
+    int restore_quick_access_defaults();
+    bool quick_default_removed(int folder_kind) const;
+    std::vector<int> quick_removed_defaults() const { return removed_defaults_; }
+    // Sidebar Quick access drag-reorder state (paint/hit/tests share the same values).
+    bool nav_drag_pending() const { return nav_drag_pending_; }
+    bool nav_drag_active() const { return nav_drag_active_; }
+    int nav_drop_index() const { return nav_drop_index_; }
+    int nav_drop_y() const { return nav_drop_y_; }
+    int item_drop_index() const { return item_drag_over_sidebar_ ? item_drop_index_ : -1; }
+    int item_drop_y() const { return item_drag_over_sidebar_ ? item_drop_y_ : -1; }
+    const std::wstring& nav_drag_path() const { return nav_drag_path_; }
+    // Content view metadata strings (shared by paint and tests): left secondary line + right size.
+    void content_metadata(const core::FileEntry& entry, std::wstring& left, std::wstring& right) const;
+    int columns_dialog_focus() const { return columns_dialog_focus_; }
+    bool columns_dialog_focus_visible() const { return columns_dialog_focus_visible_; }
     // External shell drop (WM_DROPFILES): pins paths only when dropped over the nav sidebar.
     bool drop_external_paths_at(const std::vector<std::wstring>& paths, int x, int y);
     // True while a mouse press owns capture (rubber band, caption button press, nav resize, drag).
@@ -667,7 +693,8 @@ public:
     {
         return marquee_active_ || nav_resize_active_ || pane_resize_active_ || column_resize_active_ ||
                hscroll_drag_active_ || scroll_drag_active_ || header_press_active_ ||
-               item_drag_pending_ || item_drag_active_ || pressed_.kind != Hit::Kind::None;
+               item_drag_pending_ || item_drag_active_ || nav_drag_pending_ || nav_drag_active_ ||
+               columns_dialog_pressed_.kind != Hit::Kind::None || pressed_.kind != Hit::Kind::None;
     }
     bool nav_resizing() const { return nav_resize_active_; }
     int nav_width() const { return nav_width_; }
@@ -818,7 +845,7 @@ private:
     bool item_checkbox_contains(const RECT& abs_item, int x, int y) const;
     void cmd_toggle_select_all();
     bool draw_shell_folder_icon(Canvas& c, const std::wstring& path, const std::wstring& name, int x, int y,
-                                int px, bool is_drive);
+                                int px, bool is_drive, bool is_dir = true, bool is_image = false);
     void ensure_visible(int arrangement_item);
     void select_arrangement_item(int index, bool ctrl, bool shift);
     void move_selection(int dx, int dy, bool extend);
@@ -895,7 +922,17 @@ private:
     void toggle_item_check_boxes();
     void add_pinned_path(const std::wstring& path);
     void unpin_path(const std::wstring& path);
+    int known_folder_kind_for_path(const std::wstring& path) const;
+    bool quick_path_available(const std::wstring& path, const std::wstring& onedrive) const;
+    bool sanitize_quick_model();
+    int quick_drop_index_for_y(int y, const std::wstring& exclude_path, int* out_line_y) const;
     void cancel_item_drag();
+    void cancel_nav_drag();
+    void update_nav_drag_drop(int x, int y);
+    void update_item_drag_drop(int x, int y);
+    void columns_dialog_move_focus(int delta);
+    void columns_dialog_toggle_focus();
+    void columns_dialog_activate_focus();
     bool paste_text_field(std::wstring& target, bool& replace_flag);
     std::wstring* active_edit_text_ptr();
     bool* active_edit_replace_ptr();
@@ -936,7 +973,9 @@ private:
 
     std::vector<TabState> tabs_;
     int active_ = 0;
-    std::vector<std::wstring> pinned_;
+    std::vector<std::wstring> pinned_;          // visible Quick access order (defaults + pins)
+    std::vector<int> removed_defaults_;         // hidden default KnownFolder kinds
+    int nav_scroll_ = 0;                        // physical px vertical scroll of nav rows
     std::vector<core::DriveInfo> drives_;
     bool this_pc_expanded_ = true;
     bool show_hidden_ = false;
@@ -1062,7 +1101,18 @@ private:
     int item_drag_item_ = -1;
     bool item_drag_deferred_collapse_ = false;
     std::vector<std::wstring> item_drag_paths_;
+    int item_drop_index_ = -1;
+    int item_drop_y_ = -1;
+    bool nav_drag_pending_ = false;  // press on a Quick access row, threshold not reached yet
+    bool nav_drag_active_ = false;   // dragging a Quick access row to reorder
+    std::wstring nav_drag_path_;
+    POINT nav_drag_start_{};
+    int nav_drop_index_ = -1;
+    int nav_drop_y_ = -1;
     std::wstring nav_context_path_;
+    bool nav_context_is_quick_ = false;
+    bool nav_context_is_file_ = false;
+    bool nav_context_is_default_ = false;
     POINT context_anchor_{};  // client point where the open context menu was requested
 
     // Details-view columns: one ordered persisted list { id, width_logical, visible }.
@@ -1092,6 +1142,9 @@ private:
     core::ColumnId column_menu_target_ = core::ColumnId::Name;
     bool columns_dialog_active_ = false;
     std::vector<char> columns_pending_;
+    int columns_dialog_focus_ = -1;
+    bool columns_dialog_focus_visible_ = false;
+    Hit columns_dialog_pressed_{};
     // Real shell IContextMenu snapshot for the open context menu (fallback built-in items
     // when enumeration fails / DEV / FakePlatform default).
     bool shell_menu_active_ = false;

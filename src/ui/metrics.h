@@ -167,6 +167,9 @@ constexpr int kTileTextX = 57;
 constexpr int kTileIconXCompact = 6;     // 198 + 15 + 6 = 219
 constexpr int kTileTextXCompact = 56;    // 198 + 15 + 56 = 269
 constexpr int kTileContentH = 64;
+constexpr int kContentRowH = 64;          // Windows 11 Content view row height
+constexpr int kContentIcon = 48;          // Content view thumbnail/icon size
+constexpr int kContentSeparatorInset = 12;
 constexpr int kThisPcHeaderH = 28;
 constexpr int kCardW = 250;
 constexpr int kCardH = 52;

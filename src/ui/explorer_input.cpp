@@ -40,6 +40,13 @@ RECT ExplorerApp::rename_edit_rect() const
     RECT abs{ static_cast<int>(vp.left + v->rect.left), static_cast<int>(vp.top + v->rect.top) - t.scroll_y,
               static_cast<int>(vp.left + v->rect.right), static_cast<int>(vp.top + v->rect.bottom) - t.scroll_y };
     const bool this_pc = core::is_this_pc(t.path);
+    if (t.view == core::ViewMode::Content) {
+        const int shift = item_check_boxes_ ? S(kItemCheckboxShift) : 0;
+        const int l = abs.left + S(kContentSeparatorInset) + S(kContentIcon) + S(12) + shift;
+        const int r = std::max(l + S(80), static_cast<int>(abs.right) - S(12));
+        const int top = abs.top + S(6);
+        return RECT{ l, top, r, top + S(26) };
+    }
     if (this_pc || t.view == core::ViewMode::Details || t.view == core::ViewMode::List) {
         const int l = abs.left + S(30);
         const int r = std::min(static_cast<int>(abs.right) - S(6), l + S(340));
@@ -118,6 +125,9 @@ Hit ExplorerApp::hit_test(int x, int y) const
         if (folder_options_tab_ == 0 && rect_has_area(layout_.fo_import_pins) &&
             pt_in(layout_.fo_import_pins, x, y))
             return Hit{ Hit::Kind::FolderOptionsImportPins, -1 };
+        if (folder_options_tab_ == 0 && rect_has_area(layout_.fo_restore_quick) &&
+            pt_in(layout_.fo_restore_quick, x, y))
+            return Hit{ Hit::Kind::FolderOptionsRestoreQuick, -1 };
         if (pt_in(layout_.fo_restore, x, y))
             return Hit{ Hit::Kind::FolderOptionsRestore, -1 };
         if (pt_in(layout_.fo_ok, x, y))
@@ -390,6 +400,15 @@ void ExplorerApp::mouse_capture_lost()
         cancel_item_drag();
         return;
     }
+    if (nav_drag_pending_ || nav_drag_active_) {
+        cancel_nav_drag();
+        return;
+    }
+    if (columns_dialog_pressed_.kind != Hit::Kind::None) {
+        columns_dialog_pressed_ = Hit{};
+        invalidate();
+        return;
+    }
     if (marquee_active_) {
         cancel_marquee();
         return;
@@ -445,9 +464,84 @@ void ExplorerApp::update_marquee_selection()
     }
 }
 
+void ExplorerApp::cancel_nav_drag()
+{
+    nav_drag_pending_ = false;
+    nav_drag_active_ = false;
+    nav_drag_path_.clear();
+    nav_drop_index_ = -1;
+    nav_drop_y_ = -1;
+    hover_ = Hit{};
+    invalidate();
+}
+
+void ExplorerApp::update_nav_drag_drop(int x, int y)
+{
+    if (!nav_drag_active_ || !show_nav_pane_ || picker_mode_ != 0) {
+        nav_drop_index_ = -1;
+        nav_drop_y_ = -1;
+        return;
+    }
+    const RECT nav = layout_.nav_pane;
+    // Auto-scroll near the pane edges while dragging a Quick access row.
+    const int edge = S(28);
+    if (layout_.nav_scroll_max > 0) {
+        const int step = S(24);
+        int delta = 0;
+        if (y < nav.top + edge)
+            delta = -step;
+        else if (y > nav.bottom - edge)
+            delta = step;
+        if (delta != 0) {
+            const int before = nav_scroll_;
+            nav_scroll_ = std::clamp(nav_scroll_ + delta, 0, layout_.nav_scroll_max);
+            if (nav_scroll_ != before) {
+                relayout();
+                invalidate();
+            }
+        }
+    }
+    if (x < nav.left || x >= nav.right + S(24) || y < nav.top - S(16) || y >= nav.bottom + S(16)) {
+        nav_drop_index_ = -1;
+        nav_drop_y_ = -1;
+        return;
+    }
+    int line_y = -1;
+    nav_drop_index_ = quick_drop_index_for_y(y, nav_drag_path_, &line_y);
+    nav_drop_y_ = line_y;
+}
+
+void ExplorerApp::update_item_drag_drop(int x, int y)
+{
+    (void)x;
+    if (!item_drag_active_ || !item_drag_over_sidebar_ || picker_mode_ != 0) {
+        item_drop_index_ = -1;
+        item_drop_y_ = -1;
+        return;
+    }
+    int line_y = -1;
+    item_drop_index_ = quick_drop_index_for_y(y, std::wstring(), &line_y);
+    item_drop_y_ = line_y;
+}
+
 void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_wheel)
 {
     mouse_ = { x, y };
+    if (nav_drag_pending_ || nav_drag_active_) {
+        if (nav_drag_pending_ && !from_wheel) {
+            if (std::abs(x - nav_drag_start_.x) >= S(4) || std::abs(y - nav_drag_start_.y) >= S(4)) {
+                nav_drag_pending_ = false;
+                nav_drag_active_ = true;
+                pressed_ = Hit{};
+                hover_ = Hit{};
+            }
+        }
+        if (nav_drag_active_) {
+            update_nav_drag_drop(x, y);
+            invalidate();
+            return;
+        }
+    }
     if (item_drag_pending_ || item_drag_active_) {
         item_drag_pos_ = { x, y };
         if (item_drag_pending_ && !from_wheel) {
@@ -485,6 +579,7 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
                               pt_in(layout_.nav_pane, x, y);
             if (over != item_drag_over_sidebar_)
                 item_drag_over_sidebar_ = over;
+            update_item_drag_drop(x, y);
             hover_ = Hit{};
             if (!tabs_.empty())
                 tab().hover_item = -1;
@@ -761,19 +856,19 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
     }
     if (columns_dialog_active_) {
         const Hit h = hit_test(x, y);
-        if (h.kind == Hit::Kind::ColumnDialogRow) {
-            const int extra_first = static_cast<int>(core::ColumnId::FolderPath);
-            const int raw = extra_first + h.index;
-            if (raw >= 0 && raw < static_cast<int>(core::ColumnId::Count) &&
-                raw < static_cast<int>(columns_pending_.size())) {
-                columns_pending_[static_cast<size_t>(raw)] = columns_pending_[static_cast<size_t>(raw)] ? 0 : 1;
-                invalidate();
-            }
-        } else if (h.kind == Hit::Kind::ColumnDialogOk) {
-            apply_columns_dialog();
-        } else if (h.kind == Hit::Kind::ColumnDialogCancel) {
-            close_columns_dialog();
-        }
+        const int rows = static_cast<int>(core::extra_column_order().size());
+        columns_dialog_focus_visible_ = false;
+        if (h.kind == Hit::Kind::ColumnDialogRow)
+            columns_dialog_focus_ = h.index;
+        else if (h.kind == Hit::Kind::ColumnDialogOk)
+            columns_dialog_focus_ = rows;
+        else if (h.kind == Hit::Kind::ColumnDialogCancel)
+            columns_dialog_focus_ = rows + 1;
+        else
+            columns_dialog_focus_ = -1;
+        columns_dialog_pressed_ = (!right) ? h : Hit{};
+        hover_ = h;
+        invalidate();
         return;
     }
     if (picker_mode_ != 0 && picker_overwrite_active_) {
@@ -970,7 +1065,16 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             const NavRow row = layout_.nav_rows[static_cast<size_t>(h.index)];
             if (row.kind == NavRow::Kind::Quick && !row.path.empty()) {
                 nav_context_path_ = row.path;
+                nav_context_is_quick_ = true;
+                nav_context_is_file_ = row.is_file;
+                nav_context_is_default_ = row.folder_kind >= 0;
                 open_menu(MenuKind::NavContext, POINT{ x, y }, true);
+            } else {
+                nav_context_path_.clear();
+                nav_context_is_quick_ = false;
+                nav_context_is_file_ = false;
+                nav_context_is_default_ = false;
+                open_menu(MenuKind::NavRestoreContext, POINT{ x, y }, true);
             }
             return;
         }
@@ -996,6 +1100,15 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
                 }
             }
             open_header_column_menu(best, POINT{ x, y });
+            return;
+        }
+        if (h.kind == Hit::Kind::None && picker_mode_ == 0 && show_nav_pane_ &&
+            pt_in(layout_.nav_pane, x, y)) {
+            nav_context_path_.clear();
+            nav_context_is_quick_ = false;
+            nav_context_is_file_ = false;
+            nav_context_is_default_ = false;
+            open_menu(MenuKind::NavRestoreContext, POINT{ x, y }, true);
             return;
         }
         if (h.kind == Hit::Kind::Item && h.index >= 0) {
@@ -1242,8 +1355,26 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             item_drag_item_ = h.index;
             item_drag_deferred_collapse_ = deferred_collapse;
             item_drag_paths_.clear();
+            item_drop_index_ = -1;
+            item_drop_y_ = -1;
         }
         return;
+    }
+    if (!right && h.kind == Hit::Kind::NavRow && h.index >= 0 &&
+        static_cast<size_t>(h.index) < layout_.nav_rows.size()) {
+        const NavRow& row = layout_.nav_rows[static_cast<size_t>(h.index)];
+        if (row.kind == NavRow::Kind::Quick && picker_mode_ == 0) {
+            pressed_ = h;
+            hover_ = h;
+            nav_drag_pending_ = true;
+            nav_drag_active_ = false;
+            nav_drag_path_ = row.path;
+            nav_drag_start_ = { x, y };
+            nav_drop_index_ = -1;
+            nav_drop_y_ = -1;
+            invalidate();
+            return;
+        }
     }
     if (h.kind != Hit::Kind::None) {
         // Toolbar, tabs, tab close, nav rows, crumbs, status/preview buttons: pressed state
@@ -1256,12 +1387,47 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
 
 void ExplorerApp::mouse_up(int x, int y, bool right)
 {
+    if (!right && (nav_drag_pending_ || nav_drag_active_)) {
+        if (nav_drag_active_) {
+            const std::wstring dragged = nav_drag_path_;
+            const int drop = nav_drop_index_;
+            nav_drag_pending_ = false;
+            nav_drag_active_ = false;
+            nav_drag_path_.clear();
+            nav_drop_index_ = -1;
+            nav_drop_y_ = -1;
+            int from = -1;
+            for (size_t i = 0; i < pinned_.size(); ++i) {
+                if (core::iequals(pinned_[i], dragged)) {
+                    from = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (from >= 0 && drop >= 0) {
+                const int others = static_cast<int>(pinned_.size()) - 1;
+                const int slot = std::clamp(drop, 0, std::max(0, others));
+                if (slot != from) {
+                    const std::wstring moved = pinned_[static_cast<size_t>(from)];
+                    pinned_.erase(pinned_.begin() + from);
+                    pinned_.insert(pinned_.begin() + slot, moved);
+                    platform_.save_settings(current_settings());
+                }
+            }
+            relayout();
+            hover_ = hit_test(x, y);
+            invalidate();
+            return;
+        }
+        nav_drag_pending_ = false;
+        nav_drag_path_.clear();
+    }
     if (!right && (item_drag_pending_ || item_drag_active_)) {
         const bool was_active = item_drag_active_;
         const bool over = was_active && !tabs_.empty() && show_nav_pane_ && picker_mode_ == 0 &&
                           pt_in(layout_.nav_pane, x, y);
         const int dragged_item = item_drag_item_;
         const bool deferred_collapse = item_drag_deferred_collapse_;
+        const int drop_slot = item_drop_index_;
         std::vector<std::wstring> paths = item_drag_paths_;
         item_drag_pending_ = false;
         item_drag_active_ = false;
@@ -1269,8 +1435,10 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
         item_drag_item_ = -1;
         item_drag_deferred_collapse_ = false;
         item_drag_paths_.clear();
+        item_drop_index_ = -1;
+        item_drop_y_ = -1;
         if (was_active && over && !paths.empty())
-            pin_paths(paths);
+            pin_paths(paths, drop_slot);
         else if (!was_active && deferred_collapse && dragged_item >= 0)
             select_arrangement_item(dragged_item, false, false);
         hover_ = hit_test(x, y);
@@ -1313,7 +1481,30 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
         invalidate();
         return;
     }
-    if (settings_active_ || columns_dialog_active_ || folder_options_active_)
+    if (columns_dialog_active_) {
+        const Hit p = columns_dialog_pressed_;
+        columns_dialog_pressed_ = Hit{};
+        if (!right && p.kind != Hit::Kind::None && columns_dialog_active_ &&
+            same_hit(hit_test(x, y), p)) {
+            if (p.kind == Hit::Kind::ColumnDialogRow) {
+                const std::vector<core::ColumnId> ids = core::extra_column_order();
+                if (p.index >= 0 && static_cast<size_t>(p.index) < ids.size()) {
+                    const int raw = static_cast<int>(ids[static_cast<size_t>(p.index)]);
+                    if (raw >= 0 && raw < static_cast<int>(columns_pending_.size()))
+                        columns_pending_[static_cast<size_t>(raw)] =
+                            columns_pending_[static_cast<size_t>(raw)] ? 0 : 1;
+                }
+            } else if (p.kind == Hit::Kind::ColumnDialogOk) {
+                apply_columns_dialog();
+            } else if (p.kind == Hit::Kind::ColumnDialogCancel) {
+                close_columns_dialog();
+            }
+        }
+        hover_ = hit_test(x, y);
+        invalidate();
+        return;
+    }
+    if (settings_active_ || folder_options_active_)
         return;
     if (scroll_drag_active_ && !right) {
         scroll_drag_active_ = false;
@@ -1415,6 +1606,17 @@ void ExplorerApp::mouse_wheel(int delta, bool horizontal)
         }
         return;
     }
+    if (show_nav_pane_ && picker_mode_ == 0 && layout_.nav_scroll_max > 0 &&
+        pt_in(layout_.nav_pane, mouse_.x, mouse_.y)) {
+        const int before = nav_scroll_;
+        nav_scroll_ = std::clamp(nav_scroll_ + (delta < 0 ? S(48) : -S(48)), 0, layout_.nav_scroll_max);
+        if (nav_scroll_ != before) {
+            relayout();
+            refresh_hover_after_scroll();
+            invalidate();
+        }
+        return;
+    }
     if (!menus_.empty()) {
         Menu& m = menus_.back();
         if (m.scrollable) {
@@ -1457,6 +1659,11 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
     if (item_drag_pending_ || item_drag_active_) {
         if (vk == VK_ESCAPE)
             cancel_item_drag();
+        return true;
+    }
+    if (nav_drag_pending_ || nav_drag_active_) {
+        if (vk == VK_ESCAPE)
+            cancel_nav_drag();
         return true;
     }
     if (picker_mode_ != 0 && picker_overwrite_active_) {
@@ -1503,10 +1710,25 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         return true;
     }
     if (columns_dialog_active_) {
-        if (vk == VK_ESCAPE)
+        if (vk == VK_ESCAPE) {
             close_columns_dialog();
-        else if (vk == VK_RETURN || vk == VK_SPACE)
-            apply_columns_dialog();
+        } else if (vk == VK_TAB) {
+            columns_dialog_move_focus(shift ? -1 : 1);
+        } else if (vk == VK_LEFT || vk == VK_UP) {
+            columns_dialog_move_focus(-1);
+        } else if (vk == VK_RIGHT || vk == VK_DOWN) {
+            columns_dialog_move_focus(1);
+        } else if (vk == VK_SPACE) {
+            if (columns_dialog_focus_visible_ && columns_dialog_focus_ >= 0)
+                columns_dialog_activate_focus();
+            else
+                columns_dialog_move_focus(1);
+        } else if (vk == VK_RETURN) {
+            if (columns_dialog_focus_visible_ && columns_dialog_focus_ >= 0)
+                columns_dialog_activate_focus();
+            else
+                apply_columns_dialog();
+        }
         return true;
     }
     if (settings_active_) {
@@ -2024,6 +2246,18 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
             const NavRow row = layout_.nav_rows[static_cast<size_t>(h.index)];
             switch (row.kind) {
             case NavRow::Kind::Quick:
+                search_focus_ = false;
+                cancel_rename();
+                if (row.is_file) {
+                    const core::OpResult r = platform_.open_path(row.path);
+                    if (!r.ok) {
+                        report_operation_error(L"Unable to open item",
+                                               r.error.empty() ? L"Windows could not open this item." : r.error);
+                    }
+                } else {
+                    open_folder_target(row.path);
+                }
+                break;
             case NavRow::Kind::Home:
             case NavRow::Kind::Drive:
             case NavRow::Kind::OneDrive:

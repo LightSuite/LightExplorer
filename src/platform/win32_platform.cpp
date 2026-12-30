@@ -453,6 +453,8 @@ bool decode_thumbnail_wic(const std::wstring& path, int px, core::CancelToken* c
             break;
         result.w = static_cast<int>(tw);
         result.h = static_cast<int>(th);
+        result.image_w = static_cast<int>(src_w);
+        result.image_h = static_cast<int>(src_h);
         result.bgra.resize(static_cast<size_t>(tw) * static_cast<size_t>(th));
         memcpy(result.bgra.data(), bytes.data(), size);
         result.ok = true;
@@ -460,6 +462,37 @@ bool decode_thumbnail_wic(const std::wstring& path, int px, core::CancelToken* c
     } while (false);
     release_com(converter);
     release_com(scaler);
+    release_com(frame);
+    release_com(decoder);
+    release_com(factory);
+    return ok;
+}
+
+bool query_image_dimensions_wic(const std::wstring& path, int& w, int& h)
+{
+    w = h = 0;
+    IWICImagingFactory* factory = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    bool ok = false;
+    do {
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_IWICImagingFactory, reinterpret_cast<void**>(&factory))) ||
+            !factory)
+            break;
+        if (FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                      WICDecodeMetadataCacheOnDemand, &decoder)) ||
+            !decoder)
+            break;
+        if (FAILED(decoder->GetFrame(0, &frame)) || !frame)
+            break;
+        UINT sw = 0, sh = 0;
+        if (SUCCEEDED(frame->GetSize(&sw, &sh)) && sw > 0 && sh > 0) {
+            w = static_cast<int>(sw);
+            h = static_cast<int>(sh);
+            ok = true;
+        }
+    } while (false);
     release_com(frame);
     release_com(decoder);
     release_com(factory);
@@ -487,6 +520,8 @@ bool decode_thumbnail(const std::wstring& path, int px, core::CancelToken* cance
             result.bgra = std::move(shell_thumb.bgra);
             result.ok = true;
             ok = true;
+            if (core::is_image_file(core::file_name(path)))
+                query_image_dimensions_wic(path, result.image_w, result.image_h);
         } else if (core::is_image_file(core::file_name(path))) {
             ok = decode_thumbnail_wic(path, px, cancel, result);
         }

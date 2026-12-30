@@ -111,7 +111,7 @@ void ExplorerApp::draw_field(Canvas& c, const RECT& r, bool focused)
 }
 
 bool ExplorerApp::draw_shell_folder_icon(Canvas& c, const std::wstring& path, const std::wstring& name, int x, int y,
-                                         int px, bool is_drive)
+                                         int px, bool is_drive, bool is_dir, bool is_image)
 {
     if (!icons_ || px <= 0 || path.empty() || core::is_this_pc(path))
         return false;
@@ -120,8 +120,9 @@ bool ExplorerApp::draw_shell_folder_icon(Canvas& c, const std::wstring& path, co
     e.name = name.empty() ? core::file_name(path) : name;
     if (e.name.empty())
         e.name = path;
-    e.is_dir = true;
+    e.is_dir = is_dir;
     e.is_drive = is_drive;
+    e.is_image = is_image;
     if (const core::IconImage* img = icons_->file_icon(e, px)) {
         if (img->w == px && img->h == px && !img->bgra.empty()) {
             c.blend_premul(x, y, img->w, img->h, img->bgra.data(), img->w * 4);
@@ -181,7 +182,8 @@ void ExplorerApp::draw_thumb_or_icon(Canvas& c, const core::FileEntry& e, const 
     allow_thumb = allow_thumb && !always_show_icons_;
     const bool dir_preview = allow_thumb && e.is_dir && icon_px >= S(32);
     const bool file_thumb =
-        allow_thumb && !e.is_dir && (e.is_image || core::is_audio_file(e.name));
+        allow_thumb && !e.is_dir &&
+        (e.is_image || core::is_video_file(e.name) || core::is_audio_file(e.name));
     if (dir_preview || file_thumb) {
         const std::wstring key = core::thumb_cache_key(e.path, e.mtime, icon_px);
         if (const core::ThumbResult* th = thumb_for(e, icon_px)) {
@@ -952,6 +954,7 @@ void ExplorerApp::paint_nav_pane(Canvas& c)
         c.fill_rect(S(6), layout_.nav_sep_y, pane_r - S(6), layout_.nav_sep_y + std::max(1, S(1)),
                     theme_.nav_section_sep);
     }
+    c.set_clip(layout_.nav_pane.left, layout_.nav_pane.top, layout_.nav_pane.right, layout_.nav_pane.bottom);
     for (size_t i = 0; i < layout_.nav_rows.size(); ++i) {
         const NavRow& row = layout_.nav_rows[i];
         const int cy = (row.rect.top + row.rect.bottom) / 2;
@@ -981,8 +984,19 @@ void ExplorerApp::paint_nav_pane(Canvas& c)
         // draws while the shell icon is pending or when the shell lookup fails/harness fake.
         switch (row.kind) {
         case NavRow::Kind::Quick:
-            if (!draw_shell_folder_icon(c, row.icon_path, row.label, base_icon_x, iy, isz, false))
+            if (row.is_file) {
+                if (!draw_shell_folder_icon(c, row.icon_path, row.label, base_icon_x, iy, isz, false, false,
+                                            core::is_image_file(row.label))) {
+                    core::FileEntry fe;
+                    fe.name = row.label;
+                    fe.path = row.path;
+                    fe.is_dir = false;
+                    fe.is_image = core::is_image_file(row.label);
+                    draw_file_icon_fallback(c, fe, base_icon_x, iy, isz, &fonts_);
+                }
+            } else if (!draw_shell_folder_icon(c, row.icon_path, row.label, base_icon_x, iy, isz, false)) {
                 draw_quick_access_icon(c, row.folder_kind, base_icon_x, iy, isz);
+            }
             if (!compact && picker_mode_ == 0) {
                 text_r = pane_r - S(28);
                 draw_icon(c, IconId::PinIcon, pane_r - S(26), cy - S(5), S(11), theme_.nav_pin, theme_.nav_pin,
@@ -1027,6 +1041,18 @@ void ExplorerApp::paint_nav_pane(Canvas& c)
         if (text_r > text_x)
             c.text(fonts_.nav, row.label, RECT{ text_x, row.rect.top, text_r, row.rect.bottom },
                    DT_LEFT | DT_END_ELLIPSIS, theme_.nav_text);
+    }
+    c.clear_clip();
+    // Drop insertion indicator: sidebar reorder or content -> sidebar pin drop.
+    const int drop_y = nav_drag_active_ ? nav_drop_y_ : (item_drag_over_sidebar_ ? item_drop_y_ : -1);
+    const bool show_drop = picker_mode_ == 0 && drop_y >= 0 &&
+                           (nav_drag_active_ ? nav_drop_index_ >= 0 : item_drop_index_ >= 0);
+    if (show_drop) {
+        const int thick = std::max(1, S(2));
+        const int lx = S(8);
+        const int rx = std::max(lx + S(20), pane_r - S(8));
+        c.round_fill(lx, drop_y - thick / 2, rx, drop_y - thick / 2 + thick, thick / 2, theme_.accent);
+        c.fill_circle(lx, drop_y, std::max(1, S(3)), theme_.accent);
     }
 }
 
@@ -1260,24 +1286,45 @@ void ExplorerApp::paint_tile_item(Canvas& c, const TabState& t, const Visual& v,
         return;
     }
 
-    // Content view (not captured in the reference; keeps the 48 px icon + 2-line layout).
+    // Windows 11 Content view: full-width single-column row, 48 px thumbnail/icon at left,
+    // bold name line, secondary metadata line (Type/Dimensions or Date modified), right-aligned
+    // Size, thin row separator.
     const RECT sel{ r.left, r.top + S(1), r.right, r.bottom - S(1) };
-    draw_selection(c, theme_, sel, selected, hovered, multi, inactive, focus_hidden, S(3));
-    const int isz = S(48);
-    const int ix = r.left + S(10);
+    draw_selection(c, theme_, sel, selected, hovered, multi, inactive, focus_hidden, S(4));
+    const int shift = item_check_boxes_ ? S(kItemCheckboxShift) : 0;
+    if (item_check_boxes_)
+        draw_checkbox(c, theme_, fonts_, item_checkbox_rect(r, true), selected);
+    const int isz = S(kContentIcon);
+    const int ix = r.left + S(kContentSeparatorInset) + shift;
     const int iy = r.top + (rect_h(r) - isz) / 2;
     draw_thumb_or_icon(c, entry, RECT{ ix, iy, ix + isz, iy + isz }, isz, true);
     (void)t;
-    const int tx = ix + isz + S(10);
-    const int tr = r.right - S(10);
-    draw_item_title(c, fonts_.item, core::display_name(entry.name, entry.is_dir, show_extensions_),
-                    RECT{ tx, r.top + S(10), tr, r.top + S(30) }, DT_LEFT | DT_END_ELLIPSIS, theme_.item_text,
-                    title_underline);
-    std::wstring sub = entry.type_name;
-    if (!entry.is_dir)
-        sub += L" \u00B7 " + core::format_size(entry.size);
-    c.text(fonts_.sub, sub, RECT{ tx, r.top + S(32), tr, r.top + S(50) }, DT_LEFT | DT_END_ELLIPSIS,
-           theme_.item_sub);
+    const int tx = ix + isz + S(12);
+    const int right_edge = r.right - S(16);
+    std::wstring meta_left;
+    std::wstring meta_right;
+    content_metadata(entry, meta_left, meta_right);
+    int meta_right_x = right_edge;
+    if (!meta_right.empty()) {
+        const int rw = static_cast<int>(text_measure(fonts_.app_caption, meta_right).cx);
+        meta_right_x = std::max(tx + S(40), right_edge - rw);
+        c.text(fonts_.app_caption, meta_right,
+               RECT{ meta_right_x, r.top + S(31), right_edge, r.top + S(49) },
+               DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.item_sub);
+    }
+    const int left_text_r = std::max(tx + S(24), meta_right_x - S(16));
+    draw_item_title(c, fonts_.app_body_strong, core::display_name(entry.name, entry.is_dir, show_extensions_),
+                    RECT{ tx, r.top + S(10), right_edge, r.top + S(30) }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    theme_.item_text, title_underline);
+    if (!meta_left.empty()) {
+        c.text(fonts_.app_caption, meta_left,
+               RECT{ tx, r.top + S(31), left_text_r, r.top + S(49) },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.item_sub);
+    }
+    // Thin horizontal separator between rows (inset from both edges).
+    const int sep_h = std::max(1, S(1));
+    c.fill_rect(r.left + S(kContentSeparatorInset), r.bottom - sep_h, r.right - S(kContentSeparatorInset),
+                r.bottom, theme_.separator);
 }
 
 void ExplorerApp::paint_group_header(Canvas& c, const Visual& v, bool row_based, bool grid_based, bool tiles_based)
@@ -2219,50 +2266,72 @@ void ExplorerApp::paint_columns_dialog(Canvas& c)
     const RECT r = layout_.col_dialog_rect;
     if (rect_empty(r))
         return;
-    c.round_fill(r.left - S(4), r.top, r.right + S(4), r.bottom + S(8), S(11), theme_.menu_shadow_outer);
-    c.round_fill(r.left - S(2), r.top + S(1), r.right + S(2), r.bottom + S(5), S(9), theme_.menu_shadow_inner);
-    c.boxed(r.left, r.top, r.right, r.bottom, S(8), theme_.dialog_bg, theme_.dialog_border);
-    c.text(fonts_.display, L"More columns",
-           RECT{ r.left + S(24), r.top + S(14), r.right - S(24), r.top + S(44) },
+    // Native dialog elevation + 1 px hairline surface (shared language with Folder Options).
+    c.round_fill(r.left - S(4), r.top - S(1), r.right + S(4), r.bottom + S(5), S(kSettingsRadius + 3),
+                 theme_.menu_shadow_far);
+    c.round_fill(r.left - S(2), r.top, r.right + S(2), r.bottom + S(3), S(kSettingsRadius + 2),
+                 theme_.menu_shadow_outer);
+    c.round_fill(r.left - S(1), r.top + S(1), r.right + S(1), r.bottom + S(2), S(kSettingsRadius + 1),
+                 theme_.menu_shadow_inner);
+    c.boxed(r.left, r.top, r.right, r.bottom, S(kSettingsRadius), theme_.dialog_bg, theme_.menu_border);
+
+    const int pad = S(16);
+    c.text(fonts_.app_subtitle, L"More columns",
+           RECT{ r.left + pad, r.top + pad, r.right - pad, r.top + pad + S(kAppSubtitleLine) },
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
-    const int extra_first = static_cast<int>(core::ColumnId::FolderPath);
-    const int count = static_cast<int>(core::ColumnId::Count);
-    for (size_t i = 0; i < layout_.col_dialog_rows.size(); ++i) {
-        const int raw = extra_first + static_cast<int>(i);
-        if (raw >= count)
-            break;
+
+    const std::vector<core::ColumnId> ids = core::extra_column_order();
+    const int focus_w = std::max(1, S(2));
+    auto focus_ring = [&](const RECT& box, int index) {
+        if (!columns_dialog_focus_visible_ || columns_dialog_focus_ != index)
+            return;
+        stroke_rect(c, RECT{ box.left - S(2), box.top - S(2), box.right + S(2), box.bottom + S(2) }, focus_w,
+                    theme_.accent);
+    };
+    const int box_s = S(kOptionCheckboxSize);
+    for (size_t i = 0; i < layout_.col_dialog_rows.size() && i < ids.size(); ++i) {
+        const int raw = static_cast<int>(ids[i]);
         const RECT row = layout_.col_dialog_rows[i];
         const bool hovered = hover_.kind == Hit::Kind::ColumnDialogRow && hover_.index == static_cast<int>(i);
-        if (hovered)
-            c.round_fill(row.left, row.top + S(2), row.right, row.bottom - S(2), S(4), theme_.cmd_hover);
-        const int box_s = S(kOptionCheckboxSize);
-        const RECT box{ row.left + S(10), row.top + (rect_h(row) - box_s) / 2, row.left + S(10) + box_s,
+        const bool pressed = columns_dialog_pressed_.kind == Hit::Kind::ColumnDialogRow &&
+                             columns_dialog_pressed_.index == static_cast<int>(i);
+        if (hovered || pressed)
+            c.round_fill(row.left + S(2), row.top + S(2), row.right - S(2), row.bottom - S(2), S(4),
+                         pressed ? theme_.hover_strong : theme_.cmd_hover);
+        const RECT box{ row.left + S(8), row.top + (rect_h(row) - box_s) / 2, row.left + S(8) + box_s,
                         row.top + (rect_h(row) - box_s) / 2 + box_s };
-        const bool checked = static_cast<size_t>(raw) < columns_pending_.size() &&
+        const bool checked = raw >= 0 && static_cast<size_t>(raw) < columns_pending_.size() &&
                              columns_pending_[static_cast<size_t>(raw)] != 0;
         draw_checkbox(c, theme_, fonts_, box, checked);
-        c.text(fonts_.item, core::column_label(static_cast<core::ColumnId>(raw)),
-               RECT{ box.right + S(10), row.top, row.right - S(8), row.bottom },
-               DT_LEFT | DT_END_ELLIPSIS, theme_.menu_text);
+        c.text(fonts_.app_body, core::column_label(static_cast<core::ColumnId>(raw)),
+               RECT{ box.right + S(12), row.top, row.right - S(8), row.bottom },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
+        focus_ring(RECT{ row.left + S(2), row.top + S(2), row.right - S(2), row.bottom - S(2) },
+                   static_cast<int>(i));
     }
-    auto draw_button = [&](const RECT& b, const wchar_t* label, bool primary, Hit::Kind kind) {
+    const int rows = static_cast<int>(ids.size());
+    auto draw_button = [&](const RECT& b, const wchar_t* label, bool primary, Hit::Kind kind, int focus_index) {
         if (rect_empty(b))
             return;
         const bool hovered = hover_.kind == kind;
+        const bool pressed = columns_dialog_pressed_.kind == kind;
         if (primary) {
-            const COLORREF fill = hovered ? theme_.accent_pressed : theme_.accent;
+            const COLORREF fill = pressed ? blend_color(theme_.accent_pressed, theme_.text, 0.12)
+                                           : (hovered ? theme_.accent_pressed : theme_.accent);
             c.boxed(b.left, b.top, b.right, b.bottom, S(4), fill, fill);
-            c.text(fonts_.body_strong, label, b,
+            c.text(fonts_.app_body_strong, label, b,
                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.on_accent);
         } else {
-            const COLORREF fill = hovered ? theme_.cmd_hover : theme_.dialog_bg;
+            const COLORREF fill = pressed ? theme_.hover_strong
+                                           : (hovered ? theme_.cmd_hover : theme_.dialog_bg);
             c.boxed(b.left, b.top, b.right, b.bottom, S(4), fill, theme_.dialog_border);
-            c.text(fonts_.body_strong, label, b,
+            c.text(fonts_.app_body_strong, label, b,
                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
         }
+        focus_ring(b, focus_index);
     };
-    draw_button(layout_.col_dialog_ok, L"OK", true, Hit::Kind::ColumnDialogOk);
-    draw_button(layout_.col_dialog_cancel, L"Cancel", false, Hit::Kind::ColumnDialogCancel);
+    draw_button(layout_.col_dialog_ok, L"OK", true, Hit::Kind::ColumnDialogOk, rows);
+    draw_button(layout_.col_dialog_cancel, L"Cancel", false, Hit::Kind::ColumnDialogCancel, rows + 1);
 }
 
 void ExplorerApp::paint_folder_options(Canvas& c)
@@ -2420,6 +2489,8 @@ void ExplorerApp::paint_folder_options(Canvas& c)
         draw_group(layout_.fo_group_pins, L"Quick access");
         draw_button(layout_.fo_import_pins, L"Import pinned folders from Explorer", false, true,
                     Hit::Kind::FolderOptionsImportPins);
+        draw_button(layout_.fo_restore_quick, L"Restore Quick access defaults", false, true,
+                    Hit::Kind::FolderOptionsRestoreQuick);
         if (!folder_options_import_status_.empty() && !rect_empty(layout_.fo_group_pins)) {
             const RECT status_r{ layout_.fo_import_pins.right + S(12), layout_.fo_import_pins.top,
                                  layout_.fo_group_pins.right - S(12),

@@ -539,6 +539,23 @@ void test_names_selection_settings()
                   !core::keep_pinned_folder_path(L"C:\\Missing\\Gone", 0xFFFFFFFFu, cloud_roots) &&
                   !core::keep_pinned_folder_path(L"C:\\Other\\file.txt", 0x20u, cloud_roots),
               "pins.keep_cloud_and_existing_folders");
+        // Quick access ordered model + removed-defaults state round-trip through settings.ini.
+        core::Settings qs;
+        qs.pinned = { L"C:\\Users\\Alex\\Videos", L"C:\\Users\\Alex\\Music",
+                      L"C:\\Users\\Alex\\Documents\\Notes.txt" };
+        qs.quick_removed_defaults = { 0, 2, 4 };
+        qs.quick_model = true;
+        const core::Settings qp = core::settings_parse(core::settings_serialize(qs));
+        check(qp.quick_model && qp.pinned.size() == 3 &&
+                  qp.pinned[0] == L"C:\\Users\\Alex\\Videos" &&
+                  qp.pinned[1] == L"C:\\Users\\Alex\\Music" &&
+                  qp.pinned[2] == L"C:\\Users\\Alex\\Documents\\Notes.txt" &&
+                  qp.quick_removed_defaults == qs.quick_removed_defaults,
+              "pins.quick_order_removed_roundtrip");
+        const core::Settings legacy_no_key = core::settings_parse(L"pin0=C:\\A\npin1=C:\\B\n");
+        check(!legacy_no_key.quick_model && legacy_no_key.pinned.size() == 2 &&
+                  legacy_no_key.quick_removed_defaults.empty(),
+              "pins.legacy_settings_detected");
     }
     {
         // Launch decision: taskbar middle-click executes the pinned shortcut (--new-window), a
@@ -744,6 +761,64 @@ void test_names_selection_settings()
             return c.id == static_cast<int>(core::ColumnId::FolderSize) && c.visible && c.width == 145;
         });
         check(fs_rt && fs_vis, "folder_size.persist");
+        // Canonical grouped column order: Folder size right after Size; More columns lists it
+        // first; legacy settings with Folder size stuck at the end migrate after Size.
+        auto col_index = [](const std::vector<core::ColumnPref>& cols, core::ColumnId id) {
+            for (size_t i = 0; i < cols.size(); ++i)
+                if (cols[i].id == static_cast<int>(id))
+                    return static_cast<int>(i);
+            return -1;
+        };
+        const auto defs2 = core::default_column_prefs();
+        const int i_size = col_index(defs2, core::ColumnId::Size);
+        const int i_fs = col_index(defs2, core::ColumnId::FolderSize);
+        bool defaults_ok = i_fs == i_size + 1 &&
+                           defs2[static_cast<size_t>(i_fs + 1)].id ==
+                               static_cast<int>(core::ColumnId::DateCreated) &&
+                           defs2[0].id == static_cast<int>(core::ColumnId::Name) &&
+                           !defs2[static_cast<size_t>(i_fs)].visible;
+        const auto extra = core::extra_column_order();
+        defaults_ok = defaults_ok && extra.size() == 4 && extra[0] == core::ColumnId::FolderSize &&
+                      extra[1] == core::ColumnId::FolderPath &&
+                      extra[2] == core::ColumnId::FileExtension &&
+                      extra[3] == core::ColumnId::Attributes;
+        check(defaults_ok, "folder_size.canonical_defaults_order");
+        core::Settings legacy_cols;
+        legacy_cols.columns.clear();
+        for (int id = 0; id < static_cast<int>(core::ColumnId::Count); ++id) {
+            core::ColumnPref p;
+            p.id = id;
+            p.width = core::column_default_width(static_cast<core::ColumnId>(id));
+            p.visible = id == 3 || id == 12;
+            legacy_cols.columns.push_back(p);
+        }
+        core::settings_clamp(legacy_cols);
+        const int mig_size = col_index(legacy_cols.columns, core::ColumnId::Size);
+        const int mig_fs = col_index(legacy_cols.columns, core::ColumnId::FolderSize);
+        check(mig_fs == mig_size + 1 && mig_fs >= 0 &&
+                  legacy_cols.columns[static_cast<size_t>(mig_fs)].visible,
+              "folder_size.legacy_migration");
+        // A user-customized order that is not the legacy default is preserved.
+        core::Settings custom_cols;
+        custom_cols.columns = defs2;
+        std::swap(custom_cols.columns[0], custom_cols.columns[1]);
+        custom_cols.columns.erase(
+            std::remove_if(custom_cols.columns.begin(), custom_cols.columns.end(),
+                           [](const core::ColumnPref& x) {
+                               return x.id == static_cast<int>(core::ColumnId::FolderSize);
+                           }),
+            custom_cols.columns.end());
+        core::ColumnPref fpref;
+        fpref.id = static_cast<int>(core::ColumnId::FolderSize);
+        fpref.width = 120;
+        fpref.visible = false;
+        custom_cols.columns.push_back(fpref);
+        const std::vector<core::ColumnPref> before_custom = custom_cols.columns;
+        core::settings_clamp(custom_cols);
+        check(custom_cols.columns.size() == before_custom.size() &&
+                  custom_cols.columns[0].id == before_custom[0].id &&
+                  custom_cols.columns.back().id == static_cast<int>(core::ColumnId::FolderSize),
+              "folder_size.custom_order_preserved");
         core::FileEntry a, b, c, file;
         a.name = L"Alpha"; a.is_dir = true;
         b.name = L"Beta"; b.is_dir = true;

@@ -66,6 +66,10 @@ void FakePlatform::put_file(const std::wstring& full_path, uint64_t size, uint64
     e.is_hidden = hidden;
     e.is_image = core::is_image_file(name);
     e.is_text = core::is_text_file(name);
+    if (e.is_image) {
+        e.image_w = 1024;
+        e.image_h = 1024;
+    }
     e.type_name = core::type_name_for(name, false);
     e.size = size;
     e.mtime = mtime;
@@ -366,6 +370,8 @@ core::ThumbResult FakePlatform::make_photo(const std::wstring& name, int px)
     const int h = std::max(1, px * 3 / 4);
     result.w = w;
     result.h = h;
+    result.image_w = 1024;
+    result.image_h = 1024;
     result.bgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
 
     unsigned hash = 2166136261u;

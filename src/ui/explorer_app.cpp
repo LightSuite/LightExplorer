@@ -100,12 +100,18 @@ void ExplorerApp::initialize(bool fresh_window)
     release_shell_context();
 
     pinned_.clear();
-    if (!s.pinned.empty()) {
+    removed_defaults_.clear();
+    nav_scroll_ = 0;
+    if (s.quick_model) {
+        pinned_ = s.pinned;
+        removed_defaults_ = s.quick_removed_defaults;
+    } else if (!s.pinned.empty()) {
         pinned_ = s.pinned;
     } else {
         for (int i = 0; i < static_cast<int>(core::KnownFolder::Count); ++i)
             pinned_.push_back(platform_.known_folder(static_cast<core::KnownFolder>(i)));
     }
+    const bool quick_changed_on_load = sanitize_quick_model();
 
     tabs_.clear();
     auto apply_defaults = [&](TabState& t) {
@@ -149,6 +155,8 @@ void ExplorerApp::initialize(bool fresh_window)
     rename_active_ = false;
     relayout();
     load_tab(active_);
+    if (quick_changed_on_load)
+        platform_.save_settings(current_settings());
     if (!core::is_this_pc(tab().path)) {
         platform_.request_drives([this](std::vector<core::DriveInfo> d) {
             drives_ = std::move(d);
@@ -302,6 +310,8 @@ core::Settings ExplorerApp::current_settings() const
     s.preview_pane_width = preview_width_;
     s.theme_mode = theme_mode_;
     s.pinned = pinned_;
+    s.quick_removed_defaults = removed_defaults_;
+    s.quick_model = true;
     s.active_tab = active_;
     s.columns = columns_;
     if (!tabs_.empty()) {
@@ -346,6 +356,36 @@ void ExplorerApp::shutdown()
     lightlink_last_state_.clear();
 }
 
+void ExplorerApp::content_metadata(const core::FileEntry& entry, std::wstring& left,
+                                   std::wstring& right) const
+{
+    left.clear();
+    right.clear();
+    if (entry.is_dir) {
+        const std::wstring when = entry.mtime ? core::format_filetime(entry.mtime) : std::wstring();
+        left = std::wstring(L"Date modified: ") + (when.empty() ? L"\u2014" : when);
+        return;
+    }
+    left = std::wstring(L"Type: ") +
+           (entry.type_name.empty() ? std::wstring(L"File") : entry.type_name);
+    if (entry.is_image) {
+        int iw = entry.image_w;
+        int ih = entry.image_h;
+        if ((iw <= 0 || ih <= 0) && !entry.path.empty()) {
+            const std::wstring key = core::thumb_cache_key(entry.path, entry.mtime, S(kContentIcon));
+            auto it = thumb_cache_.find(key);
+            if (it != thumb_cache_.end() && it->second.value.ok) {
+                iw = it->second.value.image_w;
+                ih = it->second.value.image_h;
+            }
+        }
+        if (iw > 0 && ih > 0) {
+            left += L"   Dimensions: " + std::to_wstring(iw) + L" x " + std::to_wstring(ih);
+        }
+    }
+    right = L"Size: " + core::format_size(entry.size);
+}
+
 std::wstring ExplorerApp::folder_title() const
 {
     if (tabs_.empty())
@@ -383,6 +423,14 @@ void ExplorerApp::reset_pointer_state()
     item_drag_item_ = -1;
     item_drag_deferred_collapse_ = false;
     item_drag_paths_.clear();
+    item_drop_index_ = -1;
+    item_drop_y_ = -1;
+    nav_drag_pending_ = false;
+    nav_drag_active_ = false;
+    nav_drag_path_.clear();
+    nav_drop_index_ = -1;
+    nav_drop_y_ = -1;
+    columns_dialog_pressed_ = Hit{};
     if (!tabs_.empty()) {
         for (auto& t : tabs_)
             t.hover_item = -1;
@@ -399,6 +447,8 @@ void ExplorerApp::cancel_item_drag()
     item_drag_item_ = -1;
     item_drag_deferred_collapse_ = false;
     item_drag_paths_.clear();
+    item_drop_index_ = -1;
+    item_drop_y_ = -1;
     invalidate();
 }
 
@@ -1172,7 +1222,8 @@ bool ExplorerApp::item_checkbox_contains(const RECT& abs_item, int x, int y) con
     if (!item_check_boxes_ || tabs_.empty())
         return false;
     const TabState& t = tab();
-    const bool row_view = t.view == core::ViewMode::Details || t.view == core::ViewMode::List;
+    const bool row_view = t.view == core::ViewMode::Details || t.view == core::ViewMode::List ||
+                          t.view == core::ViewMode::Content;
     const RECT box = item_checkbox_rect(abs_item, row_view);
     return x >= box.left && x < box.right && y >= box.top && y < box.bottom;
 }
@@ -1263,7 +1314,7 @@ void ExplorerApp::move_selection(int dx, int dy, bool extend)
         const int gap = S(kTileGap);
         cols = std::max(1, (vp_w + gap) / (S(kTileCellW) + gap));
     } else if (t.view == core::ViewMode::Content) {
-        cols = vp_w >= S(620) ? 2 : 1;
+        cols = 1;
     }
 
     int cur = t.anchor >= 0 ? t.anchor : core::first_selected(t.selected);
@@ -2451,17 +2502,118 @@ void ExplorerApp::refresh_shell_context_menu()
     shell_menu_active_ = true;
 }
 
+int ExplorerApp::known_folder_kind_for_path(const std::wstring& path) const
+{
+    if (path.empty())
+        return -1;
+    const std::wstring norm = core::normalize_path_lexical(core::trim(path));
+    for (int i = 0; i < static_cast<int>(core::KnownFolder::Count); ++i) {
+        const std::wstring kf =
+            core::normalize_path_lexical(platform_.known_folder(static_cast<core::KnownFolder>(i)));
+        if (!kf.empty() && core::iequals(kf, norm))
+            return i;
+    }
+    return -1;
+}
+
+bool ExplorerApp::quick_path_available(const std::wstring& path, const std::wstring& onedrive) const
+{
+    if (known_folder_kind_for_path(path) >= 0)
+        return true;
+    if (platform_.dir_exists(path) || platform_.file_exists(path))
+        return true;
+    // Keep cloud/OneDrive placeholders even while not hydrated/offline.
+    return !onedrive.empty() && core::path_under_folder(path, onedrive);
+}
+
+bool ExplorerApp::quick_default_removed(int folder_kind) const
+{
+    return std::find(removed_defaults_.begin(), removed_defaults_.end(), folder_kind) !=
+           removed_defaults_.end();
+}
+
+bool ExplorerApp::sanitize_quick_model()
+{
+    const std::wstring onedrive = platform_.onedrive_folder();
+    const int kinds = static_cast<int>(core::KnownFolder::Count);
+    std::vector<std::wstring> next;
+    bool changed = false;
+    for (const auto& raw : pinned_) {
+        const std::wstring norm = core::normalize_path_lexical(core::trim(raw));
+        if (norm.empty() || core::is_this_pc(norm)) {
+            changed = true;
+            continue;
+        }
+        if (!quick_path_available(norm, onedrive)) {
+            changed = true;
+            continue;
+        }
+        if (std::any_of(next.begin(), next.end(),
+                        [&](const std::wstring& q) { return core::iequals(q, norm); })) {
+            changed = true;
+            continue;
+        }
+        next.push_back(norm);
+        if (norm != raw)
+            changed = true;
+    }
+    if (next.size() > 24) {
+        next.resize(24);
+        changed = true;
+    }
+    pinned_ = std::move(next);
+
+    std::vector<int> removed;
+    for (int k : removed_defaults_) {
+        if (k < 0 || k >= kinds)
+            continue;
+        if (std::find(removed.begin(), removed.end(), k) != removed.end())
+            continue;
+        removed.push_back(k);
+    }
+    std::sort(removed.begin(), removed.end());
+    // Pinned (visible) defaults win over a stale removed entry; defaults that are neither
+    // visible nor listed as removed are remembered as removed (never silently resurrected).
+    for (int k = 0; k < kinds; ++k) {
+        const std::wstring kf =
+            core::normalize_path_lexical(platform_.known_folder(static_cast<core::KnownFolder>(k)));
+        const bool visible =
+            !kf.empty() && std::any_of(pinned_.begin(), pinned_.end(),
+                                       [&](const std::wstring& q) { return core::iequals(q, kf); });
+        if (visible) {
+            removed.erase(std::remove(removed.begin(), removed.end(), k), removed.end());
+        } else if (std::find(removed.begin(), removed.end(), k) == removed.end()) {
+            removed.push_back(k);
+        }
+    }
+    std::sort(removed.begin(), removed.end());
+    if (removed != removed_defaults_)
+        changed = true;
+    removed_defaults_ = std::move(removed);
+    return changed;
+}
+
 void ExplorerApp::add_pinned_path(const std::wstring& path)
 {
     if (path.empty() || core::is_this_pc(path))
         return;
+    const std::wstring norm = core::normalize_path_lexical(core::trim(path));
+    if (norm.empty())
+        return;
     for (const auto& p : pinned_) {
-        if (core::iequals(p, path))
+        if (core::iequals(p, norm))
             return;
     }
-    pinned_.insert(pinned_.begin(), path);
+    const int kind = known_folder_kind_for_path(norm);
+    if (kind >= 0) {
+        removed_defaults_.erase(std::remove(removed_defaults_.begin(), removed_defaults_.end(), kind),
+                                removed_defaults_.end());
+    }
+    // Right-click "Pin to Quick access" appends at the end of the user's Quick access order.
+    pinned_.push_back(norm);
     if (pinned_.size() > 24)
         pinned_.resize(24);
+    platform_.save_settings(current_settings());
     relayout();
     invalidate();
 }
@@ -2470,36 +2622,66 @@ void ExplorerApp::unpin_path(const std::wstring& path)
 {
     if (path.empty())
         return;
+    const std::wstring norm = core::normalize_path_lexical(core::trim(path));
     const size_t before = pinned_.size();
     pinned_.erase(std::remove_if(pinned_.begin(), pinned_.end(),
-                                 [&](const std::wstring& p) { return core::iequals(p, path); }),
+                                 [&](const std::wstring& p) { return core::iequals(p, norm); }),
                   pinned_.end());
     if (pinned_.size() == before)
         return;
+    const int kind = known_folder_kind_for_path(norm);
+    if (kind >= 0 && std::find(removed_defaults_.begin(), removed_defaults_.end(), kind) ==
+                         removed_defaults_.end()) {
+        removed_defaults_.push_back(kind);
+        std::sort(removed_defaults_.begin(), removed_defaults_.end());
+    }
     platform_.save_settings(current_settings());
     relayout();
     invalidate();
     set_notice(L"Unpinned from Quick access.");
 }
 
-int ExplorerApp::pin_paths(const std::vector<std::wstring>& paths)
+int ExplorerApp::restore_quick_access_defaults()
+{
+    const int kinds = static_cast<int>(core::KnownFolder::Count);
+    std::vector<std::wstring> missing;
+    for (int k = 0; k < kinds; ++k) {
+        const std::wstring kf = platform_.known_folder(static_cast<core::KnownFolder>(k));
+        if (kf.empty())
+            continue;
+        const bool present = std::any_of(pinned_.begin(), pinned_.end(),
+                                         [&](const std::wstring& q) { return core::iequals(q, kf); });
+        if (!present)
+            missing.push_back(core::normalize_path_lexical(kf));
+    }
+    if (missing.empty()) {
+        set_notice(L"Quick access defaults are already shown.");
+        return 0;
+    }
+    // Restore in default order (Desktop..Videos) ahead of the default block / pinned items.
+    size_t insert_at = pinned_.size();
+    for (size_t i = 0; i < pinned_.size(); ++i) {
+        if (known_folder_kind_for_path(pinned_[i]) >= 0) {
+            insert_at = i;
+            break;
+        }
+    }
+    for (size_t i = 0; i < missing.size(); ++i)
+        pinned_.insert(pinned_.begin() + static_cast<long long>(insert_at + i), missing[i]);
+    if (pinned_.size() > 24)
+        pinned_.resize(24);
+    // Every default is present again after restoring, so the removed list is empty.
+    removed_defaults_.clear();
+    platform_.save_settings(current_settings());
+    relayout();
+    invalidate();
+    set_notice(L"Restored Quick access defaults.");
+    return static_cast<int>(missing.size());
+}
+
+int ExplorerApp::pin_paths(const std::vector<std::wstring>& paths, int drop_index)
 {
     const std::wstring onedrive = platform_.onedrive_folder();
-    auto is_known = [&](const std::wstring& p) {
-        for (int i = 0; i < static_cast<int>(core::KnownFolder::Count); ++i) {
-            if (core::iequals(platform_.known_folder(static_cast<core::KnownFolder>(i)), p))
-                return true;
-        }
-        return false;
-    };
-    auto available = [&](const std::wstring& p) {
-        if (is_known(p))
-            return true;
-        if (platform_.dir_exists(p) || platform_.file_exists(p))
-            return true;
-        // Keep a cloud pin under the user's OneDrive root even while not hydrated/offline.
-        return !onedrive.empty() && core::path_under_folder(p, onedrive);
-    };
     std::vector<std::wstring> next;
     bool changed = false;
     // Prune pins whose local path disappeared (known folders and cloud roots are preserved).
@@ -2509,7 +2691,7 @@ int ExplorerApp::pin_paths(const std::vector<std::wstring>& paths)
             changed = true;
             continue;
         }
-        if (!available(norm)) {
+        if (!quick_path_available(norm, onedrive)) {
             changed = true;
             continue;
         }
@@ -2534,16 +2716,26 @@ int ExplorerApp::pin_paths(const std::vector<std::wstring>& paths)
             continue;
         added.push_back(std::move(p));
     }
-    // New pins go to the top, keeping the dragged selection order.
-    for (auto it = added.rbegin(); it != added.rend(); ++it) {
-        next.insert(next.begin(), *it);
+    const int added_count = static_cast<int>(added.size());
+    if (!added.empty()) {
+        size_t at = drop_index < 0 ? next.size()
+                                   : static_cast<size_t>(std::clamp(drop_index, 0,
+                                                                    static_cast<int>(next.size())));
+        for (size_t i = 0; i < added.size(); ++i) {
+            next.insert(next.begin() + static_cast<long long>(at + i), added[i]);
+            const int kind = known_folder_kind_for_path(added[i]);
+            if (kind >= 0) {
+                removed_defaults_.erase(
+                    std::remove(removed_defaults_.begin(), removed_defaults_.end(), kind),
+                    removed_defaults_.end());
+            }
+        }
         changed = true;
     }
     if (next.size() > 24) {
         next.resize(24);
         changed = true;
     }
-    const int added_count = static_cast<int>(added.size());
     if (changed) {
         pinned_ = std::move(next);
         platform_.save_settings(current_settings());
@@ -2560,12 +2752,50 @@ int ExplorerApp::pin_paths(const std::vector<std::wstring>& paths)
     return added_count;
 }
 
+int ExplorerApp::quick_drop_index_for_y(int y, const std::wstring& exclude_path, int* out_line_y) const
+{
+    // Visible Quick access rows are the single source for the insertion slot (defaults + pins).
+    std::vector<const NavRow*> rows;
+    for (const auto& row : layout_.nav_rows) {
+        if (row.kind != NavRow::Kind::Quick)
+            continue;
+        if (!exclude_path.empty() && core::iequals(row.path, exclude_path))
+            continue;
+        rows.push_back(&row);
+    }
+    int slot = 0;
+    for (const NavRow* row : rows) {
+        const int mid = (row->rect.top + row->rect.bottom) / 2;
+        if (y >= mid)
+            ++slot;
+    }
+    if (out_line_y) {
+        if (rows.empty()) {
+            int top = layout_.content_top + S(kNavTop);
+            for (const auto& row : layout_.nav_rows) {
+                if (row.kind == NavRow::Kind::Quick) {
+                    top = row.rect.top;
+                    break;
+                }
+            }
+            *out_line_y = top;
+        } else if (slot <= 0) {
+            *out_line_y = rows.front()->rect.top;
+        } else {
+            *out_line_y = rows[static_cast<size_t>(slot - 1)]->rect.bottom;
+        }
+    }
+    return slot;
+}
+
 bool ExplorerApp::drop_external_paths_at(const std::vector<std::wstring>& paths, int x, int y)
 {
     const RECT nav = layout_.nav_pane;
     if (!show_nav_pane_ || x < nav.left || x >= nav.right || y < nav.top || y >= nav.bottom)
         return false;
-    return pin_paths(paths) > 0;
+    int line_y = -1;
+    const int slot = quick_drop_index_for_y(y, std::wstring(), &line_y);
+    return pin_paths(paths, slot) > 0;
 }
 
 int ExplorerApp::import_explorer_pins(std::wstring* status)
@@ -2584,6 +2814,14 @@ int ExplorerApp::import_explorer_pins(std::wstring* status)
     const int added_count = static_cast<int>(added.size());
     if (added_count > 0) {
         pinned_ = merged;
+        for (const auto& p : added) {
+            const int kind = known_folder_kind_for_path(p);
+            if (kind >= 0) {
+                removed_defaults_.erase(
+                    std::remove(removed_defaults_.begin(), removed_defaults_.end(), kind),
+                    removed_defaults_.end());
+            }
+        }
         platform_.save_settings(current_settings());
         relayout();
         invalidate();
@@ -2715,12 +2953,8 @@ void ExplorerApp::cmd_pin_selected()
         return;
     std::wstring path = tab().path;
     const auto entries = selected_entries();
-    if (entries.size() == 1) {
-        if (entries[0]->is_image || entries[0]->is_dir || entries[0]->is_drive)
-            path = entries[0]->path;
-        else
-            path = core::parent_path(entries[0]->path);
-    }
+    if (entries.size() == 1 && !entries[0]->is_drive)
+        path = entries[0]->path;  // pin the selected file or folder itself
     add_pinned_path(path);
     set_notice(L"Pinned to Quick access.");
 }
@@ -3915,7 +4149,16 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         if (is_dir) {
             add(L"Open in new tab", Command::CtxOpenNewTab);
             add(L"Open in new window", Command::CtxOpenNewWindow);
-            add(L"Pin to Quick access", Command::CtxPinFavorite);
+        }
+        if (single && !is_drive) {
+            const bool is_pinned_visible =
+                std::any_of(pinned_.begin(), pinned_.end(), [&](const std::wstring& p) {
+                    return core::iequals(p, e->path);
+                });
+            if (is_pinned_visible)
+                add(L"Unpin from Quick access", Command::CtxUnpinSelectedQuickAccess);
+            else
+                add(L"Pin to Quick access", Command::CtxPinFavorite);
         }
         if (is_exe)
             add(L"Run as administrator", Command::CtxRunAsAdmin, IconId::None, false, false, can_run_elevated);
@@ -3951,7 +4194,16 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         break;
     }
     case MenuKind::NavContext:
-        add(L"Unpin from Quick access", Command::CtxUnpinQuickAccess);
+        if (!nav_context_path_.empty()) {
+            add(L"Open", Command::CtxNavOpen, IconId::None, false, false, true, true);
+            if (!nav_context_is_default_)
+                add(L"Open file location", Command::CtxNavOpenLocation);
+            add_sep();
+            add(L"Unpin from Quick access", Command::CtxUnpinQuickAccess);
+        }
+        break;
+    case MenuKind::NavRestoreContext:
+        add(L"Restore Quick access defaults", Command::CtxRestoreQuickDefaults);
         break;
     case MenuKind::OpenWithSub:
         add(L"Choose another app", Command::CtxOpenWith);
@@ -4098,13 +4350,45 @@ void ExplorerApp::execute_command(Command command, int data)
     case Command::CtxExtractAll: cmd_extract_selected(); break;
     case Command::CmdStatusDetails: cmd_status_details(); break;
     case Command::CmdStatusPreview: toggle_preview_pane(); break;
-    case Command::CtxOpen:
-    case Command::CtxOpenNewTab:
-    case Command::CtxOpenNewWindow:
     case Command::CtxUnpinQuickAccess:
         if (!nav_context_path_.empty())
             unpin_path(nav_context_path_);
         break;
+    case Command::CtxUnpinSelectedQuickAccess: {
+        const auto entries = selected_entries();
+        if (!entries.empty())
+            unpin_path(entries[0]->path);
+        break;
+    }
+    case Command::CtxRestoreQuickDefaults:
+        restore_quick_access_defaults();
+        break;
+    case Command::CtxNavOpen:
+        if (!nav_context_path_.empty()) {
+            if (nav_context_is_file_) {
+                const core::OpResult r = platform_.open_path(nav_context_path_);
+                if (!r.ok) {
+                    report_operation_error(L"Unable to open item",
+                                           r.error.empty() ? L"Windows could not open this item." : r.error);
+                }
+            } else {
+                open_folder_target(nav_context_path_);
+            }
+        }
+        break;
+    case Command::CtxNavOpenLocation:
+        if (!nav_context_path_.empty()) {
+            const std::wstring parent = core::parent_path(nav_context_path_);
+            if (!parent.empty()) {
+                pending_select_.clear();
+                pending_select_.push_back(nav_context_path_);
+                open_folder_target(parent);
+            }
+        }
+        break;
+    case Command::CtxOpen:
+    case Command::CtxOpenNewTab:
+    case Command::CtxOpenNewWindow:
     case Command::CtxPinFavorite:
     case Command::CtxRunAsAdmin:
     case Command::CtxShare:
@@ -4482,6 +4766,8 @@ void ExplorerApp::toggle_column(core::ColumnId id)
 {
     if (id == core::ColumnId::Name)
         return;
+    if (id == core::ColumnId::FolderSize)
+        core::migrate_column_order(columns_);
     core::ColumnPref* p = column_pref(id);
     if (!p)
         return;
@@ -4579,6 +4865,9 @@ void ExplorerApp::open_columns_dialog()
         if (c.id >= 0 && c.id < static_cast<int>(core::ColumnId::Count))
             columns_pending_[static_cast<size_t>(c.id)] = c.visible ? 1 : 0;
     }
+    columns_dialog_focus_ = -1;
+    columns_dialog_focus_visible_ = false;
+    columns_dialog_pressed_ = Hit{};
     clear_hover_state();
     relayout();
     invalidate();
@@ -4590,9 +4879,54 @@ void ExplorerApp::close_columns_dialog()
         return;
     columns_dialog_active_ = false;
     columns_pending_.clear();
+    columns_dialog_pressed_ = Hit{};
+    columns_dialog_focus_visible_ = false;
     clear_hover_state();
     relayout();
     invalidate();
+}
+
+void ExplorerApp::columns_dialog_move_focus(int delta)
+{
+    if (!columns_dialog_active_ || delta == 0)
+        return;
+    const int n = static_cast<int>(core::extra_column_order().size()) + 2;
+    if (columns_dialog_focus_ < 0 || columns_dialog_focus_ >= n)
+        columns_dialog_focus_ = delta > 0 ? 0 : n - 1;
+    else
+        columns_dialog_focus_ = ((columns_dialog_focus_ + delta) % n + n) % n;
+    columns_dialog_focus_visible_ = true;
+    invalidate();
+}
+
+void ExplorerApp::columns_dialog_toggle_focus()
+{
+    if (!columns_dialog_active_)
+        return;
+    const std::vector<core::ColumnId> ids = core::extra_column_order();
+    const int rows = static_cast<int>(ids.size());
+    if (columns_dialog_focus_ < 0 || columns_dialog_focus_ >= rows)
+        return;
+    const int raw = static_cast<int>(ids[static_cast<size_t>(columns_dialog_focus_)]);
+    if (raw >= 0 && raw < static_cast<int>(columns_pending_.size()))
+        columns_pending_[static_cast<size_t>(raw)] = columns_pending_[static_cast<size_t>(raw)] ? 0 : 1;
+    columns_dialog_focus_visible_ = true;
+    invalidate();
+}
+
+void ExplorerApp::columns_dialog_activate_focus()
+{
+    if (!columns_dialog_active_)
+        return;
+    const int rows = static_cast<int>(core::extra_column_order().size());
+    if (columns_dialog_focus_ >= 0 && columns_dialog_focus_ < rows) {
+        columns_dialog_toggle_focus();
+        return;
+    }
+    if (columns_dialog_focus_ == rows + 1)
+        close_columns_dialog();
+    else
+        apply_columns_dialog();
 }
 
 void ExplorerApp::apply_columns_dialog()
@@ -4612,6 +4946,8 @@ void ExplorerApp::apply_columns_dialog()
     }
     columns_dialog_active_ = false;
     columns_pending_.clear();
+    columns_dialog_pressed_ = Hit{};
+    columns_dialog_focus_visible_ = false;
     clear_hover_state();
     if (column_visible(core::ColumnId::FolderSize))
         update_folder_size_requests();
@@ -5012,6 +5348,11 @@ void ExplorerApp::folder_options_click(const Hit& h)
     case Hit::Kind::FolderOptionsImportPins:
         folder_options_import_status_.clear();
         import_explorer_pins(&folder_options_import_status_);
+        relayout();
+        invalidate();
+        break;
+    case Hit::Kind::FolderOptionsRestoreQuick:
+        restore_quick_access_defaults();
         relayout();
         invalidate();
         break;

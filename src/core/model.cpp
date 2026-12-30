@@ -377,6 +377,15 @@ bool is_image_file(const std::wstring& name)
     return kExt.count(extension_lower(name)) != 0;
 }
 
+bool is_video_file(const std::wstring& name)
+{
+    static const std::unordered_set<std::wstring> kExt = {
+        L".mp4", L".m4v", L".mov", L".avi", L".wmv", L".mkv", L".webm", L".flv", L".mpg", L".mpeg",
+        L".3gp", L".ts"
+    };
+    return kExt.count(extension_lower(name)) != 0;
+}
+
 bool icon_path_based(const FileEntry& entry)
 {
     if (entry.is_dir || entry.is_drive)
@@ -1050,15 +1059,70 @@ int column_min_width(ColumnId id)
     return id == ColumnId::Name ? 80 : 40;
 }
 
+std::vector<ColumnId> canonical_column_order()
+{
+    return { ColumnId::Name,        ColumnId::DateModified, ColumnId::Type,
+             ColumnId::Size,        ColumnId::FolderSize,   ColumnId::DateCreated,
+             ColumnId::Authors,     ColumnId::Categories,   ColumnId::Tags,
+             ColumnId::Title,       ColumnId::FolderPath,   ColumnId::FileExtension,
+             ColumnId::Attributes };
+}
+
+std::vector<ColumnId> extra_column_order()
+{
+    // "More columns" dialog: Folder size leads (grouped with Size in the canonical order),
+    // then the extended metadata columns.
+    return { ColumnId::FolderSize, ColumnId::FolderPath, ColumnId::FileExtension,
+             ColumnId::Attributes };
+}
+
+void migrate_column_order(std::vector<ColumnPref>& columns)
+{
+    const int fsz = static_cast<int>(ColumnId::FolderSize);
+    const auto legacy = [](const std::vector<int>& ids) {
+        static const int kLegacy[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+        size_t j = 0;
+        for (int id : ids) {
+            if (id == 12)
+                continue;
+            if (j >= 12 || id != kLegacy[j])
+                return false;
+            ++j;
+        }
+        return j == 12;
+    };
+    std::vector<int> ids;
+    ids.reserve(columns.size());
+    for (const ColumnPref& c : columns)
+        ids.push_back(c.id);
+    if (ids.empty() || ids.back() != fsz || !legacy(ids))
+        return;
+    auto it = std::find_if(columns.begin(), columns.end(),
+                           [&](const ColumnPref& c) { return c.id == fsz; });
+    if (it == columns.end())
+        return;
+    ColumnPref moved = *it;
+    columns.erase(it);
+    auto size_it = std::find_if(columns.begin(), columns.end(),
+                                [](const ColumnPref& c) {
+                                    return c.id == static_cast<int>(ColumnId::Size);
+                                });
+    if (size_it == columns.end())
+        columns.push_back(moved);
+    else
+        columns.insert(size_it + 1, moved);
+}
+
 std::vector<ColumnPref> default_column_prefs()
 {
     std::vector<ColumnPref> out;
-    const int count = static_cast<int>(ColumnId::Count);
-    for (int i = 0; i < count; ++i) {
+    const std::vector<ColumnId> order = canonical_column_order();
+    for (ColumnId id : order) {
         ColumnPref p;
-        p.id = i;
-        p.width = column_default_width(static_cast<ColumnId>(i));
-        p.visible = i <= static_cast<int>(ColumnId::Size);
+        p.id = static_cast<int>(id);
+        p.width = column_default_width(id);
+        p.visible = id == ColumnId::Name || id == ColumnId::DateModified || id == ColumnId::Type ||
+                    id == ColumnId::Size;
         out.push_back(p);
     }
     return out;
@@ -1271,6 +1335,8 @@ void merge_shared_settings(Settings& incoming, const Settings& disk)
     incoming.preview_pane_width = disk.preview_pane_width;
     incoming.theme_mode = disk.theme_mode;
     incoming.pinned = disk.pinned;
+    incoming.quick_removed_defaults = disk.quick_removed_defaults;
+    incoming.quick_model = disk.quick_model;
     incoming.columns = disk.columns;
 }
 
@@ -1311,8 +1377,11 @@ Settings merge_settings_on_save(const Settings& incoming, const Settings& disk,
     pick_int(&Settings::theme_mode);
     if (same_columns(baseline.columns, incoming.columns))
         out.columns = disk.columns;
-    if (baseline.pinned == incoming.pinned)
+    if (baseline.pinned == incoming.pinned) {
         out.pinned = disk.pinned;
+        out.quick_removed_defaults = disk.quick_removed_defaults;
+        out.quick_model = disk.quick_model;
+    }
     return out;
 }
 
@@ -1427,6 +1496,7 @@ void settings_clamp(Settings& s)
         if (p.id == static_cast<int>(ColumnId::Name))
             p.visible = true;
     }
+    migrate_column_order(columns);
     s.columns = std::move(columns);
 }
 
@@ -1475,6 +1545,13 @@ std::wstring settings_serialize(const Settings& input)
         line(L"tab" + std::to_wstring(i), s.tabs[i]);
     for (size_t i = 0; i < s.pinned.size(); ++i)
         line(L"pin" + std::to_wstring(i), s.pinned[i]);
+    std::wstring removed;
+    for (size_t i = 0; i < s.quick_removed_defaults.size(); ++i) {
+        if (i)
+            removed += L",";
+        removed += std::to_wstring(s.quick_removed_defaults[i]);
+    }
+    line(L"quick_removed", removed);
     return out;
 }
 
@@ -1574,6 +1651,13 @@ Settings settings_parse(const std::wstring& text)
         else if (key == L"preview_pane_width") s.preview_pane_width = to_int(value, s.preview_pane_width);
         else if (key == L"theme_mode") s.theme_mode = to_int(value, s.theme_mode);
         else if (key == L"active_tab") s.active_tab = to_int(value, s.active_tab);
+        else if (key == L"quick_removed") {
+            s.quick_model = true;
+            for (int v : parse_int_csv(value)) {
+                if (v >= 0 && v < 8)
+                    s.quick_removed_defaults.push_back(v);
+            }
+        }
     }
     std::sort(column_lines.begin(), column_lines.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
