@@ -2371,6 +2371,19 @@ void ExplorerApp::paint_folder_options(Canvas& c)
         if (enabled)
             focus_ring(b, kind, -1);
     };
+    if (folder_options_tab_ == 0) {
+        draw_group(layout_.fo_group_pins, L"Quick access");
+        draw_button(layout_.fo_import_pins, L"Import pinned folders from Explorer", false, true,
+                    Hit::Kind::FolderOptionsImportPins);
+        if (!folder_options_import_status_.empty() && !rect_empty(layout_.fo_group_pins)) {
+            const RECT status_r{ layout_.fo_import_pins.right + S(12), layout_.fo_import_pins.top,
+                                 layout_.fo_group_pins.right - S(12),
+                                 layout_.fo_import_pins.bottom };
+            c.text(fonts_.app_caption, folder_options_import_status_, status_r,
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                   theme_.text_secondary);
+        }
+    }
     draw_button(layout_.fo_restore, L"Restore Defaults", false, true, Hit::Kind::FolderOptionsRestore);
     draw_button(layout_.fo_ok, L"OK", true, true, Hit::Kind::FolderOptionsOk);
     draw_button(layout_.fo_apply, L"Apply", false, folder_options_dirty(), Hit::Kind::FolderOptionsApply);

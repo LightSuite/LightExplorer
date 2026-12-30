@@ -104,6 +104,14 @@ void test_identity_and_dev()
               !core::taskbar_pin_uses_explicit_aumid(legacy_blob, true) &&
               core::taskbar_pin_uses_explicit_aumid(explicit_blob, true),
           "taskbar_pin.identity_mode");
+    // Clean/fresh install: a pin exists (written by setup) but the Taskband cache only has
+    // other apps (or nothing) -> explicit AUMID mode, matching the setup-written shortcuts.
+    std::vector<uint8_t> other_apps_blob = { 0x01, 0x00 };
+    append(other_apps_blob, utf16(L"File Explorer.lnk"));
+    append(other_apps_blob, utf16(L"Microsoft.Windows.Explorer"));
+    check(core::taskbar_pin_uses_explicit_aumid(other_apps_blob, true) &&
+              core::taskbar_pin_uses_explicit_aumid(other_apps_blob, false),
+          "taskbar_pin.fresh_explicit_mode");
 }
 
 void test_paths_and_types()
@@ -414,6 +422,27 @@ void test_names_selection_settings()
               "folder_options.parse_flags");
     }
     {
+        // Quick access merge: existing pins keep priority/order, incoming duplicates
+        // (case-insensitive) and This PC/empty entries are skipped, 24-entry cap respected.
+        const auto merged = core::merge_pinned_folders(
+            { L"C:\\Users\\Alex\\Documents", L"C:\\Work" },
+            { L"c:\\users\\alex\\documents", L"", L"::thispc", L"C:\\Projects", L"C:\\Projects",
+              L"C:\\Music" });
+        check(merged.size() == 4 && merged[0] == L"C:\\Users\\Alex\\Documents" &&
+                  merged[1] == L"C:\\Work" && merged[2] == L"C:\\Projects" &&
+                  merged[3] == L"C:\\Music",
+              "pins.merge_dedupe_order");
+        std::vector<std::wstring> many_existing, many_incoming;
+        for (int i = 0; i < 20; ++i)
+            many_existing.push_back(L"C:\\E" + std::to_wstring(i));
+        for (int i = 0; i < 20; ++i)
+            many_incoming.push_back(L"C:\\I" + std::to_wstring(i));
+        const auto capped = core::merge_pinned_folders(many_existing, many_incoming, 24);
+        check(capped.size() == 24 && capped[0] == L"C:\\E0" && capped[19] == L"C:\\E19" &&
+                  capped[20] == L"C:\\I0" && capped[23] == L"C:\\I3",
+              "pins.merge_cap");
+    }
+    {
         // Launch decision: taskbar middle-click executes the pinned shortcut (--new-window), a
         // normal taskbar click never launches, --navigate forwards, pickers always open a window.
         const auto bare = core::decide_launch(true, false, false, false);
@@ -707,6 +736,22 @@ void test_fake_platform()
           "fake.extract_zip");
     check(fake.set_clipboard_text(L"C:\\Users\\Alex\\Documents") && fake.clipboard_text == L"C:\\Users\\Alex\\Documents",
           "fake.clipboard_text");
+    {
+        std::wstring pasted;
+        check(fake.get_clipboard_text(pasted) && pasted == L"C:\\Users\\Alex\\Documents",
+              "fake.clipboard_get_text");
+        fake.set_clipboard_files({ L"C:\\Users\\Alex\\Documents\\Welcome.txt" }, false);
+        check(!fake.get_clipboard_text(pasted), "fake.clipboard_files_shadow_no_text");
+        fake.set_clipboard_text(L"D:\\Reports");
+        std::vector<std::wstring> no_files;
+        bool no_cut = false;
+        check(fake.get_clipboard_text(pasted) && pasted == L"D:\\Reports" &&
+                  !fake.get_clipboard_files(no_files, no_cut),
+              "fake.clipboard_text_replaces_files");
+        fake.explorer_pinned_folders = { L"C:\\Users\\Alex\\Documents" };
+        check(fake.read_explorer_pinned_folders().size() == 1, "fake.explorer_pinned_folders");
+        fake.explorer_pinned_folders.clear();
+    }
     fake.open_new_window(L"C:\\Users\\Alex");
     fake.open_folder_options();
     check(has_op(fake, L"new_window:") && has_op(fake, L"folder_options"), "fake.window_options_logs");
@@ -845,7 +890,8 @@ void test_explorer_integration_cli()
     check(count == 3 && specs != nullptr, "setup.shortcut_count");
     bool has_main = false, has_on = false, has_off = false;
     for (size_t i = 0; i < count; ++i) {
-        if (std::wstring(specs[i].file_name) == L"LightExplorer.lnk" && specs[i].args[0] == L'\0')
+        if (std::wstring(specs[i].file_name) == L"LightExplorer.lnk" &&
+            std::wstring(specs[i].args) == L"--new-window")
             has_main = true;
         if (std::wstring(specs[i].file_name) == L"LightExplorer (ON).lnk" &&
             std::wstring(specs[i].args) == L"--explorer-on")

@@ -24,7 +24,10 @@ bool parse_explorer_cli_flag(const std::wstring& arg, ExplorerCliFlags& flags)
 const ExplorerShortcutSpec* explorer_start_menu_shortcuts(size_t& count)
 {
     static const ExplorerShortcutSpec kSpecs[] = {
-        { L"LightExplorer.lnk", L"", L"LightExplorer" },
+        // The primary Start Menu shortcut starts a new window; Windows also uses it as the
+        // template when pinning to the taskbar, so taskbar middle-click / relaunch opens a new
+        // window while a bare exe launch keeps the taskbar-click toggle/restore behavior.
+        { L"LightExplorer.lnk", L"--new-window", L"LightExplorer" },
         { L"LightExplorer (ON).lnk", kExplorerOnFlag,
           L"Use LightExplorer as the default file manager" },
         { L"LightExplorer (OFF).lnk", kExplorerOffFlag,

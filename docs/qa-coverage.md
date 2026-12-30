@@ -84,10 +84,15 @@ error task dialog, Fluent toolbar glyphs).
   manager (exit 0, message), repeated enable idempotent, disable restores defaults/removes
   verbs (exit 0, message), repeated disable idempotent, DEV blocked returns exit 3 + error
   message without changing state, simulated registry failure returns exit 2.
-- Setup shortcut specs: exactly 3 Start Menu shortcuts (`LightExplorer.lnk`, `LightExplorer
-  (ON).lnk` -> `--explorer-on`, `LightExplorer (OFF).lnk` -> `--explorer-off`, empty args for
-  main) + Desktop `LightExplorer.lnk`; the same list drives setup creation and uninstall
-  cleanup.
+- Setup shortcut specs: exactly 3 Start Menu shortcuts (`LightExplorer.lnk` ->
+  `--new-window`, `LightExplorer (ON).lnk` -> `--explorer-on`, `LightExplorer (OFF).lnk` ->
+  `--explorer-off`) + Desktop `LightExplorer.lnk`; the same list drives setup creation and
+  uninstall cleanup.
+- v0.1.38 (source-added; build/harness NOT RUN after host GPU driver crash, unverified):
+  `pins.merge_dedupe_order` / `pins.merge_cap` (`core::merge_pinned_folders`),
+  `taskbar_pin.fresh_explicit_mode` (fresh/clean pin absent from Taskband cache stays explicit),
+  `fake.clipboard_get_text` / `fake.clipboard_files_shadow_no_text` /
+  `fake.clipboard_text_replaces_files` / `fake.explorer_pinned_folders`.
 - Shell context-menu helper transport (`core/shell_menu_protocol`): enumerate/invoke request
   round-trip, owner hwnd/paths/folder, bounded nested entry tree with icons/shortcut/flags/
   radio/submenus, invalid request type, truncated/trailing blob and mismatched icon pixel
@@ -117,6 +122,17 @@ error task dialog, Fluent toolbar glyphs).
   options, add network location).
 
 ## Windowless harness flows (`--flows build\qa\flows`, 19 flows incl. `folder_options` + `state_machine`; v0.1.37 `FLOWS_DONE flows=19 checks=602 failures=0` on the full matrix)
+- v0.1.38 (source-added; build/flows/renders NOT RUN, unverified): `fileops` address-bar paste
+  (`address_paste_ctrl_v`, `address_paste_shift_insert`,
+  `address_paste_not_shadowed_by_file_clipboard`, `address_paste_context_menu`,
+  `search_paste_ctrl_v`, `rename_paste_ctrl_v`); `folder_options`
+  (`folder_options_fresh_state_sync` fresh pending matches real settings not all ticked,
+  `folder_options_single_option_change`, `folder_options_import_layout`,
+  `import_explorer_pins_merges` dedupe/persist/sidebar-immediate, `_idempotent`, `_empty`).
+  UI: General tab new "Quick access" group + "Import pinned folders from Explorer" button +
+  caption feedback; render `folder_options_general` unverified. Setup install/uninstall cleans
+  stale `LightExplorerHook*.dll/.exe`; setup post-install runs `--import-explorer-pins`; setup
+  taskbar replacement writes/removes pinned `.lnk` files directly and verifies.
 - 0.1.37 v0.1.37 icon crispness: `icons` + `generic_fallback_icon_aa` (large icons .bin fallback vector icon has AA gradient/soft edges, no dark halo/jagged fill, distinct colors >=24) and `generic_fallback_icon_size_keyed` (Extra large 128px renders a larger crisp bitmap than 76px cached size). Render `large_generic` (folders + .bin/.dat/.unknown/.txt/.pdf/.md/.zip generic/typed fallbacks) inspected at light-96/144/200 and dark-96/144; `xl` light-96 inspected.
 - 0.1.36 edge batch: `fileops` rename_async_pending_enum/partial_listed/rebound_same_file/target_identity (identity survives async rebuild index shift), navigate_same_path_cancels_rename, open_failure_error_dialog, paste_uses_external_clipboard, cut_cache_invalidated_by_external_clipboard; `state_machine` search_focus_owns_editing_keys, wheel_does_not_point_select, wheel_refreshes_hover, preview_focus_owns_keys, command_button_drag_off_cancels, menu_item_press_drag_off_cancels/release_activates, tab_close_press_drag_off_cancels; `tabs` tabs_overflow_fit_1200/640 + hit_mapping; `folder_options` modal_clears_ghost_hover, folder_options_nchittest_guard, settings_clears_ghost_hover, folder_options_typeahead_blocked, folder_options_navigation_closes_dialog, folder_options_hidden_reloads_inactive_tab, selection_snapshot_per_tab, inactive_rebuild_preserves_pending_select, open_own_window_consistent, apply_view_toggles/apply_compact_nav_height; `thispc_drive_card_no_stray_outline` (no-selection + blank-click C: card border pixels). New render `tabs_overflow` light-96 inspected; `thispc` light-96 inspected clean.
 - 0.1.35 `state_machine` (22 checks; targeted 22/0): sidebar rows never overlap content viewport; double-click hover never selects / no hand cursor / no image actions; image selection drives `show_image_actions`; hover on another item keeps committed selection/actions; sidebar click resets selection/hover/armed state; stale mouse move after sidebar does nothing; single-click two-step hover (arm then select); first move after sidebar only arms; mouse leave/deactivate/view switch/new tab/activate tab reset hover/armed; navigation cancels marquee; zip actions follow committed selection only.

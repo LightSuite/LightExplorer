@@ -41,6 +41,7 @@
 
 #include "app_version.h"
 #include "core/explorer_integration.h"
+#include "core/model.h"
 #include "platform/taskbar_pin.h"
 #include "ui/fonts.h"
 #include "ui/gfx.h"
@@ -191,6 +192,26 @@ std::wstring default_install_dir()
     return join(join(local, L"Programs"), kAppName);
 }
 
+// Remove stale files left by the removed v0.1.15 file-dialog hook experiment (hook DLLs/host)
+// from the install directory so upgrades never leave loadable hook binaries behind.
+void clean_legacy_hook_files(const std::wstring& dir)
+{
+    if (dir.empty())
+        return;
+    static const wchar_t* const kPatterns[] = { L"LightExplorerHook*.dll", L"LightExplorerHook*.exe" };
+    for (const wchar_t* pattern : kPatterns) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE find = FindFirstFileW(join(dir, pattern).c_str(), &fd);
+        if (find == INVALID_HANDLE_VALUE)
+            continue;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                DeleteFileW(join(dir, fd.cFileName).c_str());
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+}
+
 // Remove links left by older builds that used the unredirected %APPDATA%/%USERPROFILE% paths.
 void delete_legacy_shortcuts()
 {
@@ -314,7 +335,8 @@ bool write_embedded_exe(const std::wstring& exe_path)
 }
 
 bool create_shortcut(const std::wstring& lnk_path, const std::wstring& target, const wchar_t* args = L"",
-                     const wchar_t* description = L"LightExplorer", bool with_aumid = true)
+                     const wchar_t* description = L"LightExplorer", bool with_aumid = true,
+                     const wchar_t* aumid = L"Light.LightExplorer")
 {
     IShellLinkW* link = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
@@ -343,7 +365,7 @@ bool create_shortcut(const std::wstring& lnk_path, const std::wstring& target, c
             store) {
             PROPVARIANT pv{};
             pv.vt = VT_LPWSTR;
-            pv.pwszVal = const_cast<wchar_t*>(L"Light.LightExplorer");
+            pv.pwszVal = const_cast<wchar_t*>(aumid && *aumid ? aumid : L"Light.LightExplorer");
             if (SUCCEEDED(store->SetValue(kAppUserModelIdKey, pv)))
                 store->Commit();
             store->Release();
@@ -443,7 +465,17 @@ DetectedState detect_state(const std::wstring& dir)
     DetectedState d;
     d.installed_before = file_exists(join(dir, L"LightExplorer.exe")) ||
                          !reg_get_sz(HKEY_CURRENT_USER, kUninstallKey, L"InstallLocation").empty();
-    d.default_manager_owned = reg_key_exists(HKEY_CURRENT_USER, kIntegrationBackupKey);
+    // Owned when our backup exists OR the live HKCU integration currently points at
+    // LightExplorer (upgrades from builds before the backup key existed must preserve it).
+    const std::wstring dir_cmd =
+        reg_get_sz(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\open\\command", nullptr);
+    const std::wstring dir_shell = reg_get_sz(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", nullptr);
+    const std::wstring drive_cmd =
+        reg_get_sz(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\open\\command", nullptr);
+    d.default_manager_owned =
+        reg_key_exists(HKEY_CURRENT_USER, kIntegrationBackupKey) ||
+        dir_cmd.find(L"LightExplorer") != std::wstring::npos ||
+        drive_cmd.find(L"LightExplorer") != std::wstring::npos || dir_shell == kDefaultClass;
     return d;
 }
 
@@ -474,27 +506,73 @@ bool invoke_taskbar_verb(const std::wstring& path, const wchar_t* verb)
     return ShellExecuteExW(&sei) != FALSE;
 }
 
-bool replace_explorer_taskbar_shortcut(const std::wstring& app_exe, const std::wstring& shortcut_hint)
+std::wstring pinned_taskbar_dir()
 {
+    const std::wstring appdata = env_path(L"APPDATA");
+    if (appdata.empty())
+        return std::wstring();
+    return join(appdata, L"Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
+}
+
+// Replaces Explorer's pinned taskbar shortcut with LightExplorer's. Windows 11's taskbarpin
+// shell verb is a silent no-op (and taskbarunpin support varies), so the shell verbs are only
+// tried first for a live taskbar update; the pinned .lnk files themselves are the source of
+// truth and are written/removed directly as a deterministic fallback. Returns true only when
+// LightExplorer's pinned shortcut exists and Explorer's is gone.
+bool replace_explorer_taskbar_shortcut(const std::wstring& app_exe, const std::wstring& shortcut_hint,
+                                       bool explicit_aumid)
+{
+    const std::wstring dir = pinned_taskbar_dir();
+    if (dir.empty())
+        return false;
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
     const std::wstring windir = env_path(L"WINDIR");
     const std::wstring explorer_exe = windir.empty() ? L"C:\\Windows\\explorer.exe" : join(windir, L"explorer.exe");
+    const std::wstring explorer_pin = join(dir, L"File Explorer.lnk");
     invoke_taskbar_verb(explorer_exe, L"taskbarunpin");
-    // Prefer pinning through the Start Menu shortcut: it carries --new-window so Windows'
-    // middle-click "launch a new instance" of the pinned taskbar button opens a new window. A
-    // direct exe pin would synthesize a bare shortcut (which only activates/toggles).
-    if (!shortcut_hint.empty() && invoke_taskbar_verb(shortcut_hint, L"taskbarpin"))
-        return true;
-    if (invoke_taskbar_verb(app_exe, L"taskbarpin"))
-        return true;
-    return false;
+    if (file_exists(explorer_pin))
+        invoke_taskbar_verb(explorer_pin, L"taskbarunpin");
+    if (file_exists(explorer_pin))
+        DeleteFileW(explorer_pin.c_str());
+
+    // Try the shell verb first (works on classic taskbars / gives a live update), then
+    // guarantee the pinned shortcut with the exact target, --new-window args and AUMID mode.
+    if (!shortcut_hint.empty())
+        invoke_taskbar_verb(shortcut_hint, L"taskbarpin");
+    else
+        invoke_taskbar_verb(app_exe, L"taskbarpin");
+    const std::wstring pin = join(dir, L"LightExplorer.lnk");
+    for (int i = 0; i < 8 && !file_exists(pin); ++i)
+        Sleep(50);
+    const bool written = create_shortcut(pin, app_exe, L"--new-window", L"LightExplorer", explicit_aumid);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, nullptr, nullptr);
+    return written && file_exists(pin) && !file_exists(explorer_pin);
 }
 
 void restore_explorer_taskbar_shortcut(const std::wstring& app_exe)
 {
     invoke_taskbar_verb(app_exe, L"taskbarunpin");
+    const std::wstring dir = pinned_taskbar_dir();
     const std::wstring windir = env_path(L"WINDIR");
     const std::wstring explorer_exe = windir.empty() ? L"C:\\Windows\\explorer.exe" : join(windir, L"explorer.exe");
+    if (!dir.empty()) {
+        const std::wstring pin = join(dir, L"LightExplorer.lnk");
+        if (file_exists(pin)) {
+            invoke_taskbar_verb(pin, L"taskbarunpin");
+            if (file_exists(pin))
+                DeleteFileW(pin.c_str());
+        }
+    }
     invoke_taskbar_verb(explorer_exe, L"taskbarpin");
+    if (!dir.empty()) {
+        const std::wstring explorer_pin = join(dir, L"File Explorer.lnk");
+        if (!file_exists(explorer_pin) && file_exists(explorer_exe)) {
+            SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+            create_shortcut(explorer_pin, explorer_exe, L"", L"File Explorer", true,
+                            L"Microsoft.Windows.Explorer");
+        }
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, nullptr, nullptr);
 }
 
 // Fallback restore of Windows' original folder/drive handlers if the installed exe cannot be
@@ -639,6 +717,7 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     if (!written)
         return fail(L"write_exe",
                     L"Could not write LightExplorer.exe. Close any running LightExplorer and try again.", 3);
+    clean_legacy_hook_files(o.dir);
 
     std::wstring warnings;
     auto add_warning = [&](const std::wstring& text) {
@@ -692,13 +771,10 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
             const core::ExplorerShortcutSpec* specs = core::explorer_start_menu_shortcuts(spec_count);
             bool all_ok = true;
             for (size_t i = 0; i < spec_count; ++i) {
-                // The primary Start Menu shortcut starts a new window (and is also what Windows
-                // copies/uses when pinning to the taskbar, so taskbar middle-click gets it too).
-                const wchar_t* args = specs[i].args;
-                if (args[0] == 0)
-                    args = L"--new-window";
-                if (!create_shortcut(join(programs, specs[i].file_name), exe, args, specs[i].description,
-                                     explicit_aumid))
+                // Shared specs already carry --new-window on the primary shortcut, so taskbar
+                // pinning from Start Menu / middle-click always opens a new window.
+                if (!create_shortcut(join(programs, specs[i].file_name), exe, specs[i].args,
+                                     specs[i].description, explicit_aumid))
                     all_ok = false;
             }
             if (!all_ok) {
@@ -726,9 +802,7 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     // AppUserModelID or strip a stale one, matching the same cached Taskband identity decision
     // the app uses at startup (legacy pin = implicit mode).
     {
-        const std::wstring pinned =
-            join(env_path(L"APPDATA"),
-                 L"Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\\LightExplorer.lnk");
+        const std::wstring pinned = join(pinned_taskbar_dir(), L"LightExplorer.lnk");
         if (file_exists(pinned))
             create_shortcut(pinned, exe, L"--new-window", L"LightExplorer", explicit_aumid);
     }
@@ -750,12 +824,21 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
                     shortcut_hint = lnk;
             }
         }
-        taskbar_done = replace_explorer_taskbar_shortcut(exe, shortcut_hint);
+        taskbar_done = replace_explorer_taskbar_shortcut(exe, shortcut_hint, explicit_aumid);
         if (!taskbar_done) {
             add_warning(L"Could not replace the Explorer taskbar shortcut automatically. Right-click "
                         L"LightExplorer in Start and choose Pin to taskbar, then unpin File Explorer manually.");
             console_line(L"SETUP_WARN taskbar_replace");
         }
+    }
+
+    // Post-install migration: import the user's Windows Explorer Quick access pinned folders
+    // into LightExplorer (per-user, merge without duplicates or overwriting existing pins).
+    bool pins_imported = false;
+    if (file_exists(exe)) {
+        pins_imported = run_installed_explorer_flag(exe, L"--import-explorer-pins");
+        if (!pins_imported)
+            console_line(L"SETUP_WARN import_pins");
     }
 
     // Add/Remove Programs entry.
@@ -793,6 +876,8 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     if (sc.empty())
         sc = L"none";
     summary += L"\nShortcuts: " + sc;
+    if (pins_imported)
+        summary += L"\nQuick access: pinned folders merged from Explorer";
     if (!warnings.empty())
         summary += L"\n" + warnings;
     status = summary;
@@ -841,6 +926,7 @@ int do_uninstall_core(const Options& o, std::wstring& status, bool& error)
     RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallKey);
     RegDeleteTreeW(HKEY_CURRENT_USER, kSetupKey);
 
+    clean_legacy_hook_files(dir);
     BOOL ok = TRUE;
     if (GetFileAttributesW(installed_exe.c_str()) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(installed_exe.c_str()))
         ok = FALSE;

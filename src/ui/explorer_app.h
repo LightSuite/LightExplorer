@@ -36,6 +36,7 @@ enum class MenuKind {
     ShellSub,
     PickerOrganize,
     PickerFilter,
+    EditContext,
 };
 
 enum class Command {
@@ -137,6 +138,7 @@ enum class Command {
     PickerOrganizeSelectAll,
     PickerOrganizeRefresh,
     PickerFilterSelect,
+    EditPaste,
 };
 
 // Settings > Updates card state machine (one adaptive primary button + progress bar).
@@ -295,8 +297,9 @@ struct Layout {
     // Folder Options dialog (Windows Folder Options style; single source for paint + hit-test).
     RECT fo_rect{}, fo_page{};
     RECT fo_tab_general{}, fo_tab_view{};
-    RECT fo_group_browse{}, fo_group_click{}, fo_group_files{}, fo_group_nav{};
+    RECT fo_group_browse{}, fo_group_click{}, fo_group_files{}, fo_group_nav{}, fo_group_pins{};
     std::vector<RECT> fo_option_rects;  // indexed by FolderOption
+    RECT fo_import_pins{};
     RECT fo_restore{}, fo_ok{}, fo_apply{}, fo_cancel{};
 };
 
@@ -411,7 +414,7 @@ struct Hit {
         MenuItem, SubMenuItem,
         ColumnDialogRow, ColumnDialogOk, ColumnDialogCancel,
         FolderOptionsTab, FolderOptionsRow, FolderOptionsOk, FolderOptionsApply, FolderOptionsCancel,
-        FolderOptionsRestore,
+        FolderOptionsRestore, FolderOptionsImportPins,
         SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink, PickerSelect, PickerCancel,
         PickerOrganize, PickerNewFolder, PickerView, PickerHelp, PickerField, PickerFilter,
         PickerHelpClose, PickerOverwriteYes, PickerOverwriteNo,
@@ -544,7 +547,12 @@ public:
     int folder_options_tab() const { return folder_options_tab_; }
     bool folder_options_dirty() const;
     const core::FolderOptions& folder_options_pending() const { return folder_options_pending_; }
+    const std::wstring& folder_options_import_status() const { return folder_options_import_status_; }
     core::FolderOptions current_folder_options() const;
+    // Merges Explorer's pinned Quick access folders into LightExplorer's pinned list without
+    // duplicates, persists settings if anything was added, and refreshes the nav sidebar.
+    // Returns the number of newly added pins; `status` receives user-facing feedback.
+    int import_explorer_pins(std::wstring* status = nullptr);
     bool single_click() const { return single_click_; }
     bool open_new_window() const { return open_new_window_; }
     bool hide_os_files() const { return hide_os_files_; }
@@ -598,7 +606,11 @@ public:
     bool rename_active() const { return rename_active_; }
     bool path_edit_active() const { return path_edit_active_; }
     const std::wstring& path_edit_text() const { return path_edit_text_; }
+    const std::wstring& rename_text() const { return rename_text_; }
     bool search_focused() const { return search_focus_; }
+    // Inserts single-line clipboard text into the active edit field (address bar, search,
+    // rename, picker field). Returns true when text was pasted.
+    bool paste_text_into_active_edit();
     bool preview_pane() const { return preview_pane_; }
     bool details_pane() const { return details_pane_; }
     int preview_width() const { return preview_width_; }
@@ -858,6 +870,8 @@ private:
     void toggle_compact_view();
     void toggle_item_check_boxes();
     void add_pinned_path(const std::wstring& path);
+    bool paste_text_field(std::wstring& target, bool& replace_flag);
+    void open_edit_context_menu(int x, int y);
     void activate_hit(const Hit& hit, bool ctrl, bool shift, bool double_click);
     void open_menu(MenuKind kind, POINT anchor, bool from_context);
     void open_anchored_menu(MenuKind kind);
@@ -905,6 +919,7 @@ private:
     core::FolderOptions folder_options_pending_;
     int folder_options_focus_ = -1;  // index into folder_options_focus_
     bool folder_options_focus_visible_ = false;
+    std::wstring folder_options_import_status_;
     std::vector<Hit> folder_options_focus_order_;
     bool nav_hover_ = false;  // pointer over the nav pane: disclosure chevrons visible
     bool show_nav_pane_ = true;

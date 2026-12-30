@@ -1078,6 +1078,27 @@ bool folder_options_equal(const FolderOptions& a, const FolderOptions& b)
            a.full_path_title == b.full_path_title;
 }
 
+std::vector<std::wstring> merge_pinned_folders(const std::vector<std::wstring>& existing,
+                                               const std::vector<std::wstring>& incoming,
+                                               size_t limit)
+{
+    std::vector<std::wstring> out;
+    auto add = [&](std::wstring path) {
+        path = trim(path);
+        if (path.empty() || is_this_pc(path))
+            return;
+        if (std::any_of(out.begin(), out.end(), [&](const std::wstring& p) { return iequals(p, path); }))
+            return;
+        if (out.size() < limit)
+            out.push_back(std::move(path));
+    };
+    for (const auto& p : existing)
+        add(p);
+    for (const auto& p : incoming)
+        add(p);
+    return out;
+}
+
 LaunchDecision decide_launch(bool existing_instance, bool new_window, bool has_start_path, bool picker)
 {
     LaunchDecision d;

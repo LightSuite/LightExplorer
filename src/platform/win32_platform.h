@@ -82,7 +82,9 @@ public:
     bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) override;
     bool get_clipboard_files(std::vector<std::wstring>& paths, bool& cut) override;
     bool set_clipboard_text(const std::wstring& text) override;
+    bool get_clipboard_text(std::wstring& text) override;
     uint32_t clipboard_sequence() const override;
+    std::vector<std::wstring> read_explorer_pinned_folders() override;
 
     core::OpResult open_path(const std::wstring& path) override;
     void open_with(const std::wstring& path) override;

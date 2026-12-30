@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -271,6 +272,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     bool dev_mode = exe_name_is_dev();
     bool version_flag = false;
     bool new_window = false;
+    bool import_pins_flag = false;
     bool shell_menu_host = false;
     uintptr_t shell_menu_in = 0;
     uintptr_t shell_menu_out = 0;
@@ -301,6 +303,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 version_flag = true;
             } else if (arg == L"--new-window") {
                 new_window = true;
+            } else if (arg == L"--import-explorer-pins") {
+                import_pins_flag = true;
             } else if (arg == L"--navigate" && i + 1 < argc) {
                 navigate_path = argv[++i];
             } else if (arg.rfind(L"--navigate=", 0) == 0) {
@@ -420,6 +424,41 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             CoUninitialize();
         notify_cli_result(result.message, result.error, integration_flags.silent);
         return result.exit_code;
+    }
+
+    if (import_pins_flag) {
+        // Post-install per-user migration (and manual CLI): merge Windows Explorer Quick access
+        // pinned folders into LightExplorer's pinned list without duplicates or overwriting the
+        // user's existing pins. Writes only LightExplorer's own settings.ini.
+        const HRESULT cli_com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        int added = 0;
+        {
+            platform::Win32Platform pin_platform(dev_mode, {});
+            core::Settings s = pin_platform.load_settings();
+            std::vector<std::wstring> existing = s.pinned;
+            if (existing.empty()) {
+                for (int i = 0; i < static_cast<int>(core::KnownFolder::Count); ++i)
+                    existing.push_back(pin_platform.known_folder(static_cast<core::KnownFolder>(i)));
+            }
+            const std::vector<std::wstring> incoming = pin_platform.read_explorer_pinned_folders();
+            const std::vector<std::wstring> merged = core::merge_pinned_folders(existing, incoming, 24);
+            for (const auto& p : merged) {
+                if (!std::any_of(existing.begin(), existing.end(),
+                                 [&](const std::wstring& q) { return core::iequals(q, p); }))
+                    ++added;
+            }
+            if (added > 0) {
+                s.pinned = merged;
+                pin_platform.save_settings(s);
+            }
+        }
+        if (SUCCEEDED(cli_com))
+            CoUninitialize();
+        if (!integration_flags.silent) {
+            write_console_line(L"Imported " + std::to_wstring(added) +
+                               L" pinned folder(s) from Windows Explorer.");
+        }
+        return 0;
     }
 
     // Pickers bypass single-instance reuse/mutex: multiple apps may own modal pickers at once.

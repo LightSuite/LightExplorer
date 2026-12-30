@@ -2690,6 +2690,64 @@ void flow_fileops(FlowReport& r)
     r.check("integration_verb_off", menu_choose(app, app.layout().btn_more, { L"Options", L"Add 'Open in LightExplorer' to folder menu" }) &&
                                         !fake.folder_verb);
 
+    {
+        // Address bar / search / rename text paste (regression: edit fields consumed Ctrl+V).
+        app.navigate(documents);
+        fake.set_clipboard_text(projects);
+        app.key_down('L', true, false, false);
+        app.key_down('V', true, false, false);
+        r.check("address_paste_ctrl_v",
+                app.path_edit_active() && app.path_edit_text() == projects);
+        app.key_down(VK_ESCAPE, false, false, false);
+        app.key_down('L', true, false, false);
+        app.key_down(VK_INSERT, false, true, false);
+        r.check("address_paste_shift_insert",
+                app.path_edit_active() && app.path_edit_text() == projects);
+        app.key_down(VK_ESCAPE, false, false, false);
+        // Internal file clipboard must not shadow real CF_UNICODETEXT paste.
+        click_item_by_name(app, L"Welcome.txt");
+        app.key_down('C', true, false, false);
+        fake.set_clipboard_text(documents + L"\\Pictures");
+        app.key_down('L', true, false, false);
+        app.key_down('V', true, false, false);
+        r.check("address_paste_not_shadowed_by_file_clipboard",
+                app.path_edit_text() == documents + L"\\Pictures");
+        app.key_down(VK_ESCAPE, false, false, false);
+        // Context menu Paste on the address bar.
+        fake.set_clipboard_text(projects);
+        app.key_down('L', true, false, false);
+        const RECT ar = app.layout().address;
+        app.mouse_move(cx(ar), cy(ar));
+        app.mouse_down(cx(ar), cy(ar), true, false, false, false);
+        const bool edit_ctx = app.menus().size() == 1 && app.menus()[0].kind == MenuKind::EditContext;
+        const MenuItem* paste_item =
+            edit_ctx ? menu_item_by_label(app.menus()[0], L"Paste") : nullptr;
+        const bool paste_enabled = paste_item && paste_item->enabled;
+        if (edit_ctx) {
+            const RECT pr = paste_item ? paste_item->rect : RECT{ 0, 0, 1, 1 };
+            click_rect(app, pr);
+        }
+        r.check("address_paste_context_menu",
+                edit_ctx && paste_enabled && app.menus().empty() &&
+                    app.path_edit_active() && app.path_edit_text() == projects);
+        app.key_down(VK_ESCAPE, false, false, false);
+        // Search box paste.
+        app.key_down('F', true, false, false);
+        fake.set_clipboard_text(L"Welcome");
+        app.key_down('V', true, false, false);
+        r.check("search_paste_ctrl_v", app.search_focused() && app.tab().search == L"Welcome");
+        app.key_down(VK_ESCAPE, false, false, false);
+        // Rename paste replaces the pre-selected name placeholder.
+        click_item_by_name(app, L"Welcome.txt");
+        app.key_down(VK_F2, false, false, false);
+        fake.set_clipboard_text(L"RenamedPaste");
+        app.key_down('V', true, false, false);
+        r.check("rename_paste_ctrl_v", app.rename_active() && app.rename_text() == L"RenamedPaste");
+        app.key_down(VK_ESCAPE, false, false, false);
+        fake.clipboard_text.clear();
+        fake.clipboard.clear();
+    }
+
     fake.dev_flag = true;
     click_rect(app, app.layout().btn_more);
     if (!app.menus().empty())
@@ -4028,6 +4086,80 @@ void flow_folder_options(FlowReport& r)
     app.key_down(VK_ESCAPE, false, false, false);
     r.check("keyboard_escape_cancels", !app.folder_options_active() && !app.always_show_icons());
     app.shutdown();
+
+    {
+        // Fresh Folder Options state reflects real settings (not all ticked) and each click
+        // changes only its own control; import pinned folders from Explorer merges, persists,
+        // updates the sidebar immediately, and is idempotent.
+        AppFixture pf;
+        boot(pf);
+        ExplorerApp& pa = *pf.app;
+        tests::FakePlatform& pfake = pf.fake;
+        const std::wstring projects = home + L"\\Projects";
+        pa.navigate(docs);
+        pa.open_folder_options();
+        const core::FolderOptions cur = pa.current_folder_options();
+        const core::FolderOptions pend = pa.folder_options_pending();
+        r.check("folder_options_fresh_state_sync",
+                core::folder_options_equal(cur, pend) && !pa.folder_options_dirty() &&
+                    !pend.open_new_window && !pend.single_click && !pend.show_hidden &&
+                    !pend.always_show_icons && !pend.compact_view && !pend.item_check_boxes &&
+                    !pend.full_path_title && pend.hide_extensions && pend.hide_os_files &&
+                    !(pend.hide_extensions && !pend.hide_os_files && pend.show_hidden &&
+                      pend.always_show_icons && pend.compact_view && pend.item_check_boxes &&
+                      pend.full_path_title));
+        click_rect(pa, pa.layout().fo_option_rects[static_cast<size_t>(FolderOption::OpenNewWindow)]);
+        const bool one_changed =
+            pa.folder_options_pending().open_new_window && !pa.folder_options_pending().single_click &&
+            !pa.folder_options_pending().show_hidden && pa.folder_options_dirty();
+        click_rect(pa, pa.layout().fo_cancel);
+        r.check("folder_options_single_option_change",
+                one_changed && !pa.open_new_window() && !pa.folder_options_active());
+        pfake.explorer_pinned_folders = { docs, projects, L"c:\\users\\alex\\documents",
+                                          L"C:\\Games" };
+        const size_t before = pa.pinned_folders().size();
+        pa.open_folder_options();
+        r.check("folder_options_import_layout",
+                pa.layout().fo_import_pins.right > pa.layout().fo_import_pins.left &&
+                    pa.layout().fo_import_pins.bottom <= pa.layout().fo_rect.bottom);
+        click_rect(pa, pa.layout().fo_import_pins);
+        auto count_pin = [&](const std::wstring& path) {
+            size_t n = 0;
+            for (const auto& p : pa.pinned_folders())
+                if (core::iequals(p, path))
+                    ++n;
+            return n;
+        };
+        size_t nav_projects = 0;
+        for (const auto& row : pa.layout().nav_rows)
+            if (row.kind == NavRow::Kind::Quick && core::iequals(row.path, projects))
+                ++nav_projects;
+        const bool merged_ok =
+            pa.pinned_folders().size() == before + 2 && count_pin(docs) == 1 &&
+            count_pin(projects) == 1 && count_pin(L"C:\\Games") == 1 && nav_projects == 1 &&
+            pa.folder_options_import_status().find(L"2") != std::wstring::npos;
+        r.check("import_explorer_pins_merges", merged_ok);
+        const core::Settings saved_pins = core::settings_parse(core::settings_serialize(pfake.settings));
+        bool persisted_project = false;
+        for (const auto& p : saved_pins.pinned)
+            if (core::iequals(p, projects))
+                persisted_project = true;
+        r.check("import_explorer_pins_persisted",
+                pfake.have_settings && persisted_project && saved_pins.pinned.size() == before + 2);
+        const size_t after_first = pa.pinned_folders().size();
+        click_rect(pa, pa.layout().fo_import_pins);
+        r.check("import_explorer_pins_idempotent",
+                pa.pinned_folders().size() == after_first &&
+                    pa.folder_options_import_status().find(L"already") != std::wstring::npos);
+        pfake.explorer_pinned_folders.clear();
+        click_rect(pa, pa.layout().fo_import_pins);
+        r.check("import_explorer_pins_empty",
+                pa.pinned_folders().size() == after_first &&
+                    pa.folder_options_import_status().find(L"No pinned") != std::wstring::npos);
+        // Clicking the sidebar pin navigates to the imported folder.
+        pa.close_folder_options();
+        pa.shutdown();
+    }
 
     // M2/L1/L4: modal owns keyboard (no typeahead leak), clears ghost hover on open/close,
     // blocks caption drag (WM_NCHITTEST), and blocks navigation behind the dialog.

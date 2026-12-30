@@ -65,6 +65,12 @@ MenuStyle ExplorerApp::menu_style(MenuKind kind)
         s.mark_x = 18; s.text_x = 36; s.chevron_right = 14; s.sep_inset = 8; s.full_sep = false;
         s.check_marks = true;
         break;
+    case MenuKind::EditContext:
+        s.flyout = false;
+        s.width = 132; s.row_h = 24; s.sep_h = 8; s.pad_y = 4;
+        s.pad_top = 4; s.pad_bottom = 4;
+        s.text_x = 12; s.chevron_right = 12; s.full_sep = false;
+        break;
     case MenuKind::Context:
     case MenuKind::OpenWithSub:
     case MenuKind::SendToSub:
@@ -1161,6 +1167,8 @@ void ExplorerApp::layout_folder_options()
     layout_.fo_group_click = {};
     layout_.fo_group_files = {};
     layout_.fo_group_nav = {};
+    layout_.fo_group_pins = {};
+    layout_.fo_import_pins = {};
     layout_.fo_restore = {};
     layout_.fo_ok = {};
     layout_.fo_apply = {};
@@ -1187,9 +1195,11 @@ void ExplorerApp::layout_folder_options()
     };
     const int general_browse_h = group_height(2, 0);
     const int general_click_h = group_height(2, 0);
+    const int general_pins_h = group_height(1, 0);
     const int view_files_h = group_height(6, S(kAppBodyLine));  // 4 checkboxes + 2 radios + label
     const int view_nav_h = group_height(2, 0);
-    const int general_content_h = S(12) + general_browse_h + group_gap + general_click_h + S(12);
+    const int general_content_h =
+        S(12) + general_browse_h + group_gap + general_click_h + group_gap + general_pins_h + S(12);
     const int view_content_h = S(12) + view_files_h + group_gap + view_nav_h + S(12);
     const int page_h = std::max(general_content_h, view_content_h);
 
@@ -1211,6 +1221,17 @@ void ExplorerApp::layout_folder_options()
     layout_.fo_group_browse = { content_l, y, content_r, y + general_browse_h };
     y = layout_.fo_group_browse.bottom + group_gap;
     layout_.fo_group_click = { content_l, y, content_r, y + general_click_h };
+    y = layout_.fo_group_click.bottom + group_gap;
+    layout_.fo_group_pins = { content_l, y, content_r, y + general_pins_h };
+    {
+        const int import_w = std::max(
+            S(96), static_cast<int>(text_measure(fonts_.app_body_strong,
+                                                 L"Import pinned folders from Explorer").cx) +
+                       S(24));
+        const int row_top = layout_.fo_group_pins.top + group_top_pad + group_title_h + S(4);
+        layout_.fo_import_pins = { layout_.fo_group_pins.left + S(12), row_top,
+                                   layout_.fo_group_pins.left + S(12) + import_w, row_top + row_h };
+    }
 
     // View tab groups.
     y = page_top + S(12);
@@ -1273,6 +1294,8 @@ void ExplorerApp::layout_folder_options()
     shift(layout_.fo_group_click);
     shift(layout_.fo_group_files);
     shift(layout_.fo_group_nav);
+    shift(layout_.fo_group_pins);
+    shift(layout_.fo_import_pins);
     for (RECT& rect : layout_.fo_option_rects)
         shift(rect);
     shift(layout_.fo_restore);
@@ -1292,6 +1315,7 @@ void ExplorerApp::layout_folder_options()
         add_option(FolderOption::OpenNewWindow);
         add_option(FolderOption::SingleClick);
         add_option(FolderOption::DoubleClick);
+        folder_options_focus_order_.push_back(Hit{ Hit::Kind::FolderOptionsImportPins, -1 });
     } else {
         add_option(FolderOption::AlwaysShowIcons);
         add_option(FolderOption::CompactView);

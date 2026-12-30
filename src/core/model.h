@@ -283,6 +283,14 @@ FolderOptions folder_options_from_settings(const Settings& settings);
 void apply_folder_options(Settings& settings, const FolderOptions& options);
 bool folder_options_equal(const FolderOptions& a, const FolderOptions& b);
 
+// ---- Quick access / pinned folders ----
+// Merges Explorer's pinned folder paths into LightExplorer's existing pinned list without
+// duplicates (case-insensitive), keeping the user's existing pins first and skipping empty /
+// This PC entries, capped to the sidebar's 24-entry limit.
+std::vector<std::wstring> merge_pinned_folders(const std::vector<std::wstring>& existing,
+                                               const std::vector<std::wstring>& incoming,
+                                               size_t limit = 24);
+
 // ---- launch / activation decision ----
 // Windows middle-clicking a taskbar button launches the app's pinned/Start Menu shortcut in a
 // new process (the shell does not deliver a click message to the window); a normal click

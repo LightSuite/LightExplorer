@@ -1100,6 +1100,7 @@ bool FakePlatform::set_clipboard_files(const std::vector<std::wstring>& paths, b
 {
     clipboard = paths;
     clipboard_cut = cut;
+    clipboard_text.clear();  // mirror Windows: EmptyClipboard() removes text when files are set
     ++clipboard_seq;
     ops_log.push_back(std::wstring(cut ? L"clipboard_cut:" : L"clipboard_copy:") + std::to_wstring(paths.size()));
     return true;
@@ -1117,7 +1118,18 @@ bool FakePlatform::get_clipboard_files(std::vector<std::wstring>& paths, bool& c
 bool FakePlatform::set_clipboard_text(const std::wstring& text)
 {
     clipboard_text = text;
+    clipboard.clear();
+    clipboard_cut = false;
+    ++clipboard_seq;
     ops_log.push_back(L"clipboard_text:" + text);
+    return true;
+}
+
+bool FakePlatform::get_clipboard_text(std::wstring& text)
+{
+    if (clipboard_text.empty())
+        return false;
+    text = clipboard_text;
     return true;
 }
 

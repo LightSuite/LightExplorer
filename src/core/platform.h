@@ -221,8 +221,16 @@ public:
     virtual bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) = 0;
     virtual bool get_clipboard_files(std::vector<std::wstring>& paths, bool& cut) = 0;
     virtual bool set_clipboard_text(const std::wstring& text) = 0;
+    // Reads CF_UNICODETEXT from the OS clipboard (independent of the file clipboard cache;
+    // an internal file copy never shadows real text paste).
+    virtual bool get_clipboard_text(std::wstring& text) = 0;
     // OS clipboard change counter (GetClipboardSequenceNumber); invalidates internal caches.
     virtual uint32_t clipboard_sequence() const = 0;
+
+    // Windows Explorer Quick Access pinned folder paths (genuinely pinned entries only,
+    // resolved to existing directories, deduplicated, best-effort). Read-only; never modifies
+    // Explorer state or touches the registry.
+    virtual std::vector<std::wstring> read_explorer_pinned_folders() = 0;
 
     virtual OpResult open_path(const std::wstring& path) = 0;
     virtual void open_with(const std::wstring& path) = 0;

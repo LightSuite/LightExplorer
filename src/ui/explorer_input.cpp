@@ -115,6 +115,9 @@ Hit ExplorerApp::hit_test(int x, int y) const
                 if (option_at(id))
                     return Hit{ Hit::Kind::FolderOptionsRow, static_cast<int>(id) };
         }
+        if (folder_options_tab_ == 0 && rect_has_area(layout_.fo_import_pins) &&
+            pt_in(layout_.fo_import_pins, x, y))
+            return Hit{ Hit::Kind::FolderOptionsImportPins, -1 };
         if (pt_in(layout_.fo_restore, x, y))
             return Hit{ Hit::Kind::FolderOptionsRestore, -1 };
         if (pt_in(layout_.fo_ok, x, y))
@@ -866,6 +869,21 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
     if (right) {
         if (tabs_.empty())
             return;
+        const Hit edit_hit = hit_test(x, y);
+        if (edit_hit.kind == Hit::Kind::Address) {
+            if (!path_edit_active_)
+                begin_path_edit();
+            hover_ = edit_hit;
+            open_edit_context_menu(x, y);
+            return;
+        }
+        if (edit_hit.kind == Hit::Kind::Search) {
+            if (!search_focus_)
+                begin_search();
+            hover_ = edit_hit;
+            open_edit_context_menu(x, y);
+            return;
+        }
         if (path_edit_active_)
             cancel_path_edit();
         if (search_focus_) {
@@ -1381,6 +1399,8 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
             commit_rename();
         else if (vk == VK_ESCAPE)
             cancel_rename();
+        else if ((ctrl && !alt && vk == 'V') || (shift && !ctrl && !alt && vk == VK_INSERT))
+            paste_text_into_active_edit();
         return true;
     }
     if (marquee_active_) {
@@ -1439,6 +1459,8 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
             picker_field_focus_ = false;
             picker_field_replace_ = false;
             invalidate();
+        } else if ((ctrl && !alt && vk == 'V') || (shift && !ctrl && !alt && vk == VK_INSERT)) {
+            paste_text_into_active_edit();
         }
         // Text field owns key input while focused; printable characters arrive via char_input.
         return true;
@@ -1448,6 +1470,8 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
             commit_path_edit();
         else if (vk == VK_ESCAPE)
             cancel_path_edit();
+        else if ((ctrl && !alt && vk == 'V') || (shift && !ctrl && !alt && vk == VK_INSERT))
+            paste_text_into_active_edit();
         return true;
     }
     if (search_focus_ && vk == VK_RETURN) {
@@ -1458,6 +1482,10 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
     }
     if (search_focus_ && vk == VK_ESCAPE) {
         end_search_focus(true);
+        return true;
+    }
+    if (search_focus_ && ((ctrl && !alt && vk == 'V') || (shift && !ctrl && !alt && vk == VK_INSERT))) {
+        paste_text_into_active_edit();
         return true;
     }
     // The focused search box owns every editing/navigation key: no file-list shortcuts

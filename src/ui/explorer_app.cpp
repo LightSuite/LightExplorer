@@ -1900,6 +1900,77 @@ void ExplorerApp::copy_selection(bool cut)
     relayout();
 }
 
+bool ExplorerApp::paste_text_field(std::wstring& target, bool& replace_flag)
+{
+    std::wstring clip;
+    if (!platform_.get_clipboard_text(clip))
+        return false;
+    std::wstring clean;
+    clean.reserve(clip.size());
+    for (wchar_t ch : clip) {
+        if (ch == L'\r' || ch == L'\n' || ch == L'\t')
+            ch = L' ';
+        if (ch < 32 || ch == 127)
+            continue;
+        clean.push_back(ch);
+    }
+    clean = core::trim(clean);
+    if (clean.empty())
+        return false;
+    if (replace_flag) {
+        target.clear();
+        replace_flag = false;
+    }
+    target += clean;
+    return true;
+}
+
+bool ExplorerApp::paste_text_into_active_edit()
+{
+    if (rename_active_) {
+        const bool pasted = paste_text_field(rename_text_, rename_replace_);
+        reset_caret_clock();
+        invalidate();
+        return pasted;
+    }
+    if (path_edit_active_) {
+        const bool pasted = paste_text_field(path_edit_text_, path_edit_replace_);
+        reset_caret_clock();
+        relayout();
+        invalidate();
+        return pasted;
+    }
+    if (picker_mode_ != 0 && picker_field_focus_) {
+        const bool pasted = paste_text_field(picker_field_text_, picker_field_replace_);
+        picker_field_edited_ = true;
+        reset_caret_clock();
+        invalidate();
+        return pasted;
+    }
+    if (search_focus_ && !tabs_.empty()) {
+        std::wstring clip;
+        if (!platform_.get_clipboard_text(clip))
+            return false;
+        std::wstring clean;
+        for (wchar_t ch : clip) {
+            if (ch == L'\r' || ch == L'\n' || ch == L'\t')
+                ch = L' ';
+            if (ch < 32 || ch == 127)
+                continue;
+            clean.push_back(ch);
+        }
+        clean = core::trim(clean);
+        if (clean.empty())
+            return false;
+        tab().search += clean;
+        tab().scroll_y = 0;
+        reset_caret_clock();
+        invalidate();
+        return true;
+    }
+    return false;
+}
+
 void ExplorerApp::paste_clipboard()
 {
     if (tabs_.empty() || core::is_this_pc(tab().path))
@@ -2270,6 +2341,42 @@ void ExplorerApp::add_pinned_path(const std::wstring& path)
         pinned_.resize(24);
     relayout();
     invalidate();
+}
+
+int ExplorerApp::import_explorer_pins(std::wstring* status)
+{
+    const std::vector<std::wstring> incoming = platform_.read_explorer_pinned_folders();
+    const std::vector<std::wstring> existing = pinned_;
+    const std::vector<std::wstring> merged = core::merge_pinned_folders(existing, incoming, 24);
+    std::vector<std::wstring> added;
+    for (const auto& p : merged) {
+        const bool was_present =
+            std::any_of(existing.begin(), existing.end(),
+                        [&](const std::wstring& q) { return core::iequals(q, p); });
+        if (!was_present)
+            added.push_back(p);
+    }
+    const int added_count = static_cast<int>(added.size());
+    if (added_count > 0) {
+        pinned_ = merged;
+        platform_.save_settings(current_settings());
+        relayout();
+        invalidate();
+    }
+    std::wstring message;
+    if (incoming.empty()) {
+        message = L"No pinned folders found in Windows Explorer.";
+    } else if (added_count == 0) {
+        message = L"All pinned folders from Explorer are already in Quick access.";
+    } else {
+        message = L"Imported " + std::to_wstring(added_count) +
+                  (added_count == 1 ? L" pinned folder from Explorer."
+                                    : L" pinned folders from Explorer.");
+    }
+    if (status)
+        *status = message;
+    set_notice(message);
+    return added_count;
 }
 
 void ExplorerApp::cmd_add_favorite()
@@ -3365,6 +3472,12 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         items.back().toggle = true;
         break;
     }
+    case MenuKind::EditContext: {
+        std::wstring clip;
+        const bool can_paste = platform_.get_clipboard_text(clip) && !clip.empty();
+        add(L"Paste", Command::EditPaste, IconId::None, false, false, can_paste);
+        break;
+    }
     case MenuKind::Context: {
         // Real shell IContextMenu entries (enumerated by the platform) render in our classic
         // metrics popup; fall back to built-in items when enumeration fails / DEV / harness.
@@ -3744,6 +3857,7 @@ void ExplorerApp::execute_command(Command command, int data)
         else if (command == Command::CtxCreateShortcut) cmd_create_shortcut_selected();
         break;
     }
+    case Command::EditPaste: paste_text_into_active_edit(); break;
     case Command::CtxCopy: copy_selection(false); break;
     case Command::CtxCut: copy_selection(true); break;
     case Command::CtxPaste: paste_clipboard(); break;
@@ -4378,6 +4492,7 @@ void ExplorerApp::open_folder_options()
     if (settings_active_)
         close_settings();
     folder_options_pending_ = current_folder_options();
+    folder_options_import_status_.clear();
     folder_options_active_ = true;
     folder_options_tab_ = 0;
     folder_options_focus_ = -1;
@@ -4493,6 +4608,12 @@ void ExplorerApp::folder_options_click(const Hit& h)
     case Hit::Kind::FolderOptionsRestore:
         folder_options_restore_defaults();
         break;
+    case Hit::Kind::FolderOptionsImportPins:
+        folder_options_import_status_.clear();
+        import_explorer_pins(&folder_options_import_status_);
+        relayout();
+        invalidate();
+        break;
     case Hit::Kind::FolderOptionsApply:
         if (folder_options_dirty())
             folder_options_apply();
@@ -4530,6 +4651,11 @@ void ExplorerApp::folder_options_activate_focus()
         return;
     const Hit h = folder_options_focus_order_[static_cast<size_t>(folder_options_focus_)];
     folder_options_click(h);
+}
+
+void ExplorerApp::open_edit_context_menu(int x, int y)
+{
+    open_menu(MenuKind::EditContext, POINT{ x, y }, true);
 }
 
 bool ExplorerApp::settings_update_enabled() const

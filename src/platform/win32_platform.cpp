@@ -22,6 +22,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <propidl.h>
+#include <propsys.h>
 #include <wincodec.h>
 #include <gdiplus.h>
 
@@ -1710,9 +1712,130 @@ core::OpResult Win32Platform::open_path(const std::wstring& path)
     return r;
 }
 
+bool Win32Platform::get_clipboard_text(std::wstring& text)
+{
+    text.clear();
+    bool opened = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (OpenClipboard(nullptr)) {
+            opened = true;
+            break;
+        }
+        Sleep(8);
+    }
+    if (!opened)
+        return false;
+    if (HANDLE handle = GetClipboardData(CF_UNICODETEXT)) {
+        const wchar_t* raw = static_cast<const wchar_t*>(GlobalLock(handle));
+        if (raw) {
+            size_t len = 0;
+            while (len < 1024u * 1024u && raw[len] != L'\0')
+                ++len;
+            text.assign(raw, len);
+            GlobalUnlock(handle);
+        }
+    }
+    CloseClipboard();
+    return !text.empty();
+}
+
 uint32_t Win32Platform::clipboard_sequence() const
 {
     return static_cast<uint32_t>(GetClipboardSequenceNumber());
+}
+
+std::vector<std::wstring> Win32Platform::read_explorer_pinned_folders()
+{
+    // Structural read of the shell Quick Access namespace ({679f85cb-...}): each item that is
+    // genuinely pinned carries System.Home.IsPinned = true; frequent/recent-only entries do not.
+    // Resolve filesystem paths, keep existing folders only, dedupe case-insensitively. If the
+    // property system is unavailable on an older shell, fall back to all folder items. Read-only.
+    std::vector<std::wstring> pinned;
+    std::vector<std::wstring> fallback;
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    auto finish_com = [&]() {
+        if (SUCCEEDED(com))
+            CoUninitialize();
+    };
+    PIDLIST_ABSOLUTE qa = nullptr;
+    if (FAILED(SHParseDisplayName(L"shell:::{679F85CB-0220-4080-B29B-5540CC05AAB6}", nullptr, &qa, 0,
+                                  nullptr)) ||
+        !qa) {
+        finish_com();
+        return pinned;
+    }
+    IShellFolder* folder = nullptr;
+    if (FAILED(SHBindToObject(nullptr, qa, nullptr, IID_IShellFolder, reinterpret_cast<void**>(&folder))) ||
+        !folder) {
+        CoTaskMemFree(qa);
+        finish_com();
+        return pinned;
+    }
+    PROPERTYKEY pkey{};
+    const bool have_pkey = SUCCEEDED(PSGetPropertyKeyFromName(L"System.Home.IsPinned", &pkey));
+    bool any_queried = false;
+    IEnumIDList* en = nullptr;
+    if (SUCCEEDED(folder->EnumObjects(nullptr, SHCONTF_FOLDERS | SHCONTF_INCLUDEHIDDEN, &en)) && en) {
+        LPITEMIDLIST child = nullptr;
+        while (en->Next(1, &child, nullptr) == S_OK && child) {
+            PIDLIST_ABSOLUTE abs = ILCombine(qa, child);
+            if (abs) {
+                PWSTR raw = nullptr;
+                std::wstring path;
+                if (SUCCEEDED(SHGetNameFromIDList(abs, SIGDN_FILESYSPATH, &raw)) && raw) {
+                    path.assign(raw);
+                    CoTaskMemFree(raw);
+                }
+                const DWORD attrs =
+                    path.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(path.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    bool queried = false;
+                    bool is_pinned = false;
+                    if (have_pkey) {
+                        IPropertyStore* store = nullptr;
+                        if (SUCCEEDED(SHGetPropertyStoreFromIDList(
+                                abs, GPS_DEFAULT, IID_IPropertyStore, reinterpret_cast<void**>(&store))) &&
+                            store) {
+                            PROPVARIANT pv;
+                            PropVariantInit(&pv);
+                            if (SUCCEEDED(store->GetValue(pkey, &pv))) {
+                                queried = true;
+                                if (pv.vt == VT_BOOL)
+                                    is_pinned = pv.boolVal != VARIANT_FALSE;
+                                else if (pv.vt == VT_UI4)
+                                    is_pinned = pv.ulVal != 0;
+                            }
+                            PropVariantClear(&pv);
+                            store->Release();
+                        }
+                    }
+                    auto push_unique = [](std::vector<std::wstring>& list, const std::wstring& p) {
+                        if (std::any_of(list.begin(), list.end(),
+                                        [&](const std::wstring& q) { return core::iequals(q, p); }))
+                            return;
+                        list.push_back(p);
+                    };
+                    if (queried) {
+                        any_queried = true;
+                        if (is_pinned)
+                            push_unique(pinned, path);
+                    } else {
+                        push_unique(fallback, path);
+                    }
+                }
+                ILFree(abs);
+            }
+            CoTaskMemFree(child);
+            child = nullptr;
+        }
+        en->Release();
+    }
+    folder->Release();
+    CoTaskMemFree(qa);
+    finish_com();
+    if (!any_queried)
+        return fallback;
+    return pinned;
 }
 
 void Win32Platform::open_with(const std::wstring& path)
@@ -2137,8 +2260,16 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         bool good = true;
         for (const auto& t : targets) {
             std::wstring enc = L"A:";
-            if (reg_value_exists(HKEY_CURRENT_USER, t.key.c_str(), t.value))
-                enc = L"P:" + reg_get_string(HKEY_CURRENT_USER, t.key.c_str(), t.value);
+            if (reg_value_exists(HKEY_CURRENT_USER, t.key.c_str(), t.value)) {
+                const std::wstring value = reg_get_string(HKEY_CURRENT_USER, t.key.c_str(), t.value);
+                // Never treat our own stale values (e.g. upgrade without a backup key) as the
+                // user's original Windows values; record them as absent so uninstall/disable
+                // cannot restore LightExplorer pointing at itself.
+                const bool ours = value.find(L"LightExplorer") != std::wstring::npos ||
+                                  value == L"LightExplorer.Open";
+                if (!ours)
+                    enc = L"P:" + value;
+            }
             good = good && reg_set_string(HKEY_CURRENT_USER, kIntegrationBackupKey, t.name, enc.c_str());
         }
         good = good && reg_set_string(HKEY_CURRENT_USER, kIntegrationBackupKey, L"__saved", L"1");
