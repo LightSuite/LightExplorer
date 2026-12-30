@@ -147,6 +147,10 @@ Hit ExplorerApp::hit_test(int x, int y) const
             return Hit{ Hit::Kind::SettingsUpdate, -1 };
         if (pt_in(layout_.settings_link, x, y))
             return Hit{ Hit::Kind::SettingsLink, -1 };
+        for (int i = 0; i < 3; ++i) {
+            if (settings_toggle_enabled(i) && pt_in(layout_.settings_toggle_rows[i], x, y))
+                return Hit{ Hit::Kind::SettingsToggle, i };
+        }
         return Hit{};
     }
     if (columns_dialog_active_) {
@@ -902,6 +906,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
     if (settings_active_) {
         const Hit h = hit_test(x, y);
         settings_focus_visible_ = false;
+        settings_pressed_toggle_ = -1;
         if (h.kind == Hit::Kind::SettingsClose) {
             close_settings();
         } else if (h.kind == Hit::Kind::SettingsUpdate) {
@@ -915,7 +920,12 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         } else if (h.kind == Hit::Kind::SettingsLink) {
             settings_focus_ = 1;
             invalidate();
-            platform_.open_url(core::kUpdateRepoUrl);
+            settings_open_link();
+        } else if (!right && h.kind == Hit::Kind::SettingsToggle) {
+            settings_focus_ = 3 + h.index;
+            settings_pressed_toggle_ = h.index;
+            hover_ = h;
+            invalidate();
         }
         return;
     }
@@ -1571,6 +1581,19 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
             }
         }
         hover_ = hit_test(x, y);
+        invalidate();
+        return;
+    }
+    if (!right && settings_pressed_toggle_ >= 0) {
+        const int idx = settings_pressed_toggle_;
+        settings_pressed_toggle_ = -1;
+        if (settings_active_) {
+            const Hit up = hit_test(x, y);
+            if (up.kind == Hit::Kind::SettingsToggle && up.index == idx && settings_toggle_enabled(idx))
+                settings_toggle_action(idx);
+            hover_ = up;
+            settings_focus_ = 3 + idx;
+        }
         invalidate();
         return;
     }

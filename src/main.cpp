@@ -582,7 +582,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     int exit_code = 0;
     {
         MainWindow window(instance, dev_mode, start_path, picker_mode, picker_out, already_running,
-                          already_running || new_window || !start_path.empty());
+                          already_running || new_window || !start_path.empty(), new_window);
         if (window.create())
             exit_code = window.run();
         else

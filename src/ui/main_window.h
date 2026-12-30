@@ -32,7 +32,8 @@ class ExplorerApp;
 class MainWindow {
 public:
     MainWindow(HINSTANCE instance, bool dev, std::wstring start_path, int picker_mode = 0,
-               std::wstring picker_out = {}, bool secondary_instance = false, bool activate_on_show = false);
+               std::wstring picker_out = {}, bool secondary_instance = false, bool activate_on_show = false,
+               bool explicit_new_window = false);
     ~MainWindow();
 
     bool create();
@@ -64,6 +65,7 @@ private:
     bool dev_ = false;
     bool secondary_instance_ = false;
     bool activate_on_show_ = false;
+    bool explicit_new_window_ = false;
     std::wstring start_path_;
     int picker_mode_ = 0;
     std::wstring picker_out_;

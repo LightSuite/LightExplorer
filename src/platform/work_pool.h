@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include <objbase.h>
+
 namespace platform {
 
 // Small bounded worker pool shared by shell icon extraction, thumbnail decoding and drives
@@ -58,13 +60,20 @@ public:
 private:
     void run()
     {
+        // Keep one persistent STA per pool worker: shell/WIC imaging objects then avoid a
+        // full COM apartment init/teardown per thumbnail/icon job. Per-job CoInitializeEx calls
+        // in workers remain balanced reference counts on top of this baseline.
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         for (;;) {
             std::function<void()> job;
             {
                 std::unique_lock<std::mutex> lock(mu_);
                 cv_.wait(lock, [this]() { return stop_ || !queue_.empty(); });
-                if (stop_)
+                if (stop_) {
+                    if (SUCCEEDED(com))
+                        CoUninitialize();
                     return;
+                }
                 job = std::move(queue_.front());
                 queue_.pop_front();
             }
@@ -79,11 +88,12 @@ private:
     bool stop_ = false;
 };
 
-// Two workers cover the serialized shell-image path plus disk-cache/thumbnail work without
-// letting bursts fan out into a thread per visible item.
+// Four workers keep WIC thumbnail decoding and disk-cache work parallel (the shell-image path
+// itself stays serialized behind its mutex) without letting bursts fan out into a thread per
+// visible item.
 inline WorkPool& shared_work_pool()
 {
-    static WorkPool pool(2);
+    static WorkPool pool(4);
     return pool;
 }
 

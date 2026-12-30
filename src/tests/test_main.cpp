@@ -181,7 +181,11 @@ void test_paths_and_types()
     check(core::type_name_for(L"note.txt", false) == L"Text Document", "type.txt");
     check(core::type_name_for(L"folder", true) == L"File folder", "type.dir");
     check(core::type_name_for(L"photo.JPG", false) == L"JPG File", "type.jpg");
-    check(core::is_image_file(L"Beach.JPG") && core::is_image_file(L"a.png"), "type.image_ext");
+    check(core::is_image_file(L"Beach.JPG") && core::is_image_file(L"a.png") &&
+              core::is_image_file(L"photo.jfif") && core::is_image_file(L"phone.HEIC") &&
+              core::is_image_file(L"modern.avif") && core::is_image_file(L"raw.cr3") &&
+              !core::is_image_file(L"notes.txt"),
+          "type.image_ext");
     check(core::is_audio_file(L"Track.MP3") && core::is_audio_file(L"a.flac") && !core::is_audio_file(L"a.txt"),
           "type.audio_ext");
     check(core::is_archive_file(L"Archive.zip") && core::is_archive_file(L"a.7z") &&
@@ -442,6 +446,7 @@ void test_names_selection_settings()
     s.details_pane = true;
     s.preview_pane = false;
     s.nav_pane_width = 260;
+    s.restore_tabs_on_startup = false;
     s.pane_width = 340;
     s.theme_mode = 2;
     s.tabs = { L"C:\\Users\\Alex\\Pictures", L"C:\\" };
@@ -458,6 +463,10 @@ void test_names_selection_settings()
               parsed.context_menu_modern, "settings.show_menu_flags");
     check(parsed.nav_pane_width == 260 && parsed.pane_width == 340 && parsed.theme_mode == 2, "settings.metrics");
     check(core::settings_serialize(s).find(L"nav_pane_width=260") != std::wstring::npos, "settings.nav_key");
+    check(!parsed.restore_tabs_on_startup &&
+              core::settings_serialize(s).find(L"restore_tabs_on_startup=0") != std::wstring::npos &&
+              core::Settings{}.restore_tabs_on_startup,
+          "settings.restore_tabs_default_on");
     check(core::settings_parse(L"nav_width=300\n").nav_pane_width == 300, "settings.nav_legacy_key");
     check(parsed.tabs.size() == 2 && parsed.tabs[0] == L"C:\\Users\\Alex\\Pictures" && parsed.tabs[1] == L"C:\\",
           "settings.tabs");
@@ -1436,6 +1445,11 @@ void test_file_change()
               !core::file_change_affects_folder(FileChangeKind::Delete, L"C:\\Users\\Alex\\Pictures\\x.mp3", L"", folder) &&
               !core::file_change_affects_folder(FileChangeKind::Delete, L"C:\\Users\\Alex\\Music\\x.mp3", L"", L"::thispc"),
           "filechange.update_dir_and_nonmatch");
+    check(core::file_change_affects_folder(FileChangeKind::Mkdir, L"C:\\Users\\Alex\\Music\\New", L"", folder) &&
+              core::file_change_affects_folder(FileChangeKind::Rmdir, L"C:\\Users\\Alex\\Music\\Old", L"", folder) &&
+              core::file_change_affects_folder(FileChangeKind::Attributes, L"C:\\Users\\Alex\\Music\\a.mp3", L"", folder) &&
+              core::file_change_affects_folder(FileChangeKind::Delete, L"C:\\x", L"", L"C:\\"),
+          "filechange.mkdir_rmdir_attrs_and_drive_root");
 }
 
 void test_preview_formats()

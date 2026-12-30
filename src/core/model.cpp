@@ -372,7 +372,10 @@ std::wstring display_name(const std::wstring& name, bool is_dir, bool show_exten
 bool is_image_file(const std::wstring& name)
 {
     static const std::unordered_set<std::wstring> kExt = {
-        L".jpg", L".jpeg", L".png", L".bmp", L".gif", L".tif", L".tiff", L".webp", L".ico", L".tga"
+        L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".bmp", L".dib", L".gif", L".tif",
+        L".tiff", L".webp", L".ico", L".cur", L".tga", L".heic", L".heif", L".avif", L".jxl",
+        L".psd", L".svg", L".raw", L".cr2", L".cr3", L".nef", L".nrw", L".arw", L".srf",
+        L".sr2", L".dng", L".orf", L".rw2", L".raf", L".pef", L".srw"
     };
     return kExt.count(extension_lower(name)) != 0;
 }
@@ -1331,6 +1334,7 @@ void merge_shared_settings(Settings& incoming, const Settings& disk)
     incoming.details_pane = disk.details_pane;
     incoming.preview_pane = disk.preview_pane;
     incoming.show_in_taskbar = disk.show_in_taskbar;
+    incoming.restore_tabs_on_startup = disk.restore_tabs_on_startup;
     incoming.nav_pane_width = disk.nav_pane_width;
     incoming.pane_width = disk.pane_width;
     incoming.preview_pane_width = disk.preview_pane_width;
@@ -1373,6 +1377,7 @@ Settings merge_settings_on_save(const Settings& incoming, const Settings& disk,
     pick_bool(&Settings::details_pane);
     pick_bool(&Settings::preview_pane);
     pick_bool(&Settings::show_in_taskbar);
+    pick_bool(&Settings::restore_tabs_on_startup);
     pick_int(&Settings::nav_pane_width);
     pick_int(&Settings::pane_width);
     pick_int(&Settings::preview_pane_width);
@@ -1534,6 +1539,7 @@ std::wstring settings_serialize(const Settings& input)
     line(L"details_pane", std::to_wstring(b(s.details_pane)));
     line(L"preview_pane", std::to_wstring(b(s.preview_pane)));
     line(L"show_in_taskbar", std::to_wstring(b(s.show_in_taskbar)));
+    line(L"restore_tabs_on_startup", std::to_wstring(b(s.restore_tabs_on_startup)));
     line(L"nav_pane_width", std::to_wstring(s.nav_pane_width));
     line(L"pane_width", std::to_wstring(s.pane_width));
     line(L"preview_pane_width", std::to_wstring(s.preview_pane_width));
@@ -1649,6 +1655,7 @@ Settings settings_parse(const std::wstring& text)
         else if (key == L"details_pane") s.details_pane = to_int(value, 0) != 0;
         else if (key == L"preview_pane") s.preview_pane = to_int(value, 0) != 0;
         else if (key == L"show_in_taskbar") s.show_in_taskbar = to_int(value, 1) != 0;
+        else if (key == L"restore_tabs_on_startup") s.restore_tabs_on_startup = to_int(value, 1) != 0;
         else if (key == L"nav_pane_width") s.nav_pane_width = to_int(value, s.nav_pane_width);
         else if (key == L"nav_width") s.nav_pane_width = to_int(value, s.nav_pane_width);  // legacy key
         else if (key == L"pane_width") s.pane_width = to_int(value, s.pane_width);

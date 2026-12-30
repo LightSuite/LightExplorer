@@ -1301,7 +1301,42 @@ void FakePlatform::release_shell_context_menu()
 
 void FakePlatform::open_in_notepad(const std::wstring& path) { ops_log.push_back(L"notepad:" + path); }
 
-void FakePlatform::open_url(const std::wstring& url) { ops_log.push_back(L"url:" + url); }
+void FakePlatform::open_url(const std::wstring& url)
+{
+    if (dev_flag)
+        return;
+    ops_log.push_back(L"url:" + url);
+}
+
+bool FakePlatform::app_shortcut_present(bool desktop) const
+{
+    if (dev_flag)
+        return false;
+    return desktop ? desktop_shortcut : start_menu_shortcut;
+}
+
+core::OpResult FakePlatform::set_app_shortcut(bool desktop, bool enable)
+{
+    ops_log.push_back(std::wstring(L"shortcut:") + (desktop ? L"desktop" : L"startmenu") + L":" +
+                      (enable ? L"1" : L"0"));
+    core::OpResult result;
+    if (dev_flag) {
+        result.error = L"Shortcut changes are blocked in the DEV sandbox.";
+        return result;
+    }
+    if (fail_shortcut) {
+        result.error = L"Simulated shortcut failure";
+        return result;
+    }
+    if (desktop)
+        desktop_shortcut = enable;
+    else
+        start_menu_shortcut = enable;
+    result.ok = true;
+    result.path = desktop ? L"C:\\Users\\Alex\\Desktop\\LightExplorer.lnk"
+                          : L"C:\\Users\\Alex\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\LightExplorer.lnk";
+    return result;
+}
 
 void FakePlatform::show_error_dialog(const std::wstring& title, const std::wstring& message)
 {

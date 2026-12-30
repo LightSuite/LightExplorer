@@ -107,6 +107,8 @@ public:
     void release_shell_context_menu() override;
     void open_in_notepad(const std::wstring& path) override;
     void open_url(const std::wstring& url) override;
+    bool app_shortcut_present(bool desktop) const override;
+    core::OpResult set_app_shortcut(bool desktop, bool enable) override;
 
     void check_for_updates(std::function<void(core::UpdateCheckResult)> done) override;
     void download_update(std::function<void(int)> progress,

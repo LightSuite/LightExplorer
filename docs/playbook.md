@@ -2,6 +2,10 @@
 
 One dated line per reusable lesson.
 
+- 2026-12-30 — DirectWrite paragraph-centered 14 px flyout/modern menu labels sit ~1 logical px low relative to the icon/bullet axis; apply `metrics::kMenuTextLift` upward to label and shortcut rects and verify the rendered ink bounding box center against the icon center at 4x zoom, not only by eye at 1x.
+- 2026-12-30 — Opening "real" Windows Explorer from another file manager must reuse the live shell via `Shell.Application.Explore` (`CLSID_Shell` is in-proc) and `IShellFolderViewDual::SelectItem` for `/select`; spawning `explorer.exe` directly creates an isolated process whose Explorer state (pinned Quick access, saved views) can look stale.
+- 2026-12-30 — Image folder thumbnails: decode local images WIC-first (parallel, no shell mutex) with embedded EXIF thumbnail only when >= target size, keep a persistent STA per work-pool worker, and show a neutral skeleton while pending / stable media fallback when unavailable; never let media rows flash a generic white page icon or swap through a second shell icon before the thumbnail.
+
 - 2026-12-28 — Explorer UI geometry must come from one `Layout` struct shared by paint and hit-test; overlay menus are anchored to the same command-bar rects they drop from.
 - 2026-12-29 — In-app dropdowns: `mouse_move` auto-opens submenus, so `mouse_down` on a submenu parent must keep an already-open submenu instead of toggling it closed; selection changes must `relayout()` so contextual command-bar buttons appear before the next paint.
 - 2026-12-29 — Vector icon helpers on a cached Canvas must scale radii/lengths separately from origin-offset coordinates (`X(u)=x+…`, `Y(v)=y+…`, `L(v)=…`); reusing `X()` as a radius/height offset displaces every stroke by the icon origin.

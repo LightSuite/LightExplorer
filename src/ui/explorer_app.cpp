@@ -100,6 +100,9 @@ void ExplorerApp::initialize(bool fresh_window)
     preview_pane_ = s.preview_pane;
     details_pane_ = s.details_pane && !preview_pane_;
     show_in_taskbar_ = s.show_in_taskbar;
+    restore_tabs_on_startup_ = s.restore_tabs_on_startup;
+    desktop_shortcut_ = platform_.app_shortcut_present(true);
+    start_menu_shortcut_ = platform_.app_shortcut_present(false);
     nav_width_ = std::clamp(s.nav_pane_width, kNavMinW, kNavMaxW);
     pane_width_ = std::clamp(s.pane_width, 220, 640);
     preview_width_ = std::clamp(s.preview_pane_width, 220, 640);
@@ -137,9 +140,9 @@ void ExplorerApp::initialize(bool fresh_window)
         t.dir = s.sort_dir == 1 ? core::SortDirection::Descending : core::SortDirection::Ascending;
         t.group = static_cast<core::GroupField>(std::clamp(s.group_field, 0, static_cast<int>(core::GroupField::Count) - 1));
     };
-    if (fresh_window || s.tabs.empty()) {
-        // New Explorer window (taskbar click, icon, bare launch) starts at This PC like Windows;
-        // the last session's folders are not restored as the startup location.
+    if (fresh_window || !restore_tabs_on_startup_ || s.tabs.empty()) {
+        // Explicit new window / picker / disabled session restore starts at This PC; a normal
+        // fresh launch restores the persisted tabs + active tab when the setting is ON.
         TabState t;
         apply_defaults(t);
         t.path = core::kThisPcPath;
@@ -162,7 +165,9 @@ void ExplorerApp::initialize(bool fresh_window)
             tabs_.push_back(std::move(t));
         }
     }
-    active_ = fresh_window ? 0 : std::clamp(s.active_tab, 0, static_cast<int>(tabs_.size()) - 1);
+    active_ = (fresh_window || !restore_tabs_on_startup_)
+                  ? 0
+                  : std::clamp(s.active_tab, 0, static_cast<int>(tabs_.size()) - 1);
     drives_.clear();
     pending_select_.clear();
     pending_new_rename_path_.clear();
@@ -333,6 +338,7 @@ core::Settings ExplorerApp::current_settings() const
     s.details_pane = details_pane_;
     s.preview_pane = preview_pane_;
     s.show_in_taskbar = show_in_taskbar_;
+    s.restore_tabs_on_startup = restore_tabs_on_startup_;
     s.nav_pane_width = nav_width_;
     s.pane_width = pane_width_;
     s.preview_pane_width = preview_width_;
@@ -1728,6 +1734,25 @@ void ExplorerApp::refresh()
     refresh_with_selection();
     if (!tab().search.empty())
         apply_search_change();
+}
+
+void ExplorerApp::mark_inactive_tabs_stale()
+{
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        if (static_cast<int>(i) != active_)
+            tabs_[i].needs_reload = true;
+    }
+}
+
+void ExplorerApp::mark_inactive_tabs_for_change(core::FileChangeKind kind, const std::wstring& item1,
+                                                const std::wstring& item2)
+{
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        if (static_cast<int>(i) == active_)
+            continue;
+        if (core::file_change_affects_folder(kind, item1, item2, tabs_[i].path))
+            tabs_[i].needs_reload = true;
+    }
 }
 
 void ExplorerApp::new_tab()
@@ -4410,20 +4435,24 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
         break;
     }
     case MenuKind::More: {
-        add(L"Compress to ZIP file", Command::MoreCompressZip, IconId::MoreZip, false, false,
-            !this_pc && selected > 0);
+        // Logical order: selection commands, current-folder actions, item actions, then app
+        // options (Folder Options directly in this dropdown) and About.
+        add(L"Select all", Command::MoreSelectAll, IconId::MoreSelectAll, false, false, count > 0);
+        add(L"Select none", Command::MoreSelectNone, IconId::MoreSelectNone, false, false, selected > 0);
+        add(L"Invert selection", Command::MoreInvert, IconId::MoreInvert, false, false, count > 0);
+        add_sep();
+        add(L"Copy path", Command::MoreCopyPath, IconId::MoreCopyPath, false, false, !this_pc);
         const bool folder_pinned = !this_pc &&
             std::any_of(pinned_.begin(), pinned_.end(),
                         [&](const std::wstring& p) { return core::iequals(p, t.path); });
         add(folder_pinned ? L"Unpin from Quick access" : L"Pin to Quick access", Command::MoreFavorite,
             IconId::MoreFavorite, folder_pinned, false, !this_pc);
-        add(L"Copy path", Command::MoreCopyPath, IconId::MoreCopyPath, false, false, !this_pc);
         add_sep();
-        add(L"Select all", Command::MoreSelectAll, IconId::MoreSelectAll, false, false, count > 0);
-        add(L"Select none", Command::MoreSelectNone, IconId::MoreSelectNone, false, false, selected > 0);
-        add(L"Invert selection", Command::MoreInvert, IconId::MoreInvert, false, false, count > 0);
-        add_sep();
+        add(L"Compress to ZIP file", Command::MoreCompressZip, IconId::MoreZip, false, false,
+            !this_pc && selected > 0);
         add(L"Properties", Command::MoreProperties, IconId::MoreProperties, false, false, !this_pc || selected > 0);
+        add_sep();
+        add(L"Folder Options...", Command::MoreFolderOptions, IconId::MoreOptions);
         add_sub(L"Options", MenuKind::MoreOptions, IconId::MoreOptions);
         add_sep();
         add(L"About", Command::MoreSettings, IconId::MoreOptions);
@@ -4431,8 +4460,6 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
     }
     case MenuKind::MoreOptions: {
         const bool walls_ok = !platform_.is_dev();
-        add(L"Folder Options...", Command::MoreFolderOptions);
-        add_sep();
         add(L"Refresh", Command::MoreRefresh);
         add(L"Open in Windows Explorer", Command::MoreOpenInExplorer);
         add_sep();
@@ -5847,9 +5874,19 @@ ExplorerApp::AccessibleItem ExplorerApp::accessible_item() const
         out.menu = false;
         out.enabled = true;
         if (settings_focus_ == 1) {
-            out.name = L"github.com/LightSuite/LightExplorer";
+            out.name = kAboutGithubLabel;
         } else if (settings_focus_ == 2 && settings_cancel_visible()) {
             out.name = L"Cancel";
+        } else if (settings_focus_ >= 3 && settings_focus_ <= 5) {
+            const int idx = settings_focus_ - 3;
+            static const wchar_t* const kToggleNames[3] = {
+                L"Restore previous tabs on startup", L"Desktop shortcut", L"Start Menu shortcut"
+            };
+            out.name = kToggleNames[idx];
+            out.enabled = settings_toggle_enabled(idx);
+            out.checkable = true;
+            out.checked = idx == 0 ? restore_tabs_on_startup_
+                                   : (idx == 1 ? desktop_shortcut_ : start_menu_shortcut_);
         } else {
             switch (update_state_) {
             case UpdateUiState::Checking: out.name = L"Checking..."; break;
@@ -5915,6 +5952,9 @@ void ExplorerApp::open_settings()
     settings_active_ = true;
     settings_focus_ = 0;
     settings_focus_visible_ = false;
+    settings_pressed_toggle_ = -1;
+    desktop_shortcut_ = platform_.app_shortcut_present(true);
+    start_menu_shortcut_ = platform_.app_shortcut_present(false);
     clear_hover_state();
     relayout();
     invalidate();
@@ -5927,6 +5967,7 @@ void ExplorerApp::close_settings()
     if (update_state_ == UpdateUiState::Downloading)
         settings_cancel_download();
     settings_active_ = false;
+    settings_pressed_toggle_ = -1;
     clear_hover_state();
     invalidate();
 }
@@ -6147,6 +6188,48 @@ bool ExplorerApp::settings_update_enabled() const
            update_state_ != UpdateUiState::Installing && update_state_ != UpdateUiState::Installed;
 }
 
+bool ExplorerApp::settings_toggle_enabled(int index) const
+{
+    if (index == 0)
+        return true;  // restore-tabs is a local preference (no global side effect)
+    if (index == 1 || index == 2)
+        return !platform_.is_dev();  // shortcut mutations are blocked in DEV
+    return false;
+}
+
+void ExplorerApp::settings_open_link()
+{
+    if (platform_.is_dev())
+        return;
+    platform_.open_url(core::kUpdateRepoUrl);
+}
+
+void ExplorerApp::settings_toggle_action(int index)
+{
+    if (!settings_toggle_enabled(index))
+        return;
+    if (index == 0) {
+        restore_tabs_on_startup_ = !restore_tabs_on_startup_;
+        platform_.save_settings(current_settings());
+        invalidate();
+        return;
+    }
+    const bool desktop = index == 1;
+    const bool next = !(desktop ? desktop_shortcut_ : start_menu_shortcut_);
+    const core::OpResult result = platform_.set_app_shortcut(desktop, next);
+    if (!result.ok) {
+        platform_.show_error_dialog(desktop ? L"Desktop shortcut" : L"Start Menu shortcut",
+                                    result.error.empty() ? L"Could not update the shortcut."
+                                                         : result.error);
+        return;
+    }
+    if (desktop)
+        desktop_shortcut_ = platform_.app_shortcut_present(true);
+    else
+        start_menu_shortcut_ = platform_.app_shortcut_present(false);
+    invalidate();
+}
+
 void ExplorerApp::settings_start_check()
 {
     update_state_ = UpdateUiState::Checking;
@@ -6308,17 +6391,47 @@ void ExplorerApp::on_update_installed(core::UpdateInstallResult result)
         on_close_();
 }
 
+std::vector<int> ExplorerApp::settings_focus_order() const
+{
+    std::vector<int> order{ 0, 1 };
+    if (update_state_ == UpdateUiState::Downloading)
+        order.push_back(2);
+    order.push_back(3);
+    if (settings_toggle_enabled(1))
+        order.push_back(4);
+    if (settings_toggle_enabled(2))
+        order.push_back(5);
+    return order;
+}
+
 void ExplorerApp::settings_clamp_focus()
 {
-    const int count = settings_active_ && update_state_ == UpdateUiState::Downloading ? 3 : 2;
-    if (settings_focus_ < 0 || settings_focus_ >= count)
+    const std::vector<int> order = settings_focus_order();
+    if (std::find(order.begin(), order.end(), settings_focus_) == order.end())
         settings_focus_ = 0;
 }
 
 void ExplorerApp::settings_move_focus(int delta)
 {
-    const int count = update_state_ == UpdateUiState::Downloading ? 3 : 2;
-    settings_focus_ = ((settings_focus_ + delta) % count + count) % count;
+    const std::vector<int> order = settings_focus_order();
+    if (order.empty())
+        return;
+    size_t pos = 0;
+    bool found = false;
+    for (size_t i = 0; i < order.size(); ++i) {
+        if (order[i] == settings_focus_) {
+            pos = i;
+            found = true;
+            break;
+        }
+    }
+    if (found) {
+        const int count = static_cast<int>(order.size());
+        pos = static_cast<size_t>(((static_cast<int>(pos) + delta) % count + count) % count);
+    } else if (delta < 0) {
+        pos = order.size() - 1;
+    }
+    settings_focus_ = order[pos];
     settings_focus_visible_ = true;
     invalidate();
 }
@@ -6326,12 +6439,16 @@ void ExplorerApp::settings_move_focus(int delta)
 void ExplorerApp::settings_activate_focus()
 {
     if (settings_focus_ == 1) {
-        platform_.open_url(core::kUpdateRepoUrl);
+        settings_open_link();
         return;
     }
     if (settings_focus_ == 2) {
         if (update_state_ == UpdateUiState::Downloading)
             settings_cancel_download();
+        return;
+    }
+    if (settings_focus_ >= 3 && settings_focus_ <= 5) {
+        settings_toggle_action(settings_focus_ - 3);
         return;
     }
     settings_update_action();

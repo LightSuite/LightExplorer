@@ -22,6 +22,9 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <exdisp.h>
+#include <shldisp.h>
+#include <shlwapi.h>
 #include <propidl.h>
 #include <propsys.h>
 #include <wincodec.h>
@@ -414,6 +417,7 @@ bool decode_thumbnail_wic(const std::wstring& path, int px, core::CancelToken* c
     IWICImagingFactory* factory = nullptr;
     IWICBitmapDecoder* decoder = nullptr;
     IWICBitmapFrameDecode* frame = nullptr;
+    IWICBitmapSource* embedded = nullptr;
     IWICBitmapScaler* scaler = nullptr;
     IWICFormatConverter* converter = nullptr;
     do {
@@ -437,9 +441,17 @@ bool decode_thumbnail_wic(const std::wstring& path, int px, core::CancelToken* c
         const UINT th = std::max<UINT>(1, static_cast<UINT>(src_h * scale + 0.5));
         if (cancel && cancel->cancelled.load())
             break;
+        // Fast path: embedded decoder thumbnail (EXIF JPEG thumb) when it is at least as large
+        // as the requested target (never upscale a tiny embedded preview); otherwise full frame.
+        IWICBitmapSource* source = frame;
+        if (SUCCEEDED(frame->GetThumbnail(&embedded)) && embedded) {
+            UINT ew = 0, eh = 0;
+            if (SUCCEEDED(embedded->GetSize(&ew, &eh)) && ew >= tw && eh >= th)
+                source = embedded;
+        }
         if (FAILED(factory->CreateBitmapScaler(&scaler)) || !scaler)
             break;
-        if (FAILED(scaler->Initialize(frame, tw, th, WICBitmapInterpolationModeFant)))
+        if (FAILED(scaler->Initialize(source, tw, th, WICBitmapInterpolationModeFant)))
             break;
         if (FAILED(factory->CreateFormatConverter(&converter)) || !converter)
             break;
@@ -462,6 +474,7 @@ bool decode_thumbnail_wic(const std::wstring& path, int px, core::CancelToken* c
     } while (false);
     release_com(converter);
     release_com(scaler);
+    release_com(embedded);
     release_com(frame);
     release_com(decoder);
     release_com(factory);
@@ -511,19 +524,31 @@ bool decode_thumbnail(const std::wstring& path, int px, core::CancelToken* cance
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     bool ok = false;
     if (!cancel || !cancel->cancelled.load()) {
-        core::IconImage shell_thumb;
-        if (platform::shell_image::shell_thumbnail_from_path(path, px, shell_thumb,
-                                                             cancel ? &cancel->cancelled : nullptr) &&
-            shell_thumb.w > 0 && shell_thumb.h > 0 && !shell_thumb.bgra.empty()) {
-            result.w = shell_thumb.w;
-            result.h = shell_thumb.h;
-            result.bgra = std::move(shell_thumb.bgra);
-            result.ok = true;
-            ok = true;
-            if (core::is_image_file(core::file_name(path)))
-                query_image_dimensions_wic(path, result.image_w, result.image_h);
-        } else if (core::is_image_file(core::file_name(path))) {
+        const bool image = core::is_image_file(core::file_name(path));
+        auto try_shell_thumb = [&]() -> bool {
+            core::IconImage shell_thumb;
+            if (platform::shell_image::shell_thumbnail_from_path(
+                    path, px, shell_thumb, cancel ? &cancel->cancelled : nullptr) &&
+                shell_thumb.w > 0 && shell_thumb.h > 0 && !shell_thumb.bgra.empty()) {
+                result.w = shell_thumb.w;
+                result.h = shell_thumb.h;
+                result.bgra = std::move(shell_thumb.bgra);
+                result.ok = true;
+                if (image)
+                    query_image_dimensions_wic(path, result.image_w, result.image_h);
+                return true;
+            }
+            return false;
+        };
+        // Local images: WIC first (parallel, no shell mutex/COM server round-trip); shell
+        // thumbnail provider only for formats WIC cannot decode (HEIC/AVIF/RAW/SVG...). Video,
+        // audio and folder previews still use the shell provider first.
+        if (image) {
             ok = decode_thumbnail_wic(path, px, cancel, result);
+            if (!ok && (!cancel || !cancel->cancelled.load()))
+                ok = try_shell_thumb();
+        } else {
+            ok = try_shell_thumb();
         }
     }
     if (SUCCEEDED(com))
@@ -1426,6 +1451,64 @@ core::OpResult Win32Platform::create_bitmap_file(const std::wstring& dir, const 
     return r;
 }
 
+namespace {
+
+std::wstring app_shortcut_path(bool desktop)
+{
+    if (desktop) {
+        const std::wstring dir = shell_known_folder(FOLDERID_Desktop);
+        return dir.empty() ? std::wstring() : core::join_path(dir, core::explorer_desktop_shortcut_name());
+    }
+    size_t count = 0;
+    const core::ExplorerShortcutSpec* specs = core::explorer_start_menu_shortcuts(count);
+    const std::wstring dir = shell_known_folder(FOLDERID_Programs);
+    if (dir.empty() || count == 0 || !specs)
+        return std::wstring();
+    return core::join_path(dir, specs[0].file_name);
+}
+
+bool write_shell_link_file(const std::wstring& lnk_path, const std::wstring& target,
+                           const wchar_t* args, const wchar_t* description, const wchar_t* aumid)
+{
+    IShellLinkW* link = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
+                                reinterpret_cast<void**>(&link))) ||
+        !link)
+        return false;
+    link->SetPath(target.c_str());
+    if (args && *args)
+        link->SetArguments(args);
+    const std::wstring workdir = core::parent_path(target);
+    if (!workdir.empty())
+        link->SetWorkingDirectory(workdir.c_str());
+    link->SetDescription(description ? description : L"LightExplorer");
+    link->SetShowCmd(SW_SHOWNORMAL);
+    if (aumid && *aumid) {
+        static const IID kPropertyStoreIid = {
+            0x886d8eeb, 0x8cf2, 0x4446, { 0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99 } };
+        static const PROPERTYKEY kAppUserModelIdKey = {
+            { 0x9F4C2855, 0x9F79, 0x4B23, { 0xA4, 0x8E, 0xE2, 0xE1, 0xD0, 0x4C, 0xA3, 0xB1 } }, 5 };
+        IPropertyStore* store = nullptr;
+        if (SUCCEEDED(link->QueryInterface(kPropertyStoreIid, reinterpret_cast<void**>(&store))) && store) {
+            PROPVARIANT pv{};
+            pv.vt = VT_LPWSTR;
+            pv.pwszVal = const_cast<wchar_t*>(aumid);
+            if (SUCCEEDED(store->SetValue(kAppUserModelIdKey, pv)))
+                store->Commit();
+            store->Release();
+        }
+    }
+    IPersistFile* file = nullptr;
+    HRESULT hr = link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&file));
+    if (SUCCEEDED(hr) && file)
+        hr = file->Save(lnk_path.c_str(), TRUE);
+    release_com(file);
+    release_com(link);
+    return SUCCEEDED(hr);
+}
+
+}  // namespace
+
 core::OpResult Win32Platform::create_shortcut(const std::wstring& dir, const std::wstring& target,
                                               const std::wstring& name)
 {
@@ -2164,17 +2247,160 @@ void Win32Platform::show_properties(const std::wstring& path)
     ShellExecuteExW(&sei);
 }
 
+namespace {
+
+// Select file_name in the newest live Explorer shell window whose location matches folder_url.
+// Uses IShellFolderViewDual::SelectItem so the window lives in the real shell instance and keeps
+// the user's live Explorer state (pinned Quick access items, tabs, saved views).
+HWND select_file_in_matching_explorer(IShellWindows* windows, const std::wstring& folder_url,
+                                      const std::wstring& file_name)
+{
+    if (!windows || folder_url.empty() || file_name.empty())
+        return nullptr;
+    long count = 0;
+    if (FAILED(windows->get_Count(&count)))
+        return nullptr;
+    for (long i = count; i-- > 0;) {
+        VARIANT idx;
+        VariantInit(&idx);
+        idx.vt = VT_I4;
+        idx.lVal = i;
+        IDispatch* disp = nullptr;
+        HWND selected = nullptr;
+        if (SUCCEEDED(windows->Item(idx, &disp)) && disp) {
+            IWebBrowser2* browser = nullptr;
+            if (SUCCEEDED(disp->QueryInterface(IID_IWebBrowser2, reinterpret_cast<void**>(&browser))) &&
+                browser) {
+                BSTR location = nullptr;
+                if (SUCCEEDED(browser->get_LocationURL(&location)) && location &&
+                    _wcsicmp(location, folder_url.c_str()) == 0) {
+                    SHANDLE_PTR wh = 0;
+                    IDispatch* doc_disp = nullptr;
+                    if (SUCCEEDED(browser->get_HWND(&wh)) && wh &&
+                        SUCCEEDED(browser->get_Document(&doc_disp)) && doc_disp) {
+                        IShellFolderViewDual* view = nullptr;
+                        if (SUCCEEDED(doc_disp->QueryInterface(
+                                IID_IShellFolderViewDual, reinterpret_cast<void**>(&view))) &&
+                            view) {
+                            Folder* folder = nullptr;
+                            if (SUCCEEDED(view->get_Folder(&folder)) && folder) {
+                                BSTR bname = SysAllocString(file_name.c_str());
+                                FolderItem* item = nullptr;
+                                if (bname && SUCCEEDED(folder->ParseName(bname, &item)) && item) {
+                                    VARIANT vfi;
+                                    VariantInit(&vfi);
+                                    vfi.vt = VT_DISPATCH;
+                                    vfi.pdispVal = item;
+                                    // SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE |
+                                    // SVSI_FOCUSED: same selection/focus state as Explorer /select.
+                                    if (SUCCEEDED(view->SelectItem(&vfi, 0x1D)))
+                                        selected = reinterpret_cast<HWND>(wh);
+                                    VariantClear(&vfi);
+                                }
+                                if (bname)
+                                    SysFreeString(bname);
+                                release_com(folder);
+                            }
+                            release_com(view);
+                        }
+                        release_com(doc_disp);
+                    }
+                }
+                if (location)
+                    SysFreeString(location);
+                release_com(browser);
+            }
+            release_com(disp);
+        }
+        VariantClear(&idx);
+        if (selected)
+            return selected;
+    }
+    return nullptr;
+}
+
+// Ask the already-running genuine Windows Explorer shell to open a new Explorer window via
+// Shell.Application.Explore. This reuses the live shell instance/user profile state (pinned
+// Quick access items, tabs, saved views) instead of spawning an isolated explorer.exe process,
+// and bypasses our HKCU default-manager/App Paths overrides. Returns false on COM failure so the
+// caller can fall back to a direct absolute explorer.exe launch.
+bool shell_explore_existing(const std::wstring& folder, const std::wstring& select_file)
+{
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool uninit_com = SUCCEEDED(co);
+    auto finish = [&]() {
+        if (uninit_com)
+            CoUninitialize();
+    };
+    IShellDispatch* shell = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_Shell, nullptr, CLSCTX_INPROC_SERVER, IID_IShellDispatch,
+                                reinterpret_cast<void**>(&shell))) ||
+        !shell) {
+        finish();
+        return false;
+    }
+    IShellWindows* windows = nullptr;
+    CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
+                     IID_IShellWindows, reinterpret_cast<void**>(&windows));
+    std::wstring folder_url;
+    if (!select_file.empty()) {
+        wchar_t url[2048]{};
+        DWORD len = static_cast<DWORD>(std::size(url));
+        if (SUCCEEDED(UrlCreateFromPathW(folder.c_str(), url, &len, 0)) && len > 0 && url[0])
+            folder_url = url;
+    }
+
+    VARIANT vdir;
+    VariantInit(&vdir);
+    vdir.vt = VT_BSTR;
+    vdir.bstrVal = SysAllocString(folder.c_str());
+    const HRESULT hr = vdir.bstrVal ? shell->Explore(vdir) : E_OUTOFMEMORY;
+    VariantClear(&vdir);
+    release_com(shell);
+    bool ok = SUCCEEDED(hr);
+    if (ok && !select_file.empty() && windows && !folder_url.empty()) {
+        // Explore may create a new window asynchronously or focus an existing one at the same
+        // folder; poll briefly for the matching live window, then select the target file.
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            if (HWND hwnd = select_file_in_matching_explorer(windows, folder_url, select_file)) {
+                SetForegroundWindow(hwnd);
+                break;
+            }
+            Sleep(10);
+        }
+    }
+    release_com(windows);
+    finish();
+    return ok;
+}
+
+}  // namespace
+
 void Win32Platform::show_in_explorer(const std::wstring& path)
 {
-    // Launch the real Windows Explorer by absolute path with CreateProcessW so neither App Paths
-    // nor our HKCU folder/drive defaults can loop back into LightExplorer.
+    // Prefer asking the live Windows Explorer shell to open the folder (Shell.Application.Explore)
+    // so the window lives in the real shell instance and sees the user's current Explorer state
+    // (pinned Quick access entries, tabs, saved views). Direct explorer.exe launching can create
+    // an isolated process that looks stale relative to Explorer's live state and would also be
+    // vulnerable to our HKCU default-manager/App Paths overrides. Fallback: absolute explorer.exe.
+    const bool this_pc = core::is_this_pc(path) || path.empty();
+    const std::wstring normalized = this_pc ? std::wstring() : core::normalize_path_lexical(path);
+    const bool is_folder = this_pc || core::is_drive_root(normalized) || dir_exists(normalized);
+    const std::wstring target_folder =
+        this_pc ? std::wstring(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") : normalized;
+    const std::wstring select_file = is_folder ? std::wstring() : core::file_name(normalized);
+    if (shell_explore_existing(target_folder, select_file))
+        return;
+
+    // Fallback when the shell COM object is unavailable: launch the real explorer.exe by
+    // absolute path with CreateProcessW so neither App Paths nor HKCU defaults loop back.
     std::wstring params;
-    if (core::is_this_pc(path) || path.empty())
+    if (this_pc)
         params = L"shell:MyComputerFolder";
-    else if (core::is_drive_root(path) || dir_exists(path))
-        params = L"\"" + core::normalize_path_lexical(path) + L"\"";
+    else if (is_folder)
+        params = L"\"" + normalized + L"\"";
     else
-        params = L"/select,\"" + core::normalize_path_lexical(path) + L"\"";
+        params = L"/select,\"" + normalized + L"\"";
     wchar_t windir[MAX_PATH]{};
     const UINT n = GetWindowsDirectoryW(windir, MAX_PATH);
     if (n == 0 || n >= MAX_PATH)
@@ -2831,9 +3057,80 @@ void Win32Platform::save_settings(const core::Settings& settings)
 
 void Win32Platform::open_url(const std::wstring& url)
 {
+    if (dev_)
+        return;  // DEV sandbox: never launch external links/shell state
     if (url.rfind(L"https://", 0) != 0 && url.rfind(L"http://", 0) != 0)
         return;
     ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+bool Win32Platform::app_shortcut_present(bool desktop) const
+{
+    const std::wstring path = app_shortcut_path(desktop);
+    return !path.empty() && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+core::OpResult Win32Platform::set_app_shortcut(bool desktop, bool enable)
+{
+    core::OpResult r;
+    if (dev_) {
+        r.error = L"Shortcut changes are blocked in the DEV sandbox.";
+        return r;
+    }
+    const std::wstring target = exe_path();
+    const bool explicit_aumid = use_explicit_taskbar_aumid();
+    const wchar_t* aumid = explicit_aumid ? core::app_identity(false).aumid : nullptr;
+    if (desktop) {
+        const std::wstring path = app_shortcut_path(true);
+        if (path.empty()) {
+            r.error = L"Could not locate the Desktop folder.";
+            return r;
+        }
+        if (enable) {
+            if (!write_shell_link_file(path, target, L"", L"LightExplorer", aumid)) {
+                r.error = L"Could not create the Desktop shortcut.";
+                return r;
+            }
+        } else if (!DeleteFileW(path.c_str())) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+                r.error = L"Could not remove the Desktop shortcut.";
+                return r;
+            }
+        }
+        r.ok = true;
+        r.path = path;
+        return r;
+    }
+    const std::wstring dir = shell_known_folder(FOLDERID_Programs);
+    size_t count = 0;
+    const core::ExplorerShortcutSpec* specs = core::explorer_start_menu_shortcuts(count);
+    if (dir.empty() || count == 0 || !specs) {
+        r.error = L"Could not locate the Start Menu folder.";
+        return r;
+    }
+    if (enable && !CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        r.error = L"Could not locate the Start Menu folder.";
+        return r;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const std::wstring path = core::join_path(dir, specs[i].file_name);
+        if (enable) {
+            if (!write_shell_link_file(path, target, specs[i].args, specs[i].description, aumid)) {
+                r.error = L"Could not create all Start Menu shortcuts.";
+                return r;
+            }
+        } else if (!DeleteFileW(path.c_str())) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+                r.error = L"Could not remove all Start Menu shortcuts.";
+                return r;
+            }
+        }
+    }
+    r.ok = true;
+    r.path = core::join_path(dir, specs[0].file_name);
+    return r;
 }
 
 // ---- Explicit in-app updates (GitHub Releases; blocked in DEV) ----

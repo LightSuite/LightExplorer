@@ -1131,6 +1131,7 @@ void ExplorerApp::layout_columns_dialog()
 void ExplorerApp::layout_settings()
 {
     layout_.settings_rect = {};
+    layout_.settings_prefs_card = {};
     layout_.settings_card = {};
     layout_.settings_close = {};
     layout_.settings_link = {};
@@ -1143,6 +1144,10 @@ void ExplorerApp::layout_settings()
     layout_.settings_update = {};
     layout_.settings_cancel = {};
     layout_.settings_progress = {};
+    for (int i = 0; i < 3; ++i) {
+        layout_.settings_toggle_rows[i] = {};
+        layout_.settings_toggle_switches[i] = {};
+    }
     if (!settings_active_)
         return;
     const int pad = S(kSettingsPad);
@@ -1155,20 +1160,27 @@ void ExplorerApp::layout_settings()
     const int name_h = S(kAppSubtitleLine);
     const int caption_h = S(kAppCaptionLine);
     const int body_h = S(kAppBodyLine);
+    const int card_title_h = S(kAppSubtitleLine);
     const int tile_s = S(40);
     const int identity_h = name_h + caption_h + body_h;
+    const int toggle_row_h = S(32);
+    const int sw_w = S(40);
+    const int sw_h = S(20);
 
-    // Vertical flow: window margin, title, identity block, GitHub link, Updates card, bottom margin.
+    // Vertical flow: margin, title, identity, GitHub button, Preferences card, Updates card, margin.
     int y = pad;
     const int title_top = y;
     y += title_h + S(kSettingsCardGap);
     const int identity_top = y;
     y += std::max(tile_s, identity_h);
-    const int link_top = y + S(4);
-    y = link_top + body_h + S(kSettingsCardGap);
+    const int link_h = S(kButtonH);
+    const int link_top = y + S(12);
+    y = link_top + link_h + S(kSettingsCardGap);
+    const int prefs_top = y;
+    const int prefs_h = card_pad + card_title_h + S(8) + 3 * toggle_row_h + card_pad;
+    y += prefs_h + S(kSettingsCardGap);
     const int card_top = y;
 
-    const int card_title_h = S(kAppSubtitleLine);
     const auto status_lines = text_wrap_measure(fonts_.app_body, settings_status_text(), card_inner_w, 2);
     const int status_h = std::max(1, static_cast<int>(status_lines.size())) * body_h;
     const bool show_progress = update_state_ == UpdateUiState::Downloading ||
@@ -1197,8 +1209,24 @@ void ExplorerApp::layout_settings()
                              t + identity_top + name_h + caption_h };
     layout_.settings_tagline = { text_l, t + identity_top + name_h + caption_h, text_r,
                                  t + identity_top + name_h + caption_h + body_h };
-    // Link sits under the tagline, aligned with its text column (not the panel/title edge).
-    layout_.settings_link = { text_l, t + link_top, text_r, t + link_top + body_h };
+    // Standard GitHub button sits under the tagline, aligned with its text column.
+    const int label_w = static_cast<int>(text_measure(fonts_.app_body_strong, kAboutGithubLabel).cx);
+    const int link_w = std::min(text_r - text_l, std::max(S(96), label_w + S(24)));
+    layout_.settings_link = { text_l, t + link_top, text_l + link_w, t + link_top + link_h };
+
+    layout_.settings_prefs_card = { l + pad, t + prefs_top, l + w - pad, t + prefs_top + prefs_h };
+    const int prefs_inner_l = layout_.settings_prefs_card.left + card_pad;
+    const int prefs_inner_r = layout_.settings_prefs_card.right - card_pad;
+    const int rows_top = layout_.settings_prefs_card.top + card_pad + card_title_h + S(8);
+    for (int i = 0; i < 3; ++i) {
+        const int row_top = rows_top + i * toggle_row_h;
+        layout_.settings_toggle_rows[i] = { prefs_inner_l, row_top, prefs_inner_r, row_top + toggle_row_h };
+        layout_.settings_toggle_switches[i] = {
+            prefs_inner_r - sw_w, row_top + (toggle_row_h - sw_h) / 2, prefs_inner_r,
+            row_top + (toggle_row_h - sw_h) / 2 + sw_h
+        };
+    }
+
     layout_.settings_card = { l + pad, t + card_top, l + w - pad, t + card_bottom };
     const int inner_l = layout_.settings_card.left + card_pad;
     const int inner_r = layout_.settings_card.right - card_pad;
@@ -1262,9 +1290,10 @@ void ExplorerApp::layout_folder_options()
     auto group_height = [&](int rows, int extra_h) {
         return group_top_pad + group_title_h + S(4) + rows * row_h + extra_h + group_bottom_pad;
     };
+    const int pins_button_gap = S(8);  // breathing room between the stacked Quick access buttons
     const int general_browse_h = group_height(2, 0);
     const int general_click_h = group_height(2, 0);
-    const int general_pins_h = group_height(2, 0);
+    const int general_pins_h = group_height(2, pins_button_gap);
     const int view_files_h = group_height(6, S(kAppBodyLine));  // 4 checkboxes + 2 radios + label
     const int view_nav_h = group_height(2, 0);
     const int general_content_h =
@@ -1304,9 +1333,10 @@ void ExplorerApp::layout_folder_options()
             S(96), static_cast<int>(text_measure(fonts_.app_body_strong,
                                                  L"Restore Quick access defaults").cx) +
                        S(24));
-        layout_.fo_restore_quick = { layout_.fo_group_pins.left + S(12), row_top + row_h,
+        const int second_top = row_top + row_h + pins_button_gap;
+        layout_.fo_restore_quick = { layout_.fo_group_pins.left + S(12), second_top,
                                      layout_.fo_group_pins.left + S(12) + restore_w,
-                                     row_top + 2 * row_h };
+                                     second_top + row_h };
     }
 
     // View tab groups.

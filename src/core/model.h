@@ -161,6 +161,7 @@ struct Settings {
     bool details_pane = false;
     bool preview_pane = false;
     bool show_in_taskbar = true;
+    bool restore_tabs_on_startup = true;  // restore persisted tabs/active tab on fresh launch
     int nav_pane_width = 197;  // resizable navigation pane (160..420 logical px)
     int pane_width = 275;       // details pane width (220..640 logical px)
     int preview_pane_width = 320;  // resizable preview pane width (220..640 logical px)

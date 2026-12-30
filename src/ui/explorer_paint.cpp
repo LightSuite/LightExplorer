@@ -199,9 +199,8 @@ void ExplorerApp::draw_thumb_or_icon(Canvas& c, const core::FileEntry& e, const 
 {
     const int bw = rect_w(box);
     const int bh = rect_h(box);
-    // Image files and audio (embedded album art/folder thumbnails) get shell/WIC thumbnails
-    // in every view; folders request shell content previews when the cell is at least 32
-    // logical px (grid/tiles/content).
+    // Image/video/audio files get WIC/shell thumbnails in every view; folders request shell
+    // content previews when the cell is at least 32 logical px (grid/tiles/content).
     // "Always show icons, never thumbnails" suppresses folder previews and file thumbnails.
     allow_thumb = allow_thumb && !always_show_icons_;
     const bool dir_preview = allow_thumb && e.is_dir && icon_px >= S(32);
@@ -224,11 +223,42 @@ void ExplorerApp::draw_thumb_or_icon(Canvas& c, const core::FileEntry& e, const 
                 return;
             }
         }
-        // Audio/image thumbnails: while the async thumbnail is still loading do not draw the
-        // generic blue music/photo icon first (it blinked before album art/photo arrived).
-        // Only fall back to the generic icon once the thumbnail resolved as unavailable.
-        if (file_thumb && thumb_cache_.count(key) == 0)
+        if (file_thumb) {
+            if (thumb_cache_.count(key) == 0) {
+                // Pending thumbnail: calm skeleton plate instead of blank/white generic icon.
+                const int inset = std::max(S(1), std::min(bw, bh) / 10);
+                const RECT plate{ box.left + inset, box.top + inset, box.right - inset, box.bottom - inset };
+                if (plate.right > plate.left && plate.bottom > plate.top) {
+                    const int rad = std::min(S(4), std::min(rect_w(plate), rect_h(plate)) / 4);
+                    c.round_fill(plate.left, plate.top, plate.right, plate.bottom, rad,
+                                 blend_color(theme_.content, theme_.card_hover, 0.55));
+                    if (icon_px >= S(32)) {
+                        const int mark = std::max(S(4), icon_px / 5);
+                        const int cx = (plate.left + plate.right) / 2;
+                        const int cy = (plate.top + plate.bottom) / 2;
+                        const COLORREF mark_col = blend_color(theme_.card_hover, theme_.text_tertiary, 0.45);
+                        c.fill_rect(cx - mark, cy + mark / 3, cx + mark, cy + mark / 3 + std::max(S(1), mark / 5),
+                                    mark_col);
+                        c.line(cx - mark, cy + mark / 3, cx - mark / 4, cy - mark / 3,
+                               std::max(S(1), S(1)), mark_col);
+                        c.line(cx - mark / 4, cy - mark / 3, cx + mark / 8, cy + mark / 6,
+                               std::max(S(1), S(1)), mark_col);
+                        c.line(cx + mark / 8, cy + mark / 6, cx + mark / 2, cy - mark / 5,
+                               std::max(S(1), S(1)), mark_col);
+                        c.line(cx + mark / 2, cy - mark / 5, cx + mark, cy + mark / 3,
+                               std::max(S(1), S(1)), mark_col);
+                        c.fill_circle(cx + mark / 2, cy - mark / 2, std::max(S(1), mark / 5), mark_col);
+                    }
+                }
+                return;
+            }
+            // Thumbnail resolved as unavailable: stable media fallback art (never a generic
+            // text-page icon or a second icon swap for image/video/audio files).
+            const int ix = box.left + (bw - icon_px) / 2;
+            const int iy = box.top + (bh - icon_px) / 2;
+            draw_file_icon_fallback(c, e, ix, iy, icon_px, &fonts_);
             return;
+        }
     }
     const int ix = box.left + (bw - icon_px) / 2;
     const int iy = box.top + (bh - icon_px) / 2;
@@ -2348,11 +2378,16 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, int level)
                                  : classic_ctx ? fonts_.menu_classic : fonts_.menu;
         const int label_l = it.rect.left + S(st.text_x);
         const int short_r = it.rect.right - S(it.submenu != MenuKind::None ? st.chevron_right + 10 : 12);
+        // Optical lift: flyout/dropdown and modern menu text sits on the icon/bullet axis; the
+        // DirectWrite line box centers ~1 logical px low at the 14 px menu font.
+        const int text_lift = (st.flyout || modern) ? S(kMenuTextLift) : 0;
+        const int text_top = it.rect.top - text_lift;
+        const int text_bottom = it.rect.bottom - text_lift;
         int label_r = short_r;
         if (modern) {
             if (!it.shortcut.empty()) {
                 const int sx = it.rect.left + S(st.shortcut_x);
-                c.text(fonts_.body, it.shortcut, RECT{ sx, it.rect.top, it.rect.right - S(12), it.rect.bottom },
+                c.text(fonts_.body, it.shortcut, RECT{ sx, text_top, it.rect.right - S(12), text_bottom },
                        DT_LEFT | DT_END_ELLIPSIS,
                        it.enabled ? theme_.menu_modern_shortcut : theme_.menu_disabled);
                 label_r = std::min(label_r, sx - S(8));
@@ -2360,7 +2395,7 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, int level)
         } else if (!classic_ctx && !it.shortcut.empty()) {
             // Classic shell menus do not render keyboard shortcuts; flyouts/column/edit menus do.
             const int sw = static_cast<int>(text_measure(menu_font, it.shortcut).cx);
-            c.text(menu_font, it.shortcut, RECT{ label_l, it.rect.top, short_r, it.rect.bottom },
+            c.text(menu_font, it.shortcut, RECT{ label_l, text_top, short_r, text_bottom },
                    DT_RIGHT | DT_END_ELLIPSIS,
                    it.enabled ? theme_.menu_shortcut : theme_.menu_disabled);
             label_r = std::max(label_l, short_r - sw - S(16));
@@ -2369,7 +2404,7 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, int level)
         if (it.bold && !modern)
             f.weight = 600;
         label_r = std::max(label_l, label_r);
-        c.text(f, it.label, RECT{ label_l, it.rect.top, label_r, it.rect.bottom }, DT_LEFT | DT_END_ELLIPSIS, text_col);
+        c.text(f, it.label, RECT{ label_l, text_top, label_r, text_bottom }, DT_LEFT | DT_END_ELLIPSIS, text_col);
         if (it.submenu != MenuKind::None) {
             // Thin neutral chevron: modern ~18 px from right at y-center; classic same 4x7 shape.
             const int ccx = it.rect.right - S(st.chevron_right);
@@ -2528,11 +2563,6 @@ void ExplorerApp::paint_folder_options(Canvas& c)
         const RECT row = layout_.fo_option_rects[static_cast<size_t>(id)];
         if (rect_empty(row))
             return;
-        const bool hovered = hover_.kind == Hit::Kind::FolderOptionsRow &&
-                             hover_.index == static_cast<int>(id);
-        if (hovered)
-            c.round_fill(row.left + S(2), row.top + S(2), row.right - S(2), row.bottom - S(2), S(2),
-                         theme_.cmd_hover);
         const int ix = row.left + S(8);
         const int iy = row.top + (row_h - box_s) / 2;
         const RECT box{ ix, iy, ix + box_s, iy + box_s };
@@ -2675,29 +2705,89 @@ void ExplorerApp::paint_settings(Canvas& c)
     }
     c.text(fonts_.app_subtitle, L"LightExplorer", layout_.settings_name,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
-    c.text(fonts_.app_caption, L"Version " LIGHTEXPLORER_VERSION_WIDE, layout_.settings_sub,
+    c.text(fonts_.app_caption, L"Version " LIGHTEXPLORER_VERSION_WIDE L" \u00b7 MIT License",
+           layout_.settings_sub,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
     c.text(fonts_.app_body, L"Native Windows 11 file manager \u00b7 Created by Daniel Khadour",
            layout_.settings_tagline,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
 
-    // GitHub link (clickable/focusable).
+    // Standard neutral GitHub button (rest, hover, pressed, focus).
     const RECT link = layout_.settings_link;
-    const bool link_focus = settings_focus_ == 1 && settings_focus_visible_;
     if (!rect_empty(link)) {
-        // Plain accent link: no hover pill/background and no underline; keyboard focus keeps
-        // only the thin focus ring for accessibility.
-        c.text(fonts_.app_body, L"github.com/LightSuite/LightExplorer", link,
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.accent);
-        if (link_focus)
+        const bool hover = hover_.kind == Hit::Kind::SettingsLink;
+        const bool pressed = hover && (GetKeyState(VK_LBUTTON) & 0x8000) != 0;
+        const COLORREF fill = pressed ? blend_color(theme_.control, theme_.text, 0.12)
+                                      : (hover ? theme_.cmd_hover : theme_.control);
+        c.boxed(link.left, link.top, link.right, link.bottom, S(4), fill, theme_.control_border);
+        c.text(fonts_.app_body_strong, kAboutGithubLabel, link,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+               theme_.menu_text);
+        if (settings_focus_ == 1 && settings_focus_visible_)
             focus_ring(link);
+    }
+
+    // Startup & shortcuts card: three standard 40x20 toggles (label left, switch right).
+    const int card_pad = S(kSettingsCardPad);
+    const RECT prefs = layout_.settings_prefs_card;
+    if (!rect_empty(prefs)) {
+        c.boxed(prefs.left, prefs.top, prefs.right, prefs.bottom, S(kSettingsCardRadius),
+                theme_.card, theme_.card_border);
+        const int prefs_l = prefs.left + card_pad;
+        const int prefs_r = prefs.right - card_pad;
+        c.text(fonts_.app_subtitle, L"Startup & shortcuts",
+               RECT{ prefs_l, prefs.top + card_pad, prefs_r,
+                     prefs.top + card_pad + S(kAppSubtitleLine) },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.menu_text);
+        static const wchar_t* const kLabels[3] = {
+            L"Restore previous tabs on startup", L"Desktop shortcut", L"Start Menu shortcut"
+        };
+        const bool values[3] = { restore_tabs_on_startup_, desktop_shortcut_, start_menu_shortcut_ };
+        for (int i = 0; i < 3; ++i) {
+            const RECT row = layout_.settings_toggle_rows[i];
+            const RECT sw = layout_.settings_toggle_switches[i];
+            if (rect_empty(row) || rect_empty(sw))
+                continue;
+            const bool enabled = settings_toggle_enabled(i);
+            const bool on = values[i];
+            const bool hot = hover_.kind == Hit::Kind::SettingsToggle && hover_.index == i;
+            const bool pressed = hot && settings_pressed_toggle_ == i;
+            c.text(fonts_.app_body, kLabels[i],
+                   RECT{ row.left + S(8), row.top, sw.left - S(12), row.bottom },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                   enabled ? theme_.menu_text : theme_.text_disabled);
+            COLORREF track = on ? theme_.accent : theme_.control;
+            COLORREF edge = on ? track : theme_.control_border;
+            COLORREF thumb = on ? theme_.on_accent : theme_.text_secondary;
+            if (!enabled) {
+                track = blend_color(theme_.control, theme_.dialog_bg, 0.45);
+                edge = blend_color(theme_.control_border, theme_.dialog_bg, 0.45);
+                thumb = blend_color(theme_.text_secondary, theme_.dialog_bg, 0.55);
+            } else if (on) {
+                if (pressed)
+                    track = theme_.accent_pressed;
+                else if (hot)
+                    track = blend_color(theme_.accent, theme_.on_accent, 0.12);
+                edge = track;
+            } else if (pressed) {
+                track = blend_color(theme_.control, theme_.text, 0.10);
+            } else if (hot) {
+                track = blend_color(theme_.control, theme_.text, 0.06);
+            }
+            c.boxed(sw.left, sw.top, sw.right, sw.bottom, S(10), track, edge);
+            const int thumb_s = S(12);
+            const int thumb_x = on ? sw.right - S(4) - thumb_s : sw.left + S(4);
+            const int thumb_y = sw.top + (sw.bottom - sw.top - thumb_s) / 2;
+            c.round_fill(thumb_x, thumb_y, thumb_x + thumb_s, thumb_y + thumb_s, S(6), thumb);
+            if (settings_focus_ == 3 + i && settings_focus_visible_ && enabled)
+                focus_ring(sw);
+        }
     }
 
     // Updates card (height already computed from content in layout_settings).
     const RECT card = layout_.settings_card;
     if (rect_empty(card))
         return;
-    const int card_pad = S(kSettingsCardPad);
     c.boxed(card.left, card.top, card.right, card.bottom, S(kSettingsCardRadius), theme_.card,
             theme_.card_border);
     const int inner_l = card.left + card_pad;

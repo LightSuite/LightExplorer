@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/file_change.h"
 #include "core/model.h"
 #include "core/picker_protocol.h"
 #include "core/platform.h"
@@ -313,10 +314,13 @@ struct Layout {
     RECT col_dialog_rect{}, col_dialog_ok{}, col_dialog_cancel{};
     std::vector<RECT> col_dialog_rows;
 
-    // Settings overlay (Win11 Fluent panel rendered in-window).
-    RECT settings_rect{}, settings_card{}, settings_close{}, settings_link{};
+    // Settings / About overlay (Win11 Fluent panel rendered in-window).
+    RECT settings_rect{}, settings_prefs_card{}, settings_card{}, settings_close{}, settings_link{};
     RECT settings_tile{}, settings_name{}, settings_sub{}, settings_tagline{}, settings_status{}, settings_note{};
     RECT settings_update{}, settings_cancel{}, settings_progress{};
+    // Indexed by SettingsToggleItem: 0 = restore tabs, 1 = Desktop shortcut, 2 = Start Menu shortcut.
+    RECT settings_toggle_rows[3]{};
+    RECT settings_toggle_switches[3]{};
 
     // Folder Options dialog (Windows Folder Options style; single source for paint + hit-test).
     RECT fo_rect{}, fo_page{};
@@ -456,7 +460,8 @@ struct Hit {
         ColumnDialogRow, ColumnDialogOk, ColumnDialogCancel,
         FolderOptionsTab, FolderOptionsRow, FolderOptionsOk, FolderOptionsApply, FolderOptionsCancel,
         FolderOptionsRestore, FolderOptionsImportPins, FolderOptionsRestoreQuick,
-        SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink, PickerSelect, PickerCancel,
+        SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink, SettingsToggle,
+        PickerSelect, PickerCancel,
         PickerOrganize, PickerNewFolder, PickerView, PickerHelp, PickerField, PickerFilter,
         PickerHelpClose, PickerOverwriteYes, PickerOverwriteNo,
     };
@@ -550,6 +555,9 @@ public:
     void go_forward();
     void go_up();
     void refresh();
+    void mark_inactive_tabs_stale();
+    void mark_inactive_tabs_for_change(core::FileChangeKind kind, const std::wstring& item1,
+                                       const std::wstring& item2);
     void new_tab();
     void reopen_closed_tab();
     void open_in_new_tab(const std::wstring& path);
@@ -570,6 +578,7 @@ public:
     // ---- Settings / updates ----
     void open_settings();
     void close_settings();
+    static constexpr const wchar_t* kAboutGithubLabel = L"LightExplorer on GitHub";
     bool settings_active() const { return settings_active_; }
     UpdateUiState update_state() const { return update_state_; }
     const std::wstring& update_status() const { return update_status_; }
@@ -577,6 +586,7 @@ public:
     int settings_focus() const { return settings_focus_; }
     bool settings_focus_visible() const { return settings_focus_visible_; }
     bool settings_update_enabled() const;
+    bool settings_toggle_enabled(int index) const;
     bool settings_cancel_visible() const { return settings_active_ && update_state_ == UpdateUiState::Downloading; }
     // Drives the Updates card (primary adaptive action / cancel / focus activation).
     void settings_update_action();
@@ -942,6 +952,9 @@ private:
     void settings_move_focus(int delta);
     void settings_activate_focus();
     void settings_clamp_focus();
+    void settings_toggle_action(int index);
+    void settings_open_link();
+    std::vector<int> settings_focus_order() const;
     void cmd_add_favorite();
     void cmd_copy_path();
     void cmd_select_none();
@@ -1265,7 +1278,13 @@ private:
 
     bool settings_active_ = false;
     bool settings_focus_visible_ = false;
-    int settings_focus_ = 0;  // 0 = adaptive update button, 1 = GitHub link, 2 = Cancel (downloading)
+    // 0 = adaptive update button, 1 = GitHub link, 2 = Cancel (downloading), 3..5 = toggles
+    // (restore tabs, Desktop shortcut, Start Menu shortcut).
+    int settings_focus_ = 0;
+    int settings_pressed_toggle_ = -1;
+    bool restore_tabs_on_startup_ = true;
+    bool desktop_shortcut_ = false;
+    bool start_menu_shortcut_ = false;
     UpdateUiState update_state_ = UpdateUiState::Idle;
     std::wstring update_status_;
     std::wstring update_latest_version_;

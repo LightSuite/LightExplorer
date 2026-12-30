@@ -318,10 +318,11 @@ private:
 }  // namespace
 
 MainWindow::MainWindow(HINSTANCE instance, bool dev, std::wstring start_path, int picker_mode,
-                       std::wstring picker_out, bool secondary_instance, bool activate_on_show)
+                       std::wstring picker_out, bool secondary_instance, bool activate_on_show,
+                       bool explicit_new_window)
     : instance_(instance), dev_(dev), secondary_instance_(secondary_instance),
-      activate_on_show_(activate_on_show), start_path_(std::move(start_path)), picker_mode_(picker_mode),
-      picker_out_(std::move(picker_out))
+      activate_on_show_(activate_on_show), explicit_new_window_(explicit_new_window),
+      start_path_(std::move(start_path)), picker_mode_(picker_mode), picker_out_(std::move(picker_out))
 {
 }
 
@@ -464,11 +465,16 @@ bool MainWindow::create()
 
     // Read the saved window placement before the app falls back to defaults.
     const core::Settings saved = platform_->load_settings();
-    app_->initialize(picker_mode_ == 0);
+    // Fresh launch restores the persisted session (when enabled); explicit new windows,
+    // pickers and path launches stay single-tab (This PC / requested path).
+    const bool fresh_window = picker_mode_ != 0 || explicit_new_window_ || !start_path_.empty();
+    app_->initialize(fresh_window);
     if (picker_mode_ != 0)
         app_->set_picker_mode(picker_mode_, picker_out_);
-    if (!picker && !start_path_.empty())
+    if (!picker && !start_path_.empty()) {
         app_->navigate(start_path_);
+        sync_folder_watch_path();
+    }
     if (picker) {
         const int pw = std::min(MulDiv(ui::metrics::kPickerW, dpi_, 96),
                                 std::max(MulDiv(320, dpi_, 96), static_cast<int>(monitor_work_.right - monitor_work_.left)));
@@ -614,11 +620,11 @@ void MainWindow::handle_shell_change(WPARAM wparam, LPARAM lparam)
     };
     bool affects = false;
     for (const BitKind& bk : kBits) {
-        if ((mask & static_cast<uint32_t>(bk.bit)) != 0 &&
-            core::file_change_affects_folder(bk.kind, item1, item2, folder)) {
+        if ((mask & static_cast<uint32_t>(bk.bit)) == 0)
+            continue;
+        if (core::file_change_affects_folder(bk.kind, item1, item2, folder))
             affects = true;
-            break;
-        }
+        app_->mark_inactive_tabs_for_change(bk.kind, item1, item2);
     }
     if (!affects)
         return;
@@ -1105,6 +1111,8 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         handle_shell_change(wparam, lparam);
         return 0;
     case kWmFolderWatch:
+        if (app_)
+            app_->mark_inactive_tabs_stale();
         schedule_shell_refresh();
         return 0;
     case WM_SIZE: {
@@ -1395,8 +1403,10 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (cds && cds->dwData == 0x4C454E41UL && cds->lpData && cds->cbData >= sizeof(wchar_t) &&
             app_) {
             const std::wstring path(static_cast<const wchar_t*>(cds->lpData));
-            if (!path.empty())
+            if (!path.empty()) {
                 app_->navigate(path);
+                sync_folder_watch_path();
+            }
             return TRUE;
         }
         return FALSE;

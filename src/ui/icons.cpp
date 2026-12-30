@@ -822,6 +822,18 @@ void draw_file_icon_art(Canvas& c, int ss, const core::FileEntry& entry, int x, 
         a.box(4.2f, 5.2f, 11.8f, 11.0f, 0.5f, RGB(60, 98, 137), RGB(196, 184, 130));
         return;
     }
+    if (core::is_video_file(entry.name)) {
+        a.rr(2.0f, 4.0f, 14.0f, 12.0f, 1.6f, RGB(56, 77, 120));
+        a.tri_right(10.2f, 8.0f, 6.8f, 4.2f, RGB(244, 246, 250));
+        return;
+    }
+    if (core::is_audio_file(entry.name)) {
+        a.rr(2.0f, 3.2f, 14.0f, 13.4f, 1.6f, RGB(80, 104, 150));
+        a.disc(6.6f, 10.6f, 1.7f, RGB(244, 246, 250));
+        a.ln(8.0f, 10.6f, 8.0f, 5.0f, 1.3f, RGB(244, 246, 250));
+        a.ln(8.0f, 5.0f, 11.2f, 5.8f, 1.3f, RGB(244, 246, 250));
+        return;
+    }
     if (ext == L".exe" || ext == L".msi" || ext == L".com") {
         spiral_notepad(a);
         return;

@@ -94,6 +94,8 @@ public:
     void release_shell_context_menu() override;
     void open_in_notepad(const std::wstring& path) override;
     void open_url(const std::wstring& url) override;
+    bool app_shortcut_present(bool desktop) const override;
+    core::OpResult set_app_shortcut(bool desktop, bool enable) override;
     void check_for_updates(std::function<void(core::UpdateCheckResult)> done) override;
     void download_update(std::function<void(int)> progress,
                          std::function<void(core::UpdateDownloadResult)> done) override;
@@ -168,6 +170,9 @@ public:
 
     bool dev_flag = false;
     bool light_compressor = false;
+    bool desktop_shortcut = true;
+    bool start_menu_shortcut = true;
+    bool fail_shortcut = false;
     std::wstring onedrive_folder_path = L"C:\\Users\\Alex\\OneDrive";
     bool folder_verb = false;
     bool default_manager = false;

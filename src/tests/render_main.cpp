@@ -788,9 +788,11 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         fake.folder_verb = active || partial;
         fake.default_manager = active;
         click_rect(app, app.layout().btn_more);
-        if (app.menus().empty() || app.menus()[0].items.size() <= 9)
+        const MenuItem* opts_item =
+            app.menus().empty() ? nullptr : menu_item_by_label(app.menus()[0], L"Options");
+        if (!opts_item)
             return false;
-        click_rect(app, app.menus()[0].items[9].rect);
+        click_rect(app, opts_item->rect);
         if (app.menus().size() != 2 || app.menus()[1].kind != MenuKind::MoreOptions)
             return false;
         const MenuItem* verb = menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu");
@@ -1549,28 +1551,36 @@ void flow_menus(FlowReport& r)
           static_cast<int>(app.layout().content_viewport.bottom - 30));
     r.check("new_menu_outside_closes", app.menus().empty());
 
-    // More menu (reference layout) + Options submenu + DEV walls.
+    // More menu (logical order; Folder Options directly in this dropdown) + Options submenu.
     click_rect(app, app.layout().btn_more);
     const bool more_ok = app.menus().size() == 1 && app.menus()[0].kind == MenuKind::More &&
-                         app.menus()[0].items.size() == 12 &&
-                         app.menus()[0].items[0].label == L"Compress to ZIP file" &&
-                         app.menus()[0].items[1].label == L"Unpin from Quick access" &&
-                         app.menus()[0].items[1].checked &&  // Documents is a pinned default
-                         app.menus()[0].items[2].label == L"Copy path" &&
-                         app.menus()[0].items[4].label == L"Select all" &&
-                         app.menus()[0].items[5].label == L"Select none" &&
-                         app.menus()[0].items[6].label == L"Invert selection" &&
+                         app.menus()[0].items.size() == 14 &&
+                         app.menus()[0].items[0].label == L"Select all" &&
+                         app.menus()[0].items[1].label == L"Select none" &&
+                         app.menus()[0].items[2].label == L"Invert selection" &&
+                         app.menus()[0].items[3].kind == MenuItem::Kind::Separator &&
+                         app.menus()[0].items[4].label == L"Copy path" &&
+                         app.menus()[0].items[5].label == L"Unpin from Quick access" &&
+                         app.menus()[0].items[5].checked &&  // Documents is a pinned default
+                         app.menus()[0].items[6].kind == MenuItem::Kind::Separator &&
+                         app.menus()[0].items[7].label == L"Compress to ZIP file" &&
                          app.menus()[0].items[8].label == L"Properties" &&
-                         app.menus()[0].items[9].label == L"Options" &&
-                         app.menus()[0].items[9].submenu == MenuKind::MoreOptions &&
-                         app.menus()[0].items[10].kind == MenuItem::Kind::Separator &&
-                         app.menus()[0].items[11].label == L"About" &&
-                         app.menus()[0].items[11].command == Command::MoreSettings &&
-                         app.menus()[0].items[11].icon == IconId::MoreOptions &&
-                         !app.menus()[0].items[0].enabled;  // nothing selected yet
+                         app.menus()[0].items[9].kind == MenuItem::Kind::Separator &&
+                         app.menus()[0].items[10].label == L"Folder Options..." &&
+                         app.menus()[0].items[10].command == Command::MoreFolderOptions &&
+                         app.menus()[0].items[11].label == L"Options" &&
+                         app.menus()[0].items[11].submenu == MenuKind::MoreOptions &&
+                         app.menus()[0].items[12].kind == MenuItem::Kind::Separator &&
+                         app.menus()[0].items[13].label == L"About" &&
+                         app.menus()[0].items[13].command == Command::MoreSettings &&
+                         app.menus()[0].items[13].icon == IconId::MoreOptions &&
+                         !app.menus()[0].items[7].enabled;  // nothing selected yet
     r.check("more_menu_open", more_ok);
-    if (!app.menus().empty())
-        app.mouse_move(cx(app.menus()[0].items[9].rect), cy(app.menus()[0].items[9].rect));
+    if (!app.menus().empty()) {
+        const MenuItem* opt = menu_item_by_label(app.menus()[0], L"Options");
+        if (opt)
+            app.mouse_move(cx(opt->rect), cy(opt->rect));
+    }
     clock_ms += 501;
     app.animation_tick();
     const MenuItem* opts_taskbar =
@@ -1580,17 +1590,22 @@ void flow_menus(FlowReport& r)
     const MenuItem* opts_modern =
         app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Windows 11 context menu") : nullptr;
     r.check("more_options_submenu", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::MoreOptions &&
-                                        app.menus()[1].items.size() == 9 && opts_folder && opts_taskbar &&
+                                        app.menus()[1].items.size() == 7 && !opts_folder && opts_taskbar &&
                                         opts_modern && opts_modern->toggle && !opts_modern->checked &&
-                                        app.menus()[1].items[0].label == L"Folder Options..." &&
-                                        app.menus()[1].items[1].kind == MenuItem::Kind::Separator &&
-                                        opts_taskbar->checked && opts_taskbar->toggle);
+                                        app.menus()[1].items[0].label == L"Refresh" &&
+                                        app.menus()[1].items[1].label == L"Open in Windows Explorer" &&
+                                        app.menus()[1].items[2].kind == MenuItem::Kind::Separator &&
+                                        opts_taskbar->checked && opts_taskbar->toggle &&
+                                        app.menus()[1].items[3].label == L"Add 'Open in LightExplorer' to folder menu");
     app.key_down(VK_ESCAPE, false, false, false);
     app.key_down(VK_ESCAPE, false, false, false);
     f.fake.dev_flag = true;
     click_rect(app, app.layout().btn_more);
-    if (!app.menus().empty())
-        app.mouse_move(cx(app.menus()[0].items[9].rect), cy(app.menus()[0].items[9].rect));
+    if (!app.menus().empty()) {
+        const MenuItem* opt = menu_item_by_label(app.menus()[0], L"Options");
+        if (opt)
+            app.mouse_move(cx(opt->rect), cy(opt->rect));
+    }
     clock_ms += 501;
     app.animation_tick();
     const MenuItem* verb = app.menus().size() == 2
@@ -1612,8 +1627,10 @@ void flow_menus(FlowReport& r)
             app.key_down(VK_ESCAPE, false, false, false);
         }
         click_rect(app, app.layout().btn_more);
-        if (!app.menus().empty() && app.menus()[0].items.size() > 9)
-            click_rect(app, app.menus()[0].items[9].rect);
+        const MenuItem* opt =
+            app.menus().empty() ? nullptr : menu_item_by_label(app.menus()[0], L"Options");
+        if (opt)
+            click_rect(app, opt->rect);
         return app.menus().size() == 2 && app.menus()[1].kind == MenuKind::MoreOptions;
     };
     auto options_toggle = [&](const wchar_t* label) {
@@ -1738,6 +1755,48 @@ void flow_tabs(FlowReport& r)
     click_item(app2, 0);
     r.check("restore_preview_selection", core::selected_count(app2.tab().selected) == 1);
     app2.shutdown();
+
+    // Session restore toggle OFF -> fresh launch lands on This PC; explicit new window stays
+    // single-tab This PC even when restore is ON.
+    {
+        core::Settings no_restore = restore;
+        no_restore.restore_tabs_on_startup = false;
+        fake2.set_settings(no_restore);
+        ExplorerApp app3(fake2, nullptr);
+        app3.set_dpi(96);
+        app3.set_size(1200, 760);
+        app3.initialize();
+        r.check("restore_tabs_disabled_lands_thispc", app3.tab_count() == 1 &&
+                                                           core::is_this_pc(app3.tab().path));
+        app3.shutdown();
+
+        fake2.set_settings(restore);
+        ExplorerApp app4(fake2, nullptr);
+        app4.set_dpi(96);
+        app4.set_size(1200, 760);
+        app4.initialize(true);
+        r.check("explicit_new_window_lands_thispc", app4.tab_count() == 1 &&
+                                                       core::is_this_pc(app4.tab().path));
+        app4.shutdown();
+    }
+    {
+        // External change in an inactive tab marks it stale via the pure matcher; activating it
+        // re-enumerates and shows the new file without F5.
+        AppFixture f5;
+        boot(f5);
+        ExplorerApp& t5 = *f5.app;
+        t5.navigate(pictures);
+        t5.new_tab();
+        t5.navigate(documents);
+        t5.activate_tab(0);
+        f5.fake.put_file(documents + L"\\External.txt", 10, 1);
+        t5.mark_inactive_tabs_for_change(core::FileChangeKind::Create,
+                                         documents + L"\\External.txt", L"");
+        t5.activate_tab(1);
+        r.check("inactive_tab_external_change_reloads_on_activate",
+                t5.active_tab_index() == 1 && find_arr_index(t5, L"External.txt") >= 0);
+        t5.shutdown();
+    }
     app.shutdown();
 
     // M8: many tabs overflow safely — tabs shrink to fit, never overlap "+" or caption buttons,
@@ -3043,8 +3102,11 @@ void flow_fileops(FlowReport& r)
 
     fake.dev_flag = true;
     click_rect(app, app.layout().btn_more);
-    if (!app.menus().empty())
-        click(app, cx(app.menus()[0].items[9].rect), cy(app.menus()[0].items[9].rect));
+    if (!app.menus().empty()) {
+        const MenuItem* opt = menu_item_by_label(app.menus()[0], L"Options");
+        if (opt)
+            click(app, cx(opt->rect), cy(opt->rect));
+    }
     const MenuItem* verb = app.menus().size() == 2
                                ? menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu")
                                : nullptr;
@@ -4351,9 +4413,9 @@ void flow_folder_options(FlowReport& r)
     app.navigate(L"C:\\");
     r.check("default_hidden_filtered", app.tab().entries.size() == 16 && app.hide_os_files());
 
-    // Entry point: More > Options > Folder Options...
-    const bool opened = menu_choose(app, app.layout().btn_more, { L"Options", L"Folder Options..." });
-    r.check("opens_from_more_options", opened && app.folder_options_active() && app.menus().empty() &&
+    // Entry point: Folder Options... directly in the More (...) dropdown.
+    const bool opened = menu_choose(app, app.layout().btn_more, { L"Folder Options..." });
+    r.check("opens_from_more_direct", opened && app.folder_options_active() && app.menus().empty() &&
               app.folder_options_tab() == 0 && !app.folder_options_dirty() &&
               app.layout().fo_rect.right > app.layout().fo_rect.left &&
               app.layout().fo_option_rects.size() == static_cast<size_t>(FolderOption::Count));
@@ -4584,7 +4646,9 @@ void flow_folder_options(FlowReport& r)
         pa.open_folder_options();
         r.check("folder_options_import_layout",
                 pa.layout().fo_import_pins.right > pa.layout().fo_import_pins.left &&
-                    pa.layout().fo_import_pins.bottom <= pa.layout().fo_rect.bottom);
+                    pa.layout().fo_import_pins.bottom <= pa.layout().fo_rect.bottom &&
+                    pa.layout().fo_restore_quick.top >= pa.layout().fo_import_pins.bottom + 8 &&
+                    pa.layout().fo_restore_quick.bottom <= pa.layout().fo_group_pins.bottom - 8);
         click_rect(pa, pa.layout().fo_import_pins);
         auto count_pin = [&](const std::wstring& path) {
             size_t n = 0;
@@ -4923,8 +4987,36 @@ void flow_settings(FlowReport& r)
     boot(f2);
     tests::FakePlatform& fake2 = f2.fake;
     ExplorerApp& app2 = *f2.app;
+    fake2.desktop_shortcut = false;
+    fake2.start_menu_shortcut = true;
     app2.navigate(docs);
     app2.open_settings();
+    {
+        const Layout& L = app2.layout();
+        bool geom = L.settings_prefs_card.top >= L.settings_link.bottom &&
+                    L.settings_prefs_card.bottom <= L.settings_card.top &&
+                    L.settings_prefs_card.right > L.settings_prefs_card.left &&
+                    L.settings_link.bottom - L.settings_link.top == 32 &&
+                    L.settings_link.right - L.settings_link.left >= 96 &&
+                    L.settings_link.right <= L.settings_rect.right;
+        for (int i = 0; i < 3; ++i) {
+            const RECT row = L.settings_toggle_rows[i];
+            const RECT sw = L.settings_toggle_switches[i];
+            geom = geom && row.right == L.settings_prefs_card.right - 16 && row.bottom - row.top == 32 &&
+                   sw.right - sw.left == 40 && sw.bottom - sw.top == 20 && sw.right == row.right &&
+                   sw.top >= row.top && sw.bottom <= row.bottom;
+            if (i > 0)
+                geom = geom && L.settings_toggle_rows[i].top == L.settings_toggle_rows[i - 1].bottom;
+        }
+        click_rect(app2, L.settings_toggle_rows[1]);  // Desktop shortcut: synced OFF -> ON
+        const bool desk_on = fake2.desktop_shortcut && has_op(fake2, L"shortcut:desktop:1");
+        click_rect(app2, app2.layout().settings_toggle_rows[2]);  // Start Menu: ON -> OFF
+        const bool start_off = !fake2.start_menu_shortcut && has_op(fake2, L"shortcut:startmenu:0");
+        click_rect(app2, app2.layout().settings_toggle_rows[0]);  // Restore tabs: ON -> OFF
+        const bool restore_off = !app2.current_settings().restore_tabs_on_startup &&
+                                 !fake2.settings.restore_tabs_on_startup;
+        r.check("settings_toggles_actions", geom && desk_on && start_off && restore_off);
+    }
     click_rect(app2, app2.layout().settings_update);
     core::UpdateCheckResult err;
     err.ok = false;
@@ -4991,7 +5083,7 @@ void flow_settings(FlowReport& r)
     const int f_b = app2.settings_focus();
     app2.key_down(VK_TAB, false, true, false);
     const int f_c = app2.settings_focus();
-    r.check("settings_focus_cycle", f_a == 0 && f_b == 1 && f_c == 0);
+    r.check("settings_focus_cycle", f_a == 3 && f_b == 4 && f_c == 3);
     const std::wstring before = app2.tab().path;
     app2.key_down(VK_ESCAPE, false, false, false);
     r.check("settings_escape_close", !app2.settings_active() && app2.tab().path == before);
@@ -5003,10 +5095,23 @@ void flow_settings(FlowReport& r)
     ExplorerApp& dev_app = *f3.app;
     dev_app.open_settings();
     click_rect(dev_app, dev_app.layout().settings_update);
+    click_rect(dev_app, dev_app.layout().settings_link);
+    click_rect(dev_app, dev_app.layout().settings_toggle_rows[1]);
+    click_rect(dev_app, dev_app.layout().settings_toggle_rows[2]);
+    bool dev_shortcut_ops = false;
+    for (const auto& op : f3.fake.ops_log)
+        if (op.rfind(L"shortcut:", 0) == 0 || op.rfind(L"url:", 0) == 0)
+            dev_shortcut_ops = true;
+    click_rect(dev_app, dev_app.layout().settings_toggle_rows[0]);
     r.check("settings_dev_disabled", dev_app.settings_active() && !dev_app.settings_update_enabled() &&
                                          f3.fake.update_check_requests == 0 &&
                                          dev_app.update_state() == UpdateUiState::Idle &&
                                          dev_app.update_status().empty());
+    r.check("settings_dev_blocks_shortcuts_and_link", !dev_shortcut_ops &&
+                                                         !dev_app.settings_toggle_enabled(1) &&
+                                                         !dev_app.settings_toggle_enabled(2) &&
+                                                         dev_app.settings_toggle_enabled(0) &&
+                                                         !dev_app.current_settings().restore_tabs_on_startup);
     dev_app.key_down(VK_ESCAPE, false, false, false);
     dev_app.shutdown();
 }

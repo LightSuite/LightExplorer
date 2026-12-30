@@ -281,8 +281,12 @@ public:
     virtual void release_shell_context_menu() = 0;
     // Opens a file in Notepad (context menu "Edit in Notepad" / "Open with > Notepad").
     virtual void open_in_notepad(const std::wstring& path) = 0;
-    // Opens an https URL in the default browser (GitHub project link in Settings).
+    // Opens an https URL in the default browser (GitHub project link in Settings). DEV-blocked.
     virtual void open_url(const std::wstring& url) = 0;
+    // Per-user app shortcuts (Desktop / Start Menu primary app shortcut): presence query and
+    // idempotent create/delete via IShellLinkW. Shortcut mutations are blocked in DEV.
+    virtual bool app_shortcut_present(bool desktop) const = 0;
+    virtual OpResult set_app_shortcut(bool desktop, bool enable) = 0;
 
     // Explicit in-app updates (GitHub Releases; WinHTTP + BCrypt SHA-256; per-user setup).
     // Workers never block the UI; completions/progress run on the UI thread. DEV fails closed.

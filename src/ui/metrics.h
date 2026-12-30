@@ -115,6 +115,9 @@ constexpr int kMenuSepH = 4;    // command-bar flyout separator block (1 px line
 constexpr int kMenuFlyoutPad = 2; // top/bottom padding inside the flyout (border + 1 px)
 constexpr int kMenuPadY = 4;
 constexpr int kMenuRadius = 8;  // UI standard: menus/flyouts/dialogs corner radius 8
+// Optical vertical correction for DirectWrite menu labels: paragraph centering places the glyph
+// ink ~1 logical px below the icon/bullet center at 14 px.
+constexpr int kMenuTextLift = 1;
 
 // Item checkboxes: 14x14 list/grid/header (paint + hit share one rect); 20x20 option groups.
 constexpr int kItemCheckboxSize = 14;

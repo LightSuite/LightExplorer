@@ -70,15 +70,16 @@ struct Options {
 struct InstallChoices {
     bool desktop = true;
     bool startmenu = true;
-    bool default_manager = true;
+    bool apply_default_manager = false;  // only explicit CLI shell/default-manager flags
+    bool default_manager = false;
     bool folder_verb = true;
-    bool taskbar = true;
+    bool apply_taskbar = false;          // only explicit CLI --taskbar / --no-taskbar
+    bool taskbar = false;
     bool launch = true;
 };
 
 struct DetectedState {
     bool installed_before = false;
-    bool default_manager_owned = false;
     bool folder_verb_registered = true;
 };
 
@@ -98,9 +99,7 @@ enum : int {
     kCtlSecondary = 2,
     kCtlOptDesktop = 10,
     kCtlOptStartMenu = 11,
-    kCtlOptDefaultManager = 12,
-    kCtlOptTaskbar = 13,
-    kCtlOptLaunch = 14,
+    kCtlOptLaunch = 12,
 };
 
 void console_line(const std::wstring& text)
@@ -481,17 +480,6 @@ DetectedState detect_state(const std::wstring& dir)
     DetectedState d;
     d.installed_before = file_exists(join(dir, L"LightExplorer.exe")) ||
                          !reg_get_sz(HKEY_CURRENT_USER, kUninstallKey, L"InstallLocation").empty();
-    // Owned when our backup exists OR the live HKCU integration currently points at
-    // LightExplorer (upgrades from builds before the backup key existed must preserve it).
-    const std::wstring dir_cmd =
-        reg_get_sz(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\open\\command", nullptr);
-    const std::wstring dir_shell = reg_get_sz(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", nullptr);
-    const std::wstring drive_cmd =
-        reg_get_sz(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\open\\command", nullptr);
-    d.default_manager_owned =
-        reg_key_exists(HKEY_CURRENT_USER, kIntegrationBackupKey) ||
-        dir_cmd.find(L"LightExplorer") != std::wstring::npos ||
-        drive_cmd.find(L"LightExplorer") != std::wstring::npos || dir_shell == kDefaultClass;
     // Preserve the user's "Add 'Open in LightExplorer' to folder menu" toggle across installs:
     // if the verb keys are absent on an existing install, keep them disabled.
     d.folder_verb_registered = reg_key_exists(HKEY_CURRENT_USER, kVerbDir) ||
@@ -506,11 +494,14 @@ InstallChoices resolve_choices(const Options& o, const DetectedState& d)
     c.desktop = o.opt_desktop >= 0 ? o.opt_desktop == 1 : (!o.no_shortcuts);
     c.startmenu = o.opt_startmenu >= 0 ? o.opt_startmenu == 1 : (!o.no_shortcuts);
     c.launch = o.opt_launch >= 0 ? o.opt_launch == 1 : true;
-    const bool auto_default_manager = d.installed_before ? d.default_manager_owned : true;
-    c.default_manager = o.opt_default_manager >= 0 ? o.opt_default_manager == 1 : auto_default_manager;
+    // Default file manager and taskbar pin live in the app (More menu); the installer only
+    // touches them when explicit legacy CLI flags ask for it.
+    c.apply_default_manager = o.opt_default_manager >= 0;
+    c.default_manager = o.opt_default_manager == 1;
     c.folder_verb = o.opt_folder_verb >= 0 ? o.opt_folder_verb == 1
                                            : (d.installed_before ? d.folder_verb_registered : true);
-    c.taskbar = o.opt_taskbar >= 0 ? o.opt_taskbar == 1 : true;
+    c.apply_taskbar = o.opt_taskbar >= 0;
+    c.taskbar = o.opt_taskbar == 1;
     return c;
 }
 
@@ -677,25 +668,20 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     };
 
     bool default_manager_ok = false;
-    if (file_exists(exe)) {
+    if (file_exists(exe) && c.apply_default_manager) {
+        // Taskbar handling is separate (only touched by explicit --taskbar/--no-taskbar), so the
+        // explorer flags always skip it. Preserve a disabled folder verb across upgrades.
         if (c.default_manager) {
-            // Taskbar takeover is handled explicitly below (or skipped with --no-taskbar).
-            // Preserve a user-disabled folder verb across upgrades instead of re-adding it.
-            std::wstring extra;
-            if (!c.taskbar)
-                extra += L" --no-taskbar-pin";
+            std::wstring extra = L"--no-taskbar-pin";
             if (!c.folder_verb)
                 extra += L" --no-folder-verb";
-            default_manager_ok = run_installed_explorer_flag(
-                exe, L"--explorer-on", extra.empty() ? nullptr : extra.c_str());
+            default_manager_ok = run_installed_explorer_flag(exe, L"--explorer-on", extra.c_str());
             if (!default_manager_ok) {
                 add_warning(L"Could not set LightExplorer as the default file manager; Windows Explorer remains the default.");
                 console_line(L"SETUP_WARN explorer_on");
             }
         } else {
-            // Keep the taskbar pin untouched when taskbar handling is enabled separately.
-            const bool ok = run_installed_explorer_flag(
-                exe, L"--explorer-off", c.taskbar ? L"--no-taskbar-pin" : nullptr);
+            const bool ok = run_installed_explorer_flag(exe, L"--explorer-off", L"--no-taskbar-pin");
             if (!ok) {
                 add_warning(L"Could not reset a previous LightExplorer default file manager setting.");
                 console_line(L"SETUP_WARN explorer_off");
@@ -772,33 +758,39 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
 
     bool taskbar_done = false;
     std::wstring taskbar_message;
-    if (c.taskbar) {
-        std::wstring shortcut_hint;
-        const std::wstring programs = start_menu_programs_dir();
-        if (!programs.empty()) {
-            const std::wstring lnk = join(programs, L"LightExplorer.lnk");
-            if (file_exists(lnk))
-                shortcut_hint = lnk;
-        }
-        if (shortcut_hint.empty()) {
-            const std::wstring desktop = desktop_dir();
-            if (!desktop.empty()) {
-                const std::wstring lnk = join(desktop, core::explorer_desktop_shortcut_name());
+    if (c.apply_taskbar) {
+        if (c.taskbar) {
+            std::wstring shortcut_hint;
+            const std::wstring programs = start_menu_programs_dir();
+            if (!programs.empty()) {
+                const std::wstring lnk = join(programs, L"LightExplorer.lnk");
                 if (file_exists(lnk))
                     shortcut_hint = lnk;
             }
-        }
-        const platform::TaskbarPinResult pin =
-            platform::apply_explorer_taskbar_pin(exe, shortcut_hint);
-        taskbar_done = pin.ok;
-        taskbar_message = pin.message;
-        if (!taskbar_done) {
-            add_warning(pin.message.empty()
-                            ? L"Could not replace the Explorer taskbar shortcut automatically. "
-                              L"Right-click LightExplorer in Start and choose Pin to taskbar, then "
-                              L"unpin File Explorer manually."
-                            : pin.message);
-            console_line(L"SETUP_WARN taskbar_replace");
+            if (shortcut_hint.empty()) {
+                const std::wstring desktop = desktop_dir();
+                if (!desktop.empty()) {
+                    const std::wstring lnk = join(desktop, core::explorer_desktop_shortcut_name());
+                    if (file_exists(lnk))
+                        shortcut_hint = lnk;
+                }
+            }
+            const platform::TaskbarPinResult pin =
+                platform::apply_explorer_taskbar_pin(exe, shortcut_hint);
+            taskbar_done = pin.ok;
+            taskbar_message = pin.message;
+            if (!taskbar_done) {
+                add_warning(pin.message.empty()
+                                ? L"Could not replace the Explorer taskbar shortcut automatically. "
+                                  L"Right-click LightExplorer in Start and choose Pin to taskbar, then "
+                                  L"unpin File Explorer manually."
+                                : pin.message);
+                console_line(L"SETUP_WARN taskbar_replace");
+            }
+        } else {
+            platform::restore_explorer_taskbar_pin(exe, false);
+            taskbar_done = true;
+            taskbar_message = L"Windows Explorer taskbar shortcut restored";
         }
     }
 
@@ -829,14 +821,21 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
 
     std::wstring summary = std::wstring(L"LightExplorer ") + LIGHTEXPLORER_VERSION_WIDE + L" installed to " + o.dir + L".";
     summary += L"\nDefault file manager: ";
-    summary += c.default_manager ? (default_manager_ok ? L"LightExplorer" : L"unchanged (Windows Explorer remains)")
-                                 : L"Windows Explorer";
+    if (!c.apply_default_manager)
+        summary += L"unchanged (managed in LightExplorer)";
+    else
+        summary += c.default_manager ? (default_manager_ok ? L"LightExplorer"
+                                                           : L"unchanged (Windows Explorer remains)")
+                                     : L"Windows Explorer";
     summary += L"\nTaskbar shortcut: ";
-    summary += c.taskbar ? (taskbar_done ? (taskbar_message.empty()
-                                                ? L"Explorer taskbar icon opens LightExplorer"
-                                                : taskbar_message)
-                                          : L"manual step needed (see note)")
-                         : L"unchanged";
+    if (!c.apply_taskbar)
+        summary += L"unchanged (managed in LightExplorer)";
+    else
+        summary += c.taskbar ? (taskbar_done ? (taskbar_message.empty()
+                                                    ? L"Explorer taskbar icon opens LightExplorer"
+                                                    : taskbar_message)
+                                              : L"manual step needed (see note)")
+                             : taskbar_message;
     std::wstring sc;
     if (c.desktop)
         sc += L"Desktop";
@@ -918,10 +917,9 @@ struct SetupState {
     Mode mode = Mode::Install;
     Stage stage = Stage::Idle;
     Options opt;
+    InstallChoices base_choices;
     bool opt_desktop = true;
     bool opt_start_menu = true;
-    bool opt_default_manager = true;
-    bool opt_taskbar = true;
     bool opt_launch = true;
     bool installed_before = false;
     bool install_ok = false;
@@ -941,7 +939,7 @@ struct SetupState {
     int focus_control = kCtlNone;
     RECT rc_title{}, rc_subtitle{}, rc_heading{}, rc_note{}, rc_section{}, rc_location{},
         rc_prompt{}, rc_status{};
-    RECT rc_opt_desktop{}, rc_opt_startmenu{}, rc_opt_default_manager{}, rc_opt_taskbar{}, rc_opt_launch{};
+    RECT rc_opt_desktop{}, rc_opt_startmenu{}, rc_opt_launch{};
     RECT rc_primary{}, rc_secondary{};
     int s(int v) const { return MulDiv(v, dpi, 96); }
 };
@@ -1053,8 +1051,6 @@ void layout_setup(SetupState& st, int w, int h)
     st.rc_status = RECT{};
     st.rc_opt_desktop = RECT{};
     st.rc_opt_startmenu = RECT{};
-    st.rc_opt_default_manager = RECT{};
-    st.rc_opt_taskbar = RECT{};
     st.rc_opt_launch = RECT{};
     st.rc_primary = RECT{};
     st.rc_secondary = RECT{};
@@ -1089,10 +1085,6 @@ void layout_setup(SetupState& st, int w, int h)
     st.rc_opt_desktop = RECT{ left, y, right, y + st.s(32) };
     y += st.s(32);
     st.rc_opt_startmenu = RECT{ left, y, right, y + st.s(32) };
-    y += st.s(32);
-    st.rc_opt_default_manager = RECT{ left, y, right, y + st.s(32) };
-    y += st.s(32);
-    st.rc_opt_taskbar = RECT{ left, y, right, y + st.s(32) };
     y += st.s(32);
     st.rc_opt_launch = RECT{ left, y, right, y + st.s(32) };
     y += st.s(32);
@@ -1242,10 +1234,6 @@ void paint_setup(SetupState& st, HDC dc, int w, int h)
     paint_option(st.rc_opt_desktop, L"Create a Desktop shortcut", kCtlOptDesktop, st.opt_desktop);
     paint_option(st.rc_opt_startmenu, L"Create Start Menu shortcuts (LightExplorer, ON/OFF)",
                  kCtlOptStartMenu, st.opt_start_menu);
-    paint_option(st.rc_opt_default_manager, L"Make LightExplorer the default file manager",
-                 kCtlOptDefaultManager, st.opt_default_manager);
-    paint_option(st.rc_opt_taskbar, L"Replace Explorer taskbar shortcut (unpin Explorer, pin LightExplorer)",
-                 kCtlOptTaskbar, st.opt_taskbar);
     paint_option(st.rc_opt_launch, L"Launch LightExplorer after installing", kCtlOptLaunch, st.opt_launch);
 
     if (!st.status.empty()) {
@@ -1268,8 +1256,6 @@ int hit_control(const SetupState& st, POINT pt)
     if (st.mode == SetupState::Mode::Install) {
         if (point_in(st.rc_opt_desktop, pt)) return kCtlOptDesktop;
         if (point_in(st.rc_opt_startmenu, pt)) return kCtlOptStartMenu;
-        if (point_in(st.rc_opt_default_manager, pt)) return kCtlOptDefaultManager;
-        if (point_in(st.rc_opt_taskbar, pt)) return kCtlOptTaskbar;
         if (point_in(st.rc_opt_launch, pt)) return kCtlOptLaunch;
     }
     if (point_in(st.rc_primary, pt))
@@ -1306,8 +1292,6 @@ void cycle_focus(SetupState& st, bool forward)
         if (st.mode == SetupState::Mode::Install) {
             ids.push_back(kCtlOptDesktop);
             ids.push_back(kCtlOptStartMenu);
-            ids.push_back(kCtlOptDefaultManager);
-            ids.push_back(kCtlOptTaskbar);
             ids.push_back(kCtlOptLaunch);
         }
         ids.push_back(kCtlPrimary);
@@ -1343,11 +1327,9 @@ void do_install_ui(SetupState& st)
     st.focus_control = kCtlNone;
     InvalidateRect(st.hwnd, nullptr, FALSE);
     UpdateWindow(st.hwnd);
-    InstallChoices c;
+    InstallChoices c = st.base_choices;
     c.desktop = st.opt_desktop;
     c.startmenu = st.opt_start_menu;
-    c.default_manager = st.opt_default_manager;
-    c.taskbar = st.opt_taskbar;
     c.launch = st.opt_launch;
     std::wstring status;
     bool error = false;
@@ -1402,14 +1384,6 @@ void activate_control(SetupState& st, int id)
         break;
     case kCtlOptStartMenu:
         st.opt_start_menu = !st.opt_start_menu;
-        InvalidateRect(st.hwnd, nullptr, FALSE);
-        break;
-    case kCtlOptDefaultManager:
-        st.opt_default_manager = !st.opt_default_manager;
-        InvalidateRect(st.hwnd, nullptr, FALSE);
-        break;
-    case kCtlOptTaskbar:
-        st.opt_taskbar = !st.opt_taskbar;
         InvalidateRect(st.hwnd, nullptr, FALSE);
         break;
     case kCtlOptLaunch:
@@ -1687,12 +1661,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     if (st->mode == SetupState::Mode::Install) {
         const DetectedState detected = detect_state(st->install_dir);
         st->installed_before = detected.installed_before;
-        const InstallChoices choices = resolve_choices(options, detected);
-        st->opt_desktop = choices.desktop;
-        st->opt_start_menu = choices.startmenu;
-        st->opt_default_manager = choices.default_manager;
-        st->opt_taskbar = choices.taskbar;
-        st->opt_launch = choices.launch;
+        st->base_choices = resolve_choices(options, detected);
+        st->opt_desktop = st->base_choices.desktop;
+        st->opt_start_menu = st->base_choices.startmenu;
+        st->opt_launch = st->base_choices.launch;
     }
 
     WNDCLASSEXW wc{};
@@ -1706,7 +1678,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     wc.lpszClassName = L"LightExplorer.Setup";
     RegisterClassExW(&wc);
 
-    const int cw = st->s(560), ch = st->s(472);
+    const int cw = st->s(560), ch = st->s(408);
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;

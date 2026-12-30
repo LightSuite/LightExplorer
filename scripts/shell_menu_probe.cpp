@@ -19,9 +19,21 @@ bool same_labels(const std::vector<core::ShellMenuEntry>& a,
 {
     if (a.size() != b.size())
         return false;
-    for (size_t i = 0; i < a.size(); ++i)
-        if (a[i].label != b[i].label)
+    for (size_t i = 0; i < a.size(); ++i) {
+        const core::ShellMenuEntry& x = a[i];
+        const core::ShellMenuEntry& y = b[i];
+        if (x.label != y.label || x.shortcut != y.shortcut || x.separator != y.separator ||
+            x.enabled != y.enabled || x.checked != y.checked || x.radio != y.radio ||
+            x.has_submenu != y.has_submenu || (!x.separator && x.command_id != y.command_id)) {
+            std::wprintf(L"DIFF index=%zu cold=[%ls sep=%d en=%d sub=%d id=%u] "
+                         L"warm=[%ls sep=%d en=%d sub=%d id=%u]\n",
+                         i, x.label.c_str(), x.separator ? 1 : 0, x.enabled ? 1 : 0,
+                         x.has_submenu ? 1 : 0, x.command_id, y.label.c_str(),
+                         y.separator ? 1 : 0, y.enabled ? 1 : 0, y.has_submenu ? 1 : 0,
+                         y.command_id);
             return false;
+        }
+    }
     return true;
 }
 
