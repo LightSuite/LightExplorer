@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/disk_usage.h"
 #include "core/explorer_integration.h"
 #include "core/model.h"
 
@@ -230,6 +231,21 @@ public:
     virtual std::shared_ptr<CancelToken> request_folder_size(
         const std::wstring& path, std::function<void(FolderSizeResult)> done) = 0;
     virtual void cancel_folder_size(const std::shared_ptr<CancelToken>& token) = 0;
+    // On-demand disk usage scan for the This PC bottom drawer. Only called while the drawer
+    // is expanded/visible; cancellation stops the worker; progress/done dispatch on the UI thread.
+    virtual void start_disk_usage_scan(const std::wstring& root, uint64_t generation,
+                                       std::function<void(uint64_t entries, uint64_t bytes)> progress,
+                                       std::function<void(DiskUsageTree tree)> done)
+    {
+        (void)generation;
+        (void)progress;
+        DiskUsageTree t;
+        t.root = root;
+        t.error = L"Disk usage scan is not available.";
+        if (done)
+            done(std::move(t));
+    }
+    virtual void cancel_disk_usage_scan() {}
 
     virtual std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) = 0;
     virtual bool dir_exists(const std::wstring& path) const = 0;

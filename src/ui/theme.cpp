@@ -385,6 +385,17 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
         t.caption_close_hover = RGB(196, 43, 28);
         t.caption_close_pressed = RGB(170, 34, 22);
         t.caption_close_glyph = white;
+        t.cat_system = RGB(111, 149, 209);
+        t.cat_games = RGB(155, 132, 224);
+        t.cat_images = RGB(224, 139, 102);
+        t.cat_music = RGB(201, 130, 201);
+        t.cat_videos = RGB(224, 115, 141);
+        t.cat_documents = RGB(102, 179, 139);
+        t.cat_archives = RGB(217, 183, 90);
+        t.cat_diskimages = RGB(127, 174, 219);
+        t.cat_development = RGB(76, 184, 170);
+        t.cat_design = RGB(196, 130, 74);
+        t.cat_other = RGB(138, 144, 150);
         return t;
     }
 
@@ -545,6 +556,17 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
     t.caption_close_hover = RGB(196, 43, 28);
     t.caption_close_pressed = RGB(170, 34, 22);
     t.caption_close_glyph = white;
+    t.cat_system = RGB(74, 111, 165);
+    t.cat_games = RGB(123, 97, 201);
+    t.cat_images = RGB(217, 115, 78);
+    t.cat_music = RGB(176, 91, 176);
+    t.cat_videos = RGB(201, 79, 109);
+    t.cat_documents = RGB(63, 143, 107);
+    t.cat_archives = RGB(201, 162, 63);
+    t.cat_diskimages = RGB(94, 143, 191);
+    t.cat_development = RGB(42, 157, 143);
+    t.cat_design = RGB(181, 101, 29);
+    t.cat_other = RGB(154, 160, 166);
     return t;
 }
 

@@ -59,6 +59,18 @@ struct Theme {
 
     // Accent and interaction states.
     COLORREF accent = 0;
+    // Disk-usage file category palette (win11-inspired, theme-aware).
+    COLORREF cat_system = 0;
+    COLORREF cat_games = 0;
+    COLORREF cat_images = 0;
+    COLORREF cat_music = 0;
+    COLORREF cat_videos = 0;
+    COLORREF cat_documents = 0;
+    COLORREF cat_archives = 0;
+    COLORREF cat_diskimages = 0;
+    COLORREF cat_development = 0;
+    COLORREF cat_design = 0;
+    COLORREF cat_other = 0;
     COLORREF accent_pressed = 0;
     COLORREF hover = 0;
     COLORREF pressed = 0;

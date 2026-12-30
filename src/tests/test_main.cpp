@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "core/caret_blink.h"
+#include "core/disk_usage.h"
 #include "core/file_change.h"
 #include "core/model.h"
 #include "core/ooxml.h"
@@ -474,6 +475,49 @@ void test_names_selection_settings()
               core::settings_parse(L"main_font_size=99\nmenu_font_size=1\nchrome_font_size=99\n")
                       .chrome_font_size == 15,
           "settings.font_sizes");
+    check(core::Settings{}.thispc_usage_open == false &&
+              core::Settings{}.thispc_usage_height == 210 &&
+              core::settings_parse(L"thispc_usage_open=1\nthispc_usage_height=9999\n")
+                      .thispc_usage_open &&
+              core::settings_parse(L"thispc_usage_height=9999\n").thispc_usage_height == 520 &&
+              core::settings_parse(L"thispc_usage_height=1\n").thispc_usage_height == 140,
+          "settings.thispc_usage");
+    {
+        core::DiskUsageTree t;
+        t.ok = true;
+        t.root = L"C:\\";
+        t.root_node.name = L"C:";
+        t.root_node.path = L"C:\\";
+        t.root_node.size = 100;
+        auto add = [&](const wchar_t* n, uint64_t s) {
+            core::DiskUsageNode c;
+            c.name = n;
+            c.path = std::wstring(L"C:\\") + n;
+            c.size = s;
+            c.is_dir = true;
+            t.root_node.children.push_back(std::move(c));
+        };
+        add(L"Windows", 60);
+        add(L"Users", 30);
+        add(L"ProgramData", 10);
+        const auto cells = core::treemap_layout(t, 400, 200);
+        bool bounds = !cells.empty();
+        uint64_t sum = 0;
+        for (const auto& c : cells) {
+            bounds = bounds && c.left >= 0 && c.top >= 0 && c.right <= 400 && c.bottom <= 200 &&
+                     c.right > c.left && c.bottom > c.top;
+            sum += c.size;
+        }
+        check(bounds && cells.size() <= 400 && sum <= t.root_node.size, "disk_usage.treemap_bounds");
+        check(core::classify_file_category(L"x.rpf") == core::FileCategory::Games &&
+                  core::classify_file_category(L"x.pak") == core::FileCategory::Archives &&
+                  core::classify_file_category(L"x.psd") == core::FileCategory::Design &&
+                  core::classify_file_category(L"x.cpp") == core::FileCategory::Development &&
+                  core::classify_file_category(L"x.obj") == core::FileCategory::Development &&
+                  core::classify_file_category(L"x.dds") == core::FileCategory::Images &&
+                  core::classify_file_category(L"x.sig") == core::FileCategory::Other,
+              "disk_usage.categories");
+    }
     check(core::settings_serialize(s).find(L"nav_pane_width=260") != std::wstring::npos, "settings.nav_key");
     check(!parsed.restore_tabs_on_startup &&
               core::settings_serialize(s).find(L"restore_tabs_on_startup=0") != std::wstring::npos &&

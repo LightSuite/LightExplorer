@@ -214,6 +214,27 @@ Hit ExplorerApp::hit_test(int x, int y) const
     if (tabs_.empty() || x < 0 || y < 0 || x >= client_w_ || y >= client_h_)
         return Hit{};
 
+    // This PC bottom disk-usage drawer sits above the status bar and consumes its own hits.
+    // Cells are purely visual (not clickable); only header controls and the resize strip act.
+    if (usage_visible_ && rect_has_area(layout_.usage_drawer)) {
+        if (pt_in(layout_.usage_toggle, x, y))
+            return Hit{ Hit::Kind::UsageToggle, -1 };
+        if (usage_open_) {
+            if (pt_in(layout_.usage_legend_toggle, x, y))
+                return Hit{ Hit::Kind::UsageLegendToggle, -1 };
+            if (pt_in(layout_.usage_drive, x, y))
+                return Hit{ Hit::Kind::UsageDrive, -1 };
+            if (pt_in(layout_.usage_rescan, x, y))
+                return Hit{ Hit::Kind::UsageRescan, -1 };
+            if (usage_legend_open_ && pt_in(layout_.usage_legend_header, x, y))
+                return Hit{ Hit::Kind::UsageLegendMode, -1 };
+            if (pt_in(layout_.usage_header, x, y))
+                return Hit{ Hit::Kind::UsageHandle, -1 };
+            if (pt_in(layout_.usage_drawer, x, y))
+                return Hit{};
+        }
+    }
+
     // Window chrome. (Caption buttons were already matched at the top of hit_test.)
     if (pt_in(layout_.new_tab, x, y)) return Hit{ Hit::Kind::NewTab, -1 };
     for (size_t i = 0; i < layout_.tab_rects.size(); ++i) {
@@ -538,6 +559,26 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
 {
     user_interacted_ = true;
     mouse_ = { x, y };
+    if (usage_drag_active_) {
+        const int delta_logical =
+            MulDiv(usage_drag_start_y_ - y, 96, std::max(1, dpi_));
+        const int new_h = std::clamp(usage_drag_start_h_ + delta_logical, 140, 520);
+        if (new_h != usage_height_) {
+            usage_height_ = new_h;
+            relayout();
+        }
+        invalidate();
+        return;
+    }
+    if (usage_visible_ && rect_has_area(layout_.usage_drawer) &&
+        pt_in(layout_.usage_drawer, x, y)) {
+        const Hit h = hit_test(x, y);
+        const bool hover_changed = !(hover_.kind == h.kind && hover_.index == h.index);
+        hover_ = h;
+        if (hover_changed)
+            invalidate();
+        return;
+    }
     if (nav_drag_pending_ || nav_drag_active_) {
         if (nav_drag_pending_ && !from_wheel) {
             if (std::abs(x - nav_drag_start_.x) >= S(4) || std::abs(y - nav_drag_start_.y) >= S(4)) {
@@ -944,6 +985,37 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             invalidate();
         }
         return;
+    }
+    if (!right && usage_visible_) {
+        const Hit h = hit_test(x, y);
+        if (h.kind == Hit::Kind::UsageToggle) {
+            toggle_usage_drawer();
+            return;
+        }
+        if (h.kind == Hit::Kind::UsageLegendToggle) {
+            toggle_usage_legend();
+            return;
+        }
+        if (h.kind == Hit::Kind::UsageDrive) {
+            cycle_usage_drive();
+            return;
+        }
+        if (h.kind == Hit::Kind::UsageRescan) {
+            rescan_usage();
+            return;
+        }
+        if (h.kind == Hit::Kind::UsageLegendMode) {
+            toggle_usage_legend_mode();
+            return;
+        }
+        if (h.kind == Hit::Kind::UsageHandle) {
+            usage_drag_active_ = true;
+            usage_drag_start_y_ = y;
+            usage_drag_start_h_ = usage_height_;
+            return;
+        }
+        if (pt_in(layout_.usage_drawer, x, y))
+            return;
     }
     if (rename_active_) {
         const RECT edit = rename_edit_rect();
@@ -1473,6 +1545,13 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
 
 void ExplorerApp::mouse_up(int x, int y, bool right)
 {
+    if (usage_drag_active_) {
+        usage_drag_active_ = false;
+        platform_.save_settings(current_settings());
+        relayout();
+        invalidate();
+        return;
+    }
     if (!right && (nav_drag_pending_ || nav_drag_active_)) {
         if (nav_drag_active_) {
             const std::wstring dragged = nav_drag_path_;

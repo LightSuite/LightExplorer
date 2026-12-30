@@ -1386,6 +1386,8 @@ void merge_shared_settings(Settings& incoming, const Settings& disk)
     incoming.main_font_size = disk.main_font_size;
     incoming.menu_font_size = disk.menu_font_size;
     incoming.chrome_font_size = disk.chrome_font_size;
+    incoming.thispc_usage_open = disk.thispc_usage_open;
+    incoming.thispc_usage_height = disk.thispc_usage_height;
     incoming.pane_width = disk.pane_width;
     incoming.preview_pane_width = disk.preview_pane_width;
     incoming.theme_mode = disk.theme_mode;
@@ -1433,6 +1435,8 @@ Settings merge_settings_on_save(const Settings& incoming, const Settings& disk,
     pick_int(&Settings::main_font_size);
     pick_int(&Settings::menu_font_size);
     pick_int(&Settings::chrome_font_size);
+    pick_bool(&Settings::thispc_usage_open);
+    pick_int(&Settings::thispc_usage_height);
     pick_int(&Settings::pane_width);
     pick_int(&Settings::preview_pane_width);
     pick_int(&Settings::theme_mode);
@@ -1525,6 +1529,8 @@ void settings_clamp(Settings& s)
     if (s.menu_font_size > 15) s.menu_font_size = 15;
     if (s.chrome_font_size < 12) s.chrome_font_size = 12;
     if (s.chrome_font_size > 15) s.chrome_font_size = 15;
+    if (s.thispc_usage_height < 140) s.thispc_usage_height = 140;
+    if (s.thispc_usage_height > 520) s.thispc_usage_height = 520;
     if (s.pane_width < 220) s.pane_width = 220;
     if (s.pane_width > 640) s.pane_width = 640;
     if (s.preview_pane_width < 220) s.preview_pane_width = 220;
@@ -1607,6 +1613,8 @@ std::wstring settings_serialize(const Settings& input)
     line(L"main_font_size", std::to_wstring(s.main_font_size));
     line(L"menu_font_size", std::to_wstring(s.menu_font_size));
     line(L"chrome_font_size", std::to_wstring(s.chrome_font_size));
+    line(L"thispc_usage_open", std::to_wstring(b(s.thispc_usage_open)));
+    line(L"thispc_usage_height", std::to_wstring(s.thispc_usage_height));
     line(L"pane_width", std::to_wstring(s.pane_width));
     line(L"preview_pane_width", std::to_wstring(s.preview_pane_width));
     line(L"theme_mode", std::to_wstring(s.theme_mode));
@@ -1727,6 +1735,8 @@ Settings settings_parse(const std::wstring& text)
         else if (key == L"main_font_size") s.main_font_size = to_int(value, s.main_font_size);
         else if (key == L"menu_font_size") s.menu_font_size = to_int(value, s.menu_font_size);
         else if (key == L"chrome_font_size") s.chrome_font_size = to_int(value, s.chrome_font_size);
+        else if (key == L"thispc_usage_open") s.thispc_usage_open = to_int(value, 0) != 0;
+        else if (key == L"thispc_usage_height") s.thispc_usage_height = to_int(value, s.thispc_usage_height);
         else if (key == L"nav_width") s.nav_pane_width = to_int(value, s.nav_pane_width);  // legacy key
         else if (key == L"pane_width") s.pane_width = to_int(value, s.pane_width);
         else if (key == L"preview_pane_width") s.preview_pane_width = to_int(value, s.preview_pane_width);

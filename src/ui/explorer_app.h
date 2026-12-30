@@ -309,6 +309,11 @@ struct Layout {
     RECT scrollbar_track{}, scrollbar_thumb{};
 
     RECT status_details_toggle{}, status_large_toggle{};
+    // This PC bottom disk-usage drawer (single source for paint + hit-test).
+    RECT usage_drawer{}, usage_header{}, usage_toggle{}, usage_drive{}, usage_rescan{};
+    RECT usage_legend_toggle{}, usage_legend{}, usage_legend_header{};
+    RECT usage_body{}, usage_handle{};
+    std::vector<RECT> usage_cell_rects;
 
     // Details-view "More columns" dialog (compact overlay with checkbox rows + OK/Cancel).
     RECT col_dialog_rect{}, col_dialog_ok{}, col_dialog_cancel{};
@@ -464,6 +469,7 @@ struct Hit {
         FolderOptionsTab, FolderOptionsRow, FolderOptionsOk, FolderOptionsApply, FolderOptionsCancel,
         FolderOptionsRestore, FolderOptionsImportPins, FolderOptionsRestoreQuick,
         SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink, SettingsToggle, SettingsFontSize,
+        UsageToggle, UsageDrive, UsageRescan, UsageLegendToggle, UsageLegendMode, UsageCell, UsageHandle,
         PickerSelect, PickerCancel,
         PickerOrganize, PickerNewFolder, PickerView, PickerHelp, PickerField, PickerFilter,
         PickerHelpClose, PickerOverwriteYes, PickerOverwriteNo,
@@ -596,6 +602,13 @@ public:
     int main_font_size() const { return main_font_size_; }
     int menu_font_size() const { return menu_font_size_; }
     int chrome_font_size() const { return chrome_font_size_; }
+    bool thispc_usage_open() const { return usage_open_; }
+    bool usage_visible() const { return usage_visible_; }
+    bool usage_scanning() const { return usage_scanning_; }
+    bool usage_has_result() const { return usage_has_result_; }
+    size_t usage_cell_count() const { return usage_cells_.size(); }
+    uint64_t usage_entries() const { return usage_entries_; }
+    const std::wstring& usage_root() const { return usage_current_root_; }
     bool settings_update_enabled() const;
     bool settings_toggle_enabled(int index) const;
     bool settings_cancel_visible() const { return settings_active_ && update_state_ == UpdateUiState::Downloading; }
@@ -969,6 +982,18 @@ private:
     void settings_cycle_font(int which);
     void apply_font_sizes();
     void settings_open_link();
+    // This PC disk-usage drawer (on-demand worker; idle when collapsed/hidden).
+    void refresh_usage_drives();
+    void sync_usage_visibility();
+    void start_usage_scan();
+    void cancel_usage_scan();
+    void toggle_usage_drawer();
+    void toggle_usage_legend();
+    void toggle_usage_legend_mode();
+    void cycle_usage_drive();
+    void rescan_usage();
+    void layout_usage_cells();
+    void paint_thispc_usage(Canvas& c);
     std::vector<int> settings_focus_order() const;
     void cmd_add_favorite();
     void cmd_copy_path();
@@ -1313,6 +1338,27 @@ private:
     int main_font_size_ = 13;
     int menu_font_size_ = 14;
     int chrome_font_size_ = 13;
+    // This PC disk usage drawer state.
+    bool usage_open_ = false;
+    int usage_height_ = 210;
+    int usage_drive_index_ = 0;
+    std::vector<std::wstring> usage_drives_;
+    uint64_t usage_gen_ = 0;
+    bool usage_scanning_ = false;
+    bool usage_has_result_ = false;
+    bool usage_legend_open_ = true;
+    bool usage_legend_exts_ = false;
+    uint64_t usage_entries_ = 0;
+    uint64_t usage_bytes_ = 0;
+    std::shared_ptr<core::DiskUsageTree> usage_tree_;
+    std::map<std::wstring, std::shared_ptr<core::DiskUsageTree>> usage_cache_;
+    std::wstring usage_current_root_;
+    std::vector<core::TreemapCell> usage_cells_;
+    std::vector<RECT> usage_cell_rects_;
+    bool usage_visible_ = false;
+    bool usage_drag_active_ = false;
+    int usage_drag_start_y_ = 0;
+    int usage_drag_start_h_ = 0;
     bool desktop_shortcut_ = false;
     bool start_menu_shortcut_ = false;
     UpdateUiState update_state_ = UpdateUiState::Idle;

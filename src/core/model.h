@@ -179,6 +179,8 @@ struct Settings {
     int main_font_size = 13;   // main content text size (12..15)
     int menu_font_size = 14;   // right-click/flyout menus base text size (13..15)
     int chrome_font_size = 13; // tab/address/search/command bar base text size (12..15)
+    bool thispc_usage_open = false;  // This PC bottom disk-usage drawer expanded (off = no worker)
+    int thispc_usage_height = 210;   // drawer height in logical px (140..520)
     int pane_width = 275;       // details pane width (220..640 logical px)
     int preview_pane_width = 320;  // resizable preview pane width (220..640 logical px)
     int theme_mode = 0;  // 0 system, 1 light, 2 dark

@@ -1,6 +1,9 @@
 #include "win32_platform.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <cwchar>
@@ -33,6 +36,7 @@
 #include <gdiplus.h>
 
 #include "app_version.h"
+#include "disk_scan.h"
 #include "lightlink.h"
 #include "preview_decode.h"
 #include "search_index.h"
@@ -50,6 +54,8 @@ constexpr const char* kLinkKeyExplorer = "explorer";
 
 struct Win32Platform::Shared {
     Dispatch dispatch;
+    std::mutex disk_usage_mu;
+    std::shared_ptr<core::CancelToken> disk_usage_token;
 };
 
 namespace {
@@ -1525,6 +1531,293 @@ void Win32Platform::cancel_folder_size(const std::shared_ptr<core::CancelToken>&
 {
     if (token)
         token->cancelled.store(true);
+}
+
+void Win32Platform::start_disk_usage_scan(const std::wstring& root,
+                                          uint64_t generation,
+                                          std::function<void(uint64_t, uint64_t)> progress,
+                                          std::function<void(core::DiskUsageTree)> done)
+{
+    if (dev_) {
+        core::DiskUsageTree t;
+        t.root = root;
+        t.error = L"Disabled in DEV mode.";
+        if (done)
+            done(std::move(t));
+        return;
+    }
+    auto token = std::make_shared<core::CancelToken>();
+    std::shared_ptr<Shared> shared = shared_;
+    {
+        std::lock_guard<std::mutex> lk(shared->disk_usage_mu);
+        if (shared->disk_usage_token)
+            shared->disk_usage_token->cancelled.store(true);
+        shared->disk_usage_token = token;
+    }
+    std::thread([shared, token, root, generation, progress = std::move(progress),
+                 done = std::move(done)]() mutable {
+        core::DiskUsageTree tree = scan_disk_usage_tree(
+            root, token, shared ? shared->dispatch : nullptr, progress);
+#if 0
+        struct DirRec {
+            std::wstring name;
+            std::wstring path;
+            int parent = -1;
+            int depth = 0;
+            uint64_t files_bytes = 0;
+            uint64_t files_count = 0;
+            uint64_t size = 0;
+            core::FileCategory category = core::FileCategory::Other;
+            uint64_t best_child_size = 0;
+            core::FileCategory best_child_cat = core::FileCategory::Other;
+        };
+        core::DiskUsageTree tree;
+        tree.root = root;
+        core::DiskUsageNode root_node;
+        root_node.name = root.size() >= 2 && root[1] == L':' ? root.substr(0, 2) : root;
+        root_node.path = root;
+        tree.root_node = std::move(root_node);
+        if (root.empty() || root.size() < 3) {
+            tree.error = L"No drive selected.";
+        } else {
+            constexpr uint64_t kMaxEntries = 2000000;
+            constexpr size_t kMaxDirs = 120000;
+            std::vector<DirRec> nodes;
+            nodes.reserve(2048);
+            {
+                DirRec r;
+                r.name = tree.root_node.name;
+                r.path = root;
+                nodes.push_back(std::move(r));
+            }
+            std::vector<int> queue;
+            queue.push_back(0);
+            size_t head = 0;
+            int active = 0;
+            std::mutex qmu;
+            std::condition_variable qcv;
+            std::atomic<bool> truncated{ false };
+            std::atomic<uint64_t> entries{ 0 };
+            std::atomic<uint64_t> total_bytes{ 0 };
+            std::atomic<ULONGLONG> last_progress{ GetTickCount64() };
+
+            unsigned hc = std::thread::hardware_concurrency();
+            int worker_count = static_cast<int>(std::clamp(hc == 0 ? 4u : hc, 2u, 4u));
+            struct CatTotals {
+                std::array<uint64_t, core::kFileCategoryCount> bytes{};
+                std::array<uint64_t, core::kFileCategoryCount> files{};
+            };
+            std::vector<CatTotals> thread_cats(static_cast<size_t>(worker_count));
+
+            auto worker = [&](int wi) {
+                CatTotals& totals = thread_cats[static_cast<size_t>(wi)];
+                while (true) {
+                    int id = -1;
+                    std::wstring dir;
+                    {
+                        std::unique_lock<std::mutex> lk(qmu);
+                        while (!token->cancelled.load() && head >= queue.size() && active > 0) {
+                            qcv.wait_for(lk, std::chrono::milliseconds(50));
+                        }
+                        if (token->cancelled.load())
+                            return;
+                        if (head >= queue.size() && active == 0) {
+                            qcv.notify_all();
+                            return;
+                        }
+                        id = queue[head++];
+                        dir = nodes[static_cast<size_t>(id)].path;
+                        ++active;
+                    }
+                    std::vector<std::pair<std::wstring, std::wstring>> subdirs;
+                    uint64_t bytes = 0;
+                    uint64_t files = 0;
+                    std::array<uint64_t, core::kFileCategoryCount> local_cat{};
+                    if (!token->cancelled.load()) {
+                        const std::wstring pattern = dir.back() == L'\\' ? dir + L"*" : dir + L"\\*";
+                        WIN32_FIND_DATAW fd{};
+                        HANDLE find = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd,
+                                                       FindExSearchNameMatch, nullptr,
+                                                       FIND_FIRST_EX_LARGE_FETCH);
+                        if (find != INVALID_HANDLE_VALUE) {
+                            do {
+                                if (token->cancelled.load())
+                                    break;
+                                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
+                                    continue;
+                                if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                                    continue;
+                                const uint64_t n = entries.fetch_add(1) + 1;
+                                if (n > kMaxEntries) {
+                                    truncated.store(true);
+                                    break;
+                                }
+                                if ((n & 255u) == 0) {
+                                    const ULONGLONG now = GetTickCount64();
+                                    ULONGLONG last = last_progress.load();
+                                    if (now - last >= 200 &&
+                                        last_progress.compare_exchange_strong(last, now)) {
+                                        if (progress && shared && shared->dispatch) {
+                                            const uint64_t e = entries.load();
+                                            const uint64_t b = total_bytes.load();
+                                            shared->dispatch([progress, e, b]() {
+                                                progress(e, b);
+                                            });
+                                        }
+                                    }
+                                }
+                                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                                    const std::wstring child_path =
+                                        dir.back() == L'\\' ? dir + fd.cFileName
+                                                            : dir + L"\\" + fd.cFileName;
+                                    subdirs.emplace_back(fd.cFileName, child_path);
+                                } else {
+                                    const uint64_t sz =
+                                        (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) |
+                                        fd.nFileSizeLow;
+                                    bytes += sz;
+                                    ++files;
+                                    const core::FileCategory cat =
+                                        core::classify_file_category(fd.cFileName);
+                                    const int ci = static_cast<int>(cat);
+                                    local_cat[static_cast<size_t>(ci)] += sz;
+                                    totals.bytes[static_cast<size_t>(ci)] += sz;
+                                    totals.files[static_cast<size_t>(ci)] += 1;
+                                    total_bytes.fetch_add(sz);
+                                }
+                            } while (FindNextFileW(find, &fd));
+                            FindClose(find);
+                        }
+                    }
+                    core::FileCategory local_cat_best = core::FileCategory::Other;
+                    uint64_t local_best_bytes = 0;
+                    for (int c = 0; c < core::kFileCategoryCount; ++c) {
+                        if (local_cat[static_cast<size_t>(c)] > local_best_bytes) {
+                            local_best_bytes = local_cat[static_cast<size_t>(c)];
+                            local_cat_best = static_cast<core::FileCategory>(c);
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(qmu);
+                        DirRec& rec = nodes[static_cast<size_t>(id)];
+                        rec.files_bytes = bytes;
+                        rec.files_count = files;
+                        rec.category = local_cat_best;
+                        // Copy depth before push_back: growing `nodes` invalidates `rec`.
+                        const int child_depth = rec.depth + 1;
+                        for (auto& sd : subdirs) {
+                            if (nodes.size() >= kMaxDirs) {
+                                truncated.store(true);
+                                break;
+                            }
+                            DirRec child;
+                            child.name = std::move(sd.first);
+                            child.path = std::move(sd.second);
+                            child.parent = id;
+                            child.depth = child_depth;
+                            const int ni = static_cast<int>(nodes.size());
+                            nodes.push_back(std::move(child));
+                            queue.push_back(ni);
+                        }
+                        --active;
+                        qcv.notify_one();
+                        if (active == 0 && head >= queue.size())
+                            qcv.notify_all();
+                    }
+                }
+            };
+            std::vector<std::thread> workers;
+            workers.reserve(static_cast<size_t>(worker_count));
+            for (int i = 0; i < worker_count; ++i)
+                workers.emplace_back(worker, i);
+            for (auto& w : workers)
+                w.join();
+
+            tree.cancelled = token->cancelled.load();
+            tree.truncated = truncated.load();
+            tree.entries = entries.load();
+            for (int c = 0; c < core::kFileCategoryCount; ++c) {
+                uint64_t b = 0, f = 0;
+                for (const CatTotals& t : thread_cats) {
+                    b += t.bytes[static_cast<size_t>(c)];
+                    f += t.files[static_cast<size_t>(c)];
+                }
+                tree.category_bytes[static_cast<size_t>(c)] = b;
+                tree.category_files[static_cast<size_t>(c)] = f;
+            }
+            // Bottom-up sizes/categories (parent index always precedes its children).
+            for (DirRec& r : nodes)
+                r.size = r.files_bytes;
+            for (size_t i = nodes.size(); i-- > 1;) {
+                DirRec& child = nodes[i];
+                if (child.parent < 0 ||
+                    static_cast<size_t>(child.parent) >= nodes.size())
+                    continue;
+                DirRec& parent = nodes[static_cast<size_t>(child.parent)];
+                parent.size += child.size;
+                if (child.size > parent.best_child_size) {
+                    parent.best_child_size = child.size;
+                    parent.best_child_cat = child.category;
+                }
+            }
+            for (DirRec& r : nodes) {
+                if (r.files_count == 0 && r.best_child_size > 0)
+                    r.category = r.best_child_cat;
+            }
+            if (!tree.cancelled) {
+                std::vector<core::DiskUsageNode> built(nodes.size());
+                for (size_t i = 0; i < nodes.size(); ++i) {
+                    built[i].name = nodes[i].name;
+                    built[i].path = nodes[i].path;
+                    built[i].size = nodes[i].size;
+                    built[i].is_dir = true;
+                    built[i].category = nodes[i].category;
+                    if (nodes[i].files_count > 0) {
+                        core::DiskUsageNode files_node;
+                        files_node.name = std::to_wstring(nodes[i].files_count) +
+                                          (nodes[i].files_count == 1 ? L" file" : L" files");
+                        files_node.path = nodes[i].path;
+                        files_node.size = nodes[i].files_bytes;
+                        files_node.is_dir = false;
+                        files_node.category = nodes[i].category;
+                        built[i].children.push_back(std::move(files_node));
+                    }
+                }
+                for (size_t i = nodes.size(); i-- > 1;) {
+                    const int p = nodes[i].parent;
+                    if (p >= 0 && static_cast<size_t>(p) < built.size())
+                        built[static_cast<size_t>(p)].children.push_back(std::move(built[i]));
+                }
+                tree.root_node = std::move(built[0]);
+                tree.total_bytes = tree.root_node.size;
+                tree.ok = true;
+            }
+        }
+#endif
+        {
+            std::lock_guard<std::mutex> lk(shared->disk_usage_mu);
+            if (shared->disk_usage_token == token)
+                shared->disk_usage_token.reset();
+        }
+        if (done && shared && shared->dispatch) {
+            shared->dispatch([done, tree = std::move(tree), generation]() mutable {
+                (void)generation;
+                done(std::move(tree));
+            });
+        }
+    }).detach();
+}
+
+void Win32Platform::cancel_disk_usage_scan()
+{
+    std::shared_ptr<Shared> shared = shared_;
+    if (!shared)
+        return;
+    std::lock_guard<std::mutex> lk(shared->disk_usage_mu);
+    if (shared->disk_usage_token) {
+        shared->disk_usage_token->cancelled.store(true);
+        shared->disk_usage_token.reset();
+    }
 }
 
 std::wstring Win32Platform::load_text_preview(const std::wstring& path, size_t max_bytes)

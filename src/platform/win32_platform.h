@@ -61,6 +61,10 @@ public:
     std::shared_ptr<core::CancelToken> request_folder_size(
         const std::wstring& path, std::function<void(core::FolderSizeResult)> done) override;
     void cancel_folder_size(const std::shared_ptr<core::CancelToken>& token) override;
+    void start_disk_usage_scan(const std::wstring& root, uint64_t generation,
+                               std::function<void(uint64_t, uint64_t)> progress,
+                               std::function<void(core::DiskUsageTree)> done) override;
+    void cancel_disk_usage_scan() override;
 
     std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) override;
     bool dir_exists(const std::wstring& path) const override;

@@ -369,7 +369,7 @@ bool is_known_screen(const std::wstring& screen)
         L"preview_multi", L"preview_resized", L"preview_clicked", L"details_hscroll",
         L"folder_options_general", L"folder_options_view", L"single_click_hover",
         L"tabs_overflow", L"large_generic", L"edit_menu", L"folder_size", L"pin_drag",
-        L"folder_size_menu", L"content_mixed",
+        L"folder_size_menu", L"content_mixed", L"thispc_usage",
     };
     for (const wchar_t* name : kAll)
         if (screen == name)
@@ -384,6 +384,13 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
     const std::wstring home = L"C:\\Users\\Alex";
     if (screen == L"thispc")
         return true;
+    if (screen == L"thispc_usage") {
+        click_rect(app, app.layout().usage_toggle);
+        fake.complete_disk_usage_scan();
+        app.relayout();
+        return app.thispc_usage_open() && app.usage_has_result() &&
+               app.usage_cell_count() > 0;
+    }
     if (screen == L"folder") {
         app.navigate(L"C:\\");
         return true;
@@ -7762,6 +7769,77 @@ void flow_content_view(FlowReport& r)
     app.shutdown();
 }
 
+void flow_thispc_usage(FlowReport& r)
+{
+    AppFixture f;
+    boot(f);
+    ExplorerApp& app = *f.app;
+    tests::FakePlatform& fake = f.fake;
+    app.navigate(core::kThisPcPath);
+    app.relayout();
+    // Collapsed default: header bar visible, no worker request while hidden/collapsed.
+    const bool collapsed_idle = app.usage_visible() && !app.thispc_usage_open() &&
+                                app.layout().usage_drawer.right > app.layout().usage_drawer.left &&
+                                fake.disk_usage_requests == 0 && !app.usage_scanning();
+    r.check("thispc_usage_collapsed_worker_off", collapsed_idle);
+
+    // Expand starts the scan worker (pending in fake until complete) and shows live progress.
+    click_rect(app, app.layout().usage_toggle);
+    const bool scanning = app.thispc_usage_open() && app.usage_scanning() &&
+                          fake.disk_usage_requests == 1 &&
+                          fake.last_disk_usage_root == L"C:\\";
+    fake.pending_disk_usage_progress(2048, 3ull * 1024 * 1024 * 1024);
+    const bool progress_seen = app.usage_entries() == 2048;
+    fake.complete_disk_usage_scan();
+    app.relayout();
+    bool cells_ok = app.usage_has_result() && app.usage_cell_count() > 0 &&
+                    app.layout().usage_cell_rects.size() == app.usage_cell_count();
+    const RECT body = app.layout().usage_body;
+    for (const RECT& c : app.layout().usage_cell_rects) {
+        cells_ok = cells_ok && c.left >= body.left && c.right <= body.right &&
+                   c.top >= body.top && c.bottom <= body.bottom &&
+                   c.right > c.left && c.bottom > c.top;
+    }
+    r.check("thispc_usage_expand_streams_cells", scanning && progress_seen && cells_ok);
+
+    // Collapse stops the worker and hides the result; re-expanding the same drive is instant
+    // from the session cache (no re-scan), so C -> D -> C never scans C twice.
+    click_rect(app, app.layout().usage_toggle);
+    const bool collapsed_again = !app.thispc_usage_open() && !app.usage_scanning() &&
+                                 app.usage_cell_count() == 0 && app.usage_visible();
+    const int req_before_expand = fake.disk_usage_requests;
+    click_rect(app, app.layout().usage_toggle);  // re-expand C: cached, worker stays off
+    const bool cached_reopen = app.thispc_usage_open() && app.usage_has_result() &&
+                               app.usage_cell_count() > 0 && !app.usage_scanning() &&
+                               fake.disk_usage_requests == req_before_expand;
+    // Cycle to D (new drive -> one scan), then back to C (cached -> no new scan).
+    click_rect(app, app.layout().usage_drive);
+    const bool drive_d_scan = fake.disk_usage_requests == req_before_expand + 1 &&
+                              app.usage_scanning() && fake.last_disk_usage_root == L"D:\\";
+    fake.complete_disk_usage_scan();
+    click_rect(app, app.layout().usage_drive);  // E
+    const bool drive_e_scan = fake.disk_usage_requests == req_before_expand + 2;
+    fake.complete_disk_usage_scan();
+    click_rect(app, app.layout().usage_drive);  // F
+    fake.complete_disk_usage_scan();
+    click_rect(app, app.layout().usage_drive);  // back to C (cached)
+    const bool drive_c_cached = app.usage_root() == L"C:\\" &&
+                                app.usage_has_result() && !app.usage_scanning() &&
+                                fake.disk_usage_requests == req_before_expand + 3;
+    // Leaving This PC cancels a running scan and hides the drawer.
+    click_rect(app, app.layout().usage_rescan);  // explicit rescan of C starts a worker
+    const int cancels_before = fake.disk_usage_cancels;
+    app.navigate(L"C:\\Users\\Alex\\Documents");
+    app.relayout();
+    const bool hidden_cancels = !app.usage_visible() && !app.usage_scanning() &&
+                                fake.disk_usage_cancels > cancels_before;
+    r.check("thispc_usage_collapse_caches_reopen", collapsed_again && cached_reopen);
+    r.check("thispc_usage_cycle_drives_scans_new", drive_d_scan && drive_e_scan);
+    r.check("thispc_usage_return_cached_drive", drive_c_cached);
+    r.check("thispc_usage_hide_cancels", hidden_cancels);
+    app.shutdown();
+}
+
 void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
 {
     FlowReport report;
@@ -7839,6 +7917,9 @@ void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
     } else if (name == L"content_view") {
         report.flow = "content_view";
         flow_content_view(report);
+    } else if (name == L"thispc_usage") {
+        report.flow = "thispc_usage";
+        flow_thispc_usage(report);
     }
     reports.push_back(report);
 }
@@ -7852,7 +7933,7 @@ int run_flows(const std::filesystem::path& out_dir, const std::wstring& selector
                                       L"selection", L"marquee", L"icons", L"theme", L"fileops", L"context",
                                       L"delete", L"settings", L"folder_options", L"state_machine", L"lightlink",
                                       L"columns", L"preview", L"edit_context", L"folder_size",
-                                      L"pin_drag", L"quick_access", L"content_view" };
+                                      L"pin_drag", L"quick_access", L"content_view", L"thispc_usage" };
     if (selector == L"all" || selector.empty()) {
         for (const wchar_t* flow : kFlows)
             run_flow(flow, reports);

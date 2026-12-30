@@ -85,6 +85,10 @@ void ExplorerApp::initialize(bool fresh_window)
     main_font_size_ = std::clamp(s.main_font_size, 12, 15);
     menu_font_size_ = std::clamp(s.menu_font_size, 13, 15);
     chrome_font_size_ = std::clamp(s.chrome_font_size, 12, 15);
+    // Always start collapsed: the disk-usage worker must only start when the user explicitly
+    // expands the drawer in the current session (height persists, open state does not auto-run).
+    usage_open_ = false;
+    usage_height_ = std::clamp(s.thispc_usage_height, 140, 520);
     fonts_ = make_fonts(dpi_);
     apply_font_sizes();
     show_hidden_ = s.show_hidden;
@@ -369,6 +373,8 @@ core::Settings ExplorerApp::current_settings() const
     s.main_font_size = main_font_size_;
     s.menu_font_size = menu_font_size_;
     s.chrome_font_size = chrome_font_size_;
+    s.thispc_usage_open = usage_open_;
+    s.thispc_usage_height = usage_height_;
     s.nav_pane_width = nav_width_;
     s.pane_width = pane_width_;
     s.preview_pane_width = preview_width_;
@@ -2983,10 +2989,227 @@ void ExplorerApp::prewarm_shell_context()
 
 void ExplorerApp::suspend_shell_context()
 {
+    if (usage_scanning_)
+        cancel_usage_scan();
     if (shell_menu_active_ || !menus_.empty())
         return;
     release_shell_context();
     platform_.suspend_shell_context_menu();
+}
+
+void ExplorerApp::refresh_usage_drives()
+{
+    std::vector<std::wstring> drives;
+    if (!tabs_.empty()) {
+        for (const core::FileEntry& e : tab().entries) {
+            if (!e.is_drive || e.path.empty())
+                continue;
+            std::wstring p = e.path;
+            if (p.size() == 2 && p[1] == L':')
+                p += L'\\';
+            bool dup = false;
+            for (const auto& d : drives)
+                if (core::iequals(d, p)) { dup = true; break; }
+            if (!dup)
+                drives.push_back(p);
+        }
+    }
+    if (drives.empty())
+        drives.push_back(L"C:\\");
+    usage_drives_ = std::move(drives);
+    if (usage_drive_index_ < 0 || usage_drive_index_ >= static_cast<int>(usage_drives_.size()))
+        usage_drive_index_ = 0;
+}
+
+void ExplorerApp::sync_usage_visibility()
+{
+    const bool visible_now = !tabs_.empty() && picker_mode_ == 0 && core::is_this_pc(tab().path);
+    if (!visible_now || !usage_open_) {
+        if (usage_scanning_)
+            cancel_usage_scan();
+        return;
+    }
+    if (!usage_has_result_ && !usage_scanning_)
+        start_usage_scan();
+}
+
+void ExplorerApp::start_usage_scan()
+{
+    refresh_usage_drives();
+    const std::wstring root = usage_drives_.empty()
+                                  ? L"C:\\"
+                                  : usage_drives_[static_cast<size_t>(usage_drive_index_)];
+    usage_current_root_ = root;
+    // Session cache per drive: revisiting a drive (C -> D -> E -> F -> C) shows the completed
+    // result instantly and keeps the worker off; Rescan explicitly invalidates one drive.
+    auto cit = usage_cache_.find(root);
+    if (cit != usage_cache_.end() && cit->second) {
+        if (usage_scanning_)
+            cancel_usage_scan();
+        usage_tree_ = cit->second;
+        usage_has_result_ = true;
+        usage_entries_ = usage_tree_->entries;
+        usage_bytes_ = usage_tree_->total_bytes;
+        usage_scanning_ = false;
+        relayout();
+        invalidate();
+        return;
+    }
+    usage_tree_.reset();
+    usage_cells_.clear();
+    usage_cell_rects_.clear();
+    usage_has_result_ = false;
+    usage_entries_ = 0;
+    usage_bytes_ = 0;
+    usage_scanning_ = true;
+    const uint64_t gen = ++usage_gen_;
+    platform_.start_disk_usage_scan(
+        root, gen,
+        [this, gen](uint64_t entries, uint64_t bytes) {
+            if (gen != usage_gen_ || !usage_scanning_)
+                return;
+            usage_entries_ = entries;
+            usage_bytes_ = bytes;
+            invalidate();
+        },
+        [this, gen](core::DiskUsageTree tree) {
+            if (gen != usage_gen_)
+                return;
+            usage_scanning_ = false;
+            if (tree.ok && !tree.cancelled) {
+                auto shared = std::make_shared<core::DiskUsageTree>(std::move(tree));
+                usage_tree_ = shared;
+                usage_has_result_ = true;
+                usage_entries_ = shared->entries;
+                usage_bytes_ = shared->total_bytes;
+                usage_cache_[shared->root] = shared;
+                while (usage_cache_.size() > 4)
+                    usage_cache_.erase(usage_cache_.begin());
+            } else {
+                usage_tree_.reset();
+                usage_has_result_ = false;
+            }
+            relayout();
+            invalidate();
+        });
+}
+
+void ExplorerApp::cancel_usage_scan()
+{
+    if (!usage_scanning_)
+        return;
+    ++usage_gen_;
+    usage_scanning_ = false;
+    platform_.cancel_disk_usage_scan();
+    invalidate();
+}
+
+void ExplorerApp::toggle_usage_drawer()
+{
+    usage_open_ = !usage_open_;
+    usage_drag_active_ = false;
+    if (usage_open_) {
+        // Reopen uses the cached result for this drive when available; otherwise starts once.
+        refresh_usage_drives();
+        const std::wstring root = usage_drives_.empty()
+                                      ? L"C:\\"
+                                      : usage_drives_[static_cast<size_t>(usage_drive_index_)];
+        usage_current_root_ = root;
+        auto cit = usage_cache_.find(root);
+        if (cit != usage_cache_.end() && cit->second) {
+            usage_tree_ = cit->second;
+            usage_has_result_ = true;
+            usage_entries_ = usage_tree_->entries;
+            usage_bytes_ = usage_tree_->total_bytes;
+        } else if (!usage_scanning_) {
+            usage_has_result_ = false;
+            start_usage_scan();
+        }
+    } else {
+        // Collapsed = worker off. Keep completed cache entries (no reads happen while hidden).
+        if (usage_scanning_)
+            cancel_usage_scan();
+        usage_tree_.reset();
+        usage_has_result_ = false;
+        usage_cells_.clear();
+        usage_cell_rects_.clear();
+    }
+    platform_.save_settings(current_settings());
+    relayout();
+    invalidate();
+}
+
+void ExplorerApp::toggle_usage_legend()
+{
+    usage_legend_open_ = !usage_legend_open_;
+    relayout();
+    invalidate();
+}
+
+void ExplorerApp::toggle_usage_legend_mode()
+{
+    usage_legend_exts_ = !usage_legend_exts_;
+    invalidate();
+}
+
+void ExplorerApp::cycle_usage_drive()
+{
+    refresh_usage_drives();
+    if (usage_drives_.size() <= 1)
+        return;
+    usage_drive_index_ = (usage_drive_index_ + 1) % static_cast<int>(usage_drives_.size());
+    if (usage_scanning_)
+        cancel_usage_scan();
+    usage_tree_.reset();
+    usage_has_result_ = false;
+    usage_cells_.clear();
+    usage_cell_rects_.clear();
+    relayout();
+    if (usage_open_)
+        start_usage_scan();
+    invalidate();
+}
+
+void ExplorerApp::rescan_usage()
+{
+    refresh_usage_drives();
+    const std::wstring root = usage_drives_.empty()
+                                  ? L"C:\\"
+                                  : usage_drives_[static_cast<size_t>(usage_drive_index_)];
+    usage_cache_.erase(root);
+    if (usage_scanning_)
+        cancel_usage_scan();
+    usage_tree_.reset();
+    usage_has_result_ = false;
+    usage_cells_.clear();
+    usage_cell_rects_.clear();
+    usage_entries_ = 0;
+    usage_bytes_ = 0;
+    relayout();
+    if (usage_open_)
+        start_usage_scan();
+    invalidate();
+}
+
+void ExplorerApp::layout_usage_cells()
+{
+    layout_.usage_cell_rects.clear();
+    usage_cells_.clear();
+    usage_cell_rects_.clear();
+    if (!usage_open_ || !usage_visible_ || !usage_has_result_ || !usage_tree_ ||
+        layout_.usage_body.right <= layout_.usage_body.left ||
+        layout_.usage_body.bottom <= layout_.usage_body.top)
+        return;
+    const int bw = std::max(1, static_cast<int>(layout_.usage_body.right - layout_.usage_body.left));
+    const int bh = std::max(1, static_cast<int>(layout_.usage_body.bottom - layout_.usage_body.top));
+    usage_cells_ = core::treemap_layout(*usage_tree_, bw, bh, 400);
+    usage_cell_rects_.reserve(usage_cells_.size());
+    for (const core::TreemapCell& cell : usage_cells_) {
+        RECT r{ layout_.usage_body.left + cell.left, layout_.usage_body.top + cell.top,
+                layout_.usage_body.left + cell.right, layout_.usage_body.top + cell.bottom };
+        usage_cell_rects_.push_back(r);
+        layout_.usage_cell_rects.push_back(r);
+    }
 }
 
 void ExplorerApp::schedule_shell_context_prefetch(bool force)

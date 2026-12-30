@@ -46,6 +46,10 @@ public:
     std::shared_ptr<core::CancelToken> request_folder_size(
         const std::wstring& path, std::function<void(core::FolderSizeResult)> done) override;
     void cancel_folder_size(const std::shared_ptr<core::CancelToken>& token) override;
+    void start_disk_usage_scan(const std::wstring& root, uint64_t generation,
+                               std::function<void(uint64_t, uint64_t)> progress,
+                               std::function<void(core::DiskUsageTree)> done) override;
+    void cancel_disk_usage_scan() override;
     std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) override;
     bool dir_exists(const std::wstring& path) const override;
     bool file_exists(const std::wstring& path) const override;
@@ -258,6 +262,19 @@ public:
     int pending_folder_size_count() const { return static_cast<int>(pending_folder_sizes_.size()); }
     bool complete_folder_size(const std::wstring& path);
     int complete_pending_folder_sizes();
+    // Disk-usage drawer seam: deterministic tree; defer keeps the scan pending so tests can
+    // drive progress/done/cancel without touching real disks.
+    bool defer_disk_usage = true;
+    int disk_usage_requests = 0;
+    int disk_usage_cancels = 0;
+    std::wstring last_disk_usage_root;
+    uint64_t last_disk_usage_generation = 0;
+    bool disk_usage_pending = false;
+    std::function<void(uint64_t, uint64_t)> pending_disk_usage_progress;
+    std::function<void(core::DiskUsageTree)> pending_disk_usage_done;
+    core::DiskUsageTree next_disk_usage_tree;
+    void complete_disk_usage_scan();
+    core::DiskUsageTree make_default_disk_usage_tree(const std::wstring& root) const;
     core::Settings settings;
     int save_count = 0;
     mutable int thumb_requests = 0;

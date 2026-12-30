@@ -731,6 +731,155 @@ void FakePlatform::cancel_folder_size(const std::shared_ptr<core::CancelToken>& 
         token->cancelled.store(true);
 }
 
+core::DiskUsageTree FakePlatform::make_default_disk_usage_tree(const std::wstring& root) const
+{
+    if (next_disk_usage_tree.ok || !next_disk_usage_tree.root_node.children.empty())
+        return next_disk_usage_tree;
+    using core::FileCategory;
+    core::DiskUsageTree t;
+    t.root = root;
+    t.ok = true;
+    const uint64_t GB = 1024ull * 1024ull * 1024ull;
+    t.root_node.name = root.size() >= 2 ? root.substr(0, 2) : root;
+    t.root_node.path = root;
+    core::DiskUsageNode windows;
+    windows.name = L"Windows";
+    windows.path = root.back() == L'\\' ? root + L"Windows" : root + L"\\Windows";
+    windows.size = 32 * GB;
+    windows.is_dir = true;
+    windows.category = FileCategory::System;
+    {
+        core::DiskUsageNode win_sxs;
+        win_sxs.name = L"WinSxS";
+        win_sxs.path = windows.path + L"\\WinSxS";
+        win_sxs.size = 11 * GB;
+        win_sxs.category = FileCategory::System;
+        windows.children.push_back(std::move(win_sxs));
+        core::DiskUsageNode sys32;
+        sys32.name = L"System32";
+        sys32.path = windows.path + L"\\System32";
+        sys32.size = 16 * GB;
+        sys32.category = FileCategory::System;
+        windows.children.push_back(std::move(sys32));
+    }
+    core::DiskUsageNode users;
+    users.name = L"Users";
+    users.path = root.back() == L'\\' ? root + L"Users" : root + L"\\Users";
+    users.size = 28 * GB;
+    users.is_dir = true;
+    users.category = FileCategory::Documents;
+    {
+        auto add_child = [&](const wchar_t* name, uint64_t size, FileCategory cat) {
+            core::DiskUsageNode c;
+            c.name = name;
+            c.path = users.path + L"\\" + name;
+            c.size = size;
+            c.is_dir = true;
+            c.category = cat;
+            users.children.push_back(std::move(c));
+        };
+        add_child(L"Pictures", 9 * GB, FileCategory::Images);
+        add_child(L"Music", 6 * GB, FileCategory::Music);
+        add_child(L"Videos", 5 * GB, FileCategory::Videos);
+        add_child(L"Documents", 4 * GB, FileCategory::Documents);
+        add_child(L"Downloads", 3 * GB, FileCategory::Archives);
+    }
+    core::DiskUsageNode prog_files;
+    prog_files.name = L"Program Files";
+    prog_files.path = root.back() == L'\\' ? root + L"Program Files" : root + L"\\Program Files";
+    prog_files.size = 18 * GB;
+    prog_files.is_dir = true;
+    prog_files.category = FileCategory::System;
+    core::DiskUsageNode backups;
+    backups.name = L"Backups";
+    backups.path = root.back() == L'\\' ? root + L"Backups" : root + L"\\Backups";
+    backups.size = 8 * GB;
+    backups.is_dir = true;
+    backups.category = FileCategory::DiskImages;
+    core::DiskUsageNode games;
+    games.name = L"Games";
+    games.path = root.back() == L'\\' ? root + L"Games" : root + L"\\Games";
+    games.size = 22 * GB;
+    games.is_dir = true;
+    games.category = FileCategory::Games;
+    {
+        core::DiskUsageNode g1;
+        g1.name = L"Common";
+        g1.path = games.path + L"\\Common";
+        g1.size = 12 * GB;
+        g1.category = FileCategory::Games;
+        core::DiskUsageNode g2;
+        g2.name = L"Workshop";
+        g2.path = games.path + L"\\Workshop";
+        g2.size = 10 * GB;
+        g2.category = FileCategory::Games;
+        games.children.push_back(std::move(g1));
+        games.children.push_back(std::move(g2));
+    }
+    t.root_node.children.push_back(std::move(windows));
+    t.root_node.children.push_back(std::move(users));
+    t.root_node.children.push_back(std::move(prog_files));
+    t.root_node.children.push_back(std::move(backups));
+    t.root_node.children.push_back(std::move(games));
+    t.root_node.size = 108 * GB;
+    t.total_bytes = t.root_node.size;
+    t.entries = 1234;
+    t.category_bytes = { 50 * GB, 22 * GB, 9 * GB, 6 * GB, 5 * GB, 4 * GB,
+                         3 * GB, 8 * GB, 0, 0, 1 * GB };
+    t.category_files = { 420, 600, 180, 140, 35, 210, 90, 12, 0, 0, 147 };
+    t.top_extensions = {
+        { L".pak", 40 * GB, 120, FileCategory::Games },
+        { L".dll", 20 * GB, 900, FileCategory::System },
+        { L".jpg", 6 * GB, 500, FileCategory::Images },
+        { L".mp3", 5 * GB, 300, FileCategory::Music },
+        { L".zip", 3 * GB, 40, FileCategory::Archives },
+        { L".iso", 8 * GB, 3, FileCategory::DiskImages },
+    };
+    return t;
+}
+
+void FakePlatform::start_disk_usage_scan(const std::wstring& root, uint64_t generation,
+                                         std::function<void(uint64_t, uint64_t)> progress,
+                                         std::function<void(core::DiskUsageTree)> done)
+{
+    ++disk_usage_requests;
+    last_disk_usage_root = root;
+    last_disk_usage_generation = generation;
+    if (defer_disk_usage) {
+        disk_usage_pending = true;
+        pending_disk_usage_progress = std::move(progress);
+        pending_disk_usage_done = std::move(done);
+        return;
+    }
+    if (progress)
+        progress(1234, 100ull * 1024 * 1024 * 1024);
+    if (done)
+        done(make_default_disk_usage_tree(root));
+}
+
+void FakePlatform::cancel_disk_usage_scan()
+{
+    ++disk_usage_cancels;
+    disk_usage_pending = false;
+    pending_disk_usage_progress = nullptr;
+    pending_disk_usage_done = nullptr;
+}
+
+void FakePlatform::complete_disk_usage_scan()
+{
+    if (!disk_usage_pending)
+        return;
+    disk_usage_pending = false;
+    auto progress = std::move(pending_disk_usage_progress);
+    auto done = std::move(pending_disk_usage_done);
+    pending_disk_usage_progress = nullptr;
+    pending_disk_usage_done = nullptr;
+    if (progress)
+        progress(2048, 3ull * 1024 * 1024 * 1024);
+    if (done)
+        done(make_default_disk_usage_tree(last_disk_usage_root));
+}
+
 bool FakePlatform::complete_folder_size(const std::wstring& path)
 {
     const std::wstring k = key(path);

@@ -207,6 +207,10 @@ void ExplorerApp::relayout()
     layout_folder_options();
     if (picker_mode_ != 0)
         layout_picker_overlays();
+    layout_usage_cells();
+    // Hidden/collapsed drawer must never keep the disk scan worker alive.
+    if (!usage_visible_ && usage_scanning_)
+        cancel_usage_scan();
     position_menus();
 }
 
@@ -567,6 +571,17 @@ void ExplorerApp::relayout_command_bar()
 
 void ExplorerApp::relayout_content_frame()
 {
+    layout_.usage_drawer = {};
+    layout_.usage_header = {};
+    layout_.usage_toggle = {};
+    layout_.usage_drive = {};
+    layout_.usage_rescan = {};
+    layout_.usage_legend_toggle = {};
+    layout_.usage_legend = {};
+    layout_.usage_legend_header = {};
+    layout_.usage_body = {};
+    layout_.usage_handle = {};
+    layout_.usage_cell_rects.clear();
     const bool picker = picker_mode_ != 0;
     const int content_top = S(picker ? kTabStripH + kNavRowH + kNavDividerH + kPickerCmdH : kTopH);
     layout_.content_top = content_top;
@@ -585,6 +600,24 @@ void ExplorerApp::relayout_content_frame()
         layout_.status_details_toggle = { client_w_ - S(68), status_top, client_w_ - S(38), client_h_ };
     }
 
+    // This PC bottom disk-usage drawer: collapsed = 36 px header bar; expanded = persisted
+    // height clamped to leave room for the file list above it. Other tabs/picker hide it.
+    const bool show_usage = !picker && !tabs_.empty() && core::is_this_pc(tab().path);
+    usage_visible_ = show_usage;
+    const int usage_header_h = S(40);
+    int usage_h = 0;
+    if (show_usage) {
+        if (usage_open_) {
+            const int max_h = std::max(S(100), status_top - content_top - S(140));
+            usage_h = std::clamp(S(usage_height_), S(140), std::max(S(140), max_h));
+            if (usage_h > max_h)
+                usage_h = std::max(S(100), max_h);
+        } else {
+            usage_h = usage_header_h;
+        }
+    }
+    const int content_bottom = status_top - usage_h;
+
     int nav_w = 0;
     if (show_nav_pane_) {
         const int max_nav = std::max(S(kNavMinW), std::min(S(kNavMaxW), client_w_ / 2));
@@ -599,7 +632,40 @@ void ExplorerApp::relayout_content_frame()
         layout_.nav_divider = { std::max(0, nav_w - hot), content_top, nav_w + hot, status_top };
     }
     const int content_left = show_nav_pane_ ? nav_w + S(1) : 0;
-    layout_.content = { content_left, content_top, client_w_, status_top };
+    layout_.content = { content_left, content_top, client_w_, content_bottom };
+    if (show_usage) {
+        const int drawer_top = content_bottom;
+        layout_.usage_drawer = { content_left, drawer_top, client_w_, status_top };
+        layout_.usage_header = { content_left, drawer_top, client_w_, drawer_top + usage_header_h };
+        layout_.usage_toggle = { client_w_ - usage_header_h, drawer_top, client_w_,
+                                 drawer_top + usage_header_h };
+        layout_.usage_rescan = { layout_.usage_toggle.left - S(4) - S(92),
+                                 drawer_top + (usage_header_h - S(32)) / 2,
+                                 layout_.usage_toggle.left - S(4),
+                                 drawer_top + (usage_header_h - S(32)) / 2 + S(32) };
+        layout_.usage_drive = { layout_.usage_rescan.left - S(4) - S(76),
+                                layout_.usage_rescan.top, layout_.usage_rescan.left - S(4),
+                                layout_.usage_rescan.bottom };
+        layout_.usage_legend_toggle = { layout_.usage_drive.left - S(4) - S(92),
+                                        layout_.usage_rescan.top,
+                                        layout_.usage_drive.left - S(4),
+                                        layout_.usage_rescan.bottom };
+        if (usage_open_) {
+            layout_.usage_handle = { content_left, drawer_top, client_w_, drawer_top + S(8) };
+            layout_.usage_body = { content_left, drawer_top + usage_header_h, client_w_, status_top };
+            if (usage_legend_open_) {
+                const int body_w = static_cast<int>(layout_.usage_body.right - layout_.usage_body.left);
+                const int legend_w = std::min(S(196), std::max(S(140), body_w / 4));
+                layout_.usage_legend = { layout_.usage_body.right - legend_w, layout_.usage_body.top,
+                                         layout_.usage_body.right, layout_.usage_body.bottom };
+                layout_.usage_legend_header = {
+                    layout_.usage_legend.left, layout_.usage_legend.top,
+                    layout_.usage_legend.right, layout_.usage_legend.top + S(26)
+                };
+                layout_.usage_body.right = layout_.usage_legend.left - S(1);
+            }
+        }
+    }
 
     layout_.pane_divider = {};
     layout_.preview_header = layout_.preview_prev = layout_.preview_next = layout_.preview_counter = {};
@@ -610,9 +676,9 @@ void ExplorerApp::relayout_content_frame()
         const int active_w = preview_pane_ ? preview_width_ : pane_width_;
         const int max_pw = std::max(S(kPaneMinW), content_w / 2);
         const int pw = std::clamp(S(active_w), S(kPaneMinW), max_pw);
-        layout_.pane = { layout_.content.right - pw, content_top, layout_.content.right, status_top };
+        layout_.pane = { layout_.content.right - pw, content_top, layout_.content.right, content_bottom };
         const int hot = S(kPaneDividerHot);
-        layout_.pane_divider = { layout_.pane.left - hot, content_top, layout_.pane.left + hot, status_top };
+        layout_.pane_divider = { layout_.pane.left - hot, content_top, layout_.pane.left + hot, content_bottom };
     } else {
         layout_.pane = {};
     }
@@ -645,7 +711,7 @@ void ExplorerApp::relayout_content_frame()
     const int vp_l = layout_.content.left + S(kPadLeft);
     const int vp_t = content_top + S(kPadTop);
     const int vp_r = std::max(vp_l + S(60), content_right - S(kScrollReserve));
-    const int vp_b = std::max(vp_t + S(40), status_top - S(kPadBottom));
+    const int vp_b = std::max(vp_t + S(40), content_bottom - S(kPadBottom));
     layout_.content_viewport = { vp_l, vp_t, vp_r, vp_b };
     layout_.scrollbar_track = { vp_r + S(3), vp_t, vp_r + S(3) + S(kScrollbarW), vp_b };
     layout_.scrollbar_thumb = {};
@@ -968,6 +1034,9 @@ void ExplorerApp::layout_visuals()
         y = S(kDetailsHeaderH);
     else if (this_pc && t.search.empty())
         y = S(kThisPcHeaderH);
+    // A little breathing room between the sticky header/bar and the This PC drive cards.
+    if (this_pc && t.search.empty())
+        y += S(10);
 
     const GridSpec spec = grid_spec(t.view);
     int grid_cols = 1;
