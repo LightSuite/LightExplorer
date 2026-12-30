@@ -492,6 +492,31 @@ bool shell_icon_from_extension(const std::wstring& name, int px, core::IconImage
     return false;
 }
 
+bool shell_folder_icon(int px, core::IconImage& out)
+{
+    if (px <= 0)
+        return false;
+    std::lock_guard<std::mutex> lock(shell_call_mutex());
+    SHFILEINFOW sfi{};
+    if (SHGetFileInfoW(L"folder", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
+                       SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) &&
+        sfi.iIcon) {
+        if (load_image_list_icon(sfi.iIcon, px, out))
+            return true;
+    }
+    SHFILEINFOW direct{};
+    const UINT flags = SHGFI_ICON | (px <= 20 ? SHGFI_SMALLICON : SHGFI_LARGEICON) |
+                       SHGFI_USEFILEATTRIBUTES;
+    if (SHGetFileInfoW(L"folder", FILE_ATTRIBUTE_DIRECTORY, &direct, sizeof(direct), flags) &&
+        direct.hIcon) {
+        const bool ok = hicon_to_premul_scaled(direct.hIcon, px <= 20 ? 16 : 32, px, out);
+        DestroyIcon(direct.hIcon);
+        if (ok)
+            return true;
+    }
+    return false;
+}
+
 bool shell_thumbnail_from_path(const std::wstring& path, int px, core::IconImage& out,
                                const std::atomic<bool>* cancel)
 {

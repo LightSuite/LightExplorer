@@ -27,9 +27,7 @@ constexpr UINT_PTR kAnimationTimerId = 1;
 constexpr UINT kAnimationFrameMs = 15;  // ~66 fps for the 150 ms popup open animation
 constexpr UINT_PTR kCloseFadeTimerId = 2;
 constexpr UINT kCloseFadeFrameMs = 15;
-constexpr int kCloseFadeMs = 140;       // short Win11-style close fade (120-150 ms)
 constexpr UINT_PTR kOpenFadeTimerId = 5;
-constexpr int kOpenFadeMs = 150;        // Win11-style open fade-in after first painted frame
 constexpr UINT_PTR kLightLinkTimerId = 3;
 constexpr UINT kLightLinkIntervalMs = 1000;  // LightLink publish tick (dirty-checked + 2 s heartbeat)
 constexpr UINT_PTR kCoalesceInvalidateTimerId = 4;
@@ -49,6 +47,37 @@ bool system_animations_enabled()
     if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0))
         return enabled != FALSE;
     return true;
+}
+
+// Robust foreground activation for new windows: restore/show, attach to the current
+// foreground/target input queues, topmost toggle, SetForegroundWindow + SwitchToThisWindow + focus.
+void force_foreground_window(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd))
+        return;
+    if (IsIconic(hwnd))
+        ShowWindow(hwnd, SW_RESTORE);
+    else
+        ShowWindow(hwnd, SW_SHOW);
+    const DWORD target_thread = GetWindowThreadProcessId(hwnd, nullptr);
+    const DWORD fg = GetForegroundWindow() ? GetWindowThreadProcessId(GetForegroundWindow(), nullptr) : 0;
+    const DWORD self = GetCurrentThreadId();
+    const bool attach_target = target_thread && target_thread != self &&
+                               AttachThreadInput(self, target_thread, TRUE);
+    const bool attach_fg = fg && fg != self && fg != target_thread &&
+                           AttachThreadInput(self, fg, TRUE);
+    BringWindowToTop(hwnd);
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetForegroundWindow(hwnd);
+    SwitchToThisWindow(hwnd, TRUE);
+    SetFocus(hwnd);
+    if (attach_fg)
+        AttachThreadInput(self, fg, FALSE);
+    if (attach_target)
+        AttachThreadInput(self, target_thread, FALSE);
 }
 
 // Invisible resize-frame thickness of a WS_THICKFRAME window at the given DPI. A maximized
@@ -418,6 +447,7 @@ bool MainWindow::create()
                   : core::resolve_ui_dpi(monitor_dpi_, work.right - work.left, work.bottom - work.top, 1220, 780);
 
     app_ = std::make_unique<ui::ExplorerApp>(*platform_, icons_.get());
+    app_->set_animations_enabled(system_animations_enabled());
     app_->set_dpi(dpi_);
     RECT client{};
     GetClientRect(hwnd_, &client);
@@ -457,10 +487,7 @@ bool MainWindow::create()
         return hwnd_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
     });
     app_->set_show_window_callback([this]() {
-        if (!hwnd_)
-            return;
-        ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
-        SetForegroundWindow(hwnd_);
+        force_foreground_window(hwnd_);
     });
 
     // Read the saved window placement before the app falls back to defaults.
@@ -475,6 +502,8 @@ bool MainWindow::create()
         app_->navigate(start_path_);
         sync_folder_watch_path();
     }
+    if (!picker)
+        app_->prewarm_shell_context();  // overlap helper/extension warm-up with window show
     if (picker) {
         const int pw = std::min(MulDiv(ui::metrics::kPickerW, dpi_, 96),
                                 std::max(MulDiv(320, dpi_, 96), static_cast<int>(monitor_work_.right - monitor_work_.left)));
@@ -521,13 +550,16 @@ bool MainWindow::create()
             y = std::clamp(y, wt, std::max(wt, wb - h));
         }
     }
-    SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    const bool animate_open = system_animations_enabled();
+    open_anim_x_ = x;
+    open_anim_y_ = y;
+    open_anim_start_y_ = y + (animate_open ? MulDiv(10, dpi_, 96) : 0);
+    SetWindowPos(hwnd_, nullptr, x, open_anim_start_y_, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     (void)maximize_picker;
     // Cold start: keep the window out of DWM composition until ShowWindow and
-    // UpdateWindow have synchronously painted the first theme frame, then
-    // reveal the already-rendered window (no empty frame/background flash).
-    // With system animations on, reveal it through a short Win11-style fade-in.
-    const bool animate_open = system_animations_enabled();
+    // UpdateWindow have synchronously painted the first theme frame, then reveal the
+    // already-rendered window (no empty frame/background flash). With system animations on,
+    // reuse the shared 150 ms ease-out curve (same as tab/menu motion) for fade + slight slide.
     if (animate_open) {
         const LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
         if (!(ex & WS_EX_LAYERED))
@@ -540,18 +572,24 @@ bool MainWindow::create()
     UpdateWindow(hwnd_);
     if (cloaked)
         apply_window_cloak(hwnd_, false);
-    if (picker)
-        SetForegroundWindow(hwnd_);
-    else {
+    if (picker) {
+        force_foreground_window(hwnd_);
+    } else {
         apply_taskbar_visibility(app_->show_in_taskbar());
-        if (activate_on_show_) {
-            SetForegroundWindow(hwnd_);
-            BringWindowToTop(hwnd_);
-        }
+        if (activate_on_show_)
+            force_foreground_window(hwnd_);
     }
     if (animate_open) {
         open_fade_start_ = GetTickCount64();
         open_timer_ = SetTimer(hwnd_, kOpenFadeTimerId, kCloseFadeFrameMs, nullptr);
+        if (!open_timer_) {
+            SetWindowPos(hwnd_, nullptr, open_anim_x_, open_anim_y_, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
+            const LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+            if (ex & WS_EX_LAYERED)
+                SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
+        }
     }
     if (!picker) {
         app_->lightlink_tick();
@@ -1235,9 +1273,12 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         }
         if (wparam == kOpenFadeTimerId) {
             const uint64_t elapsed = GetTickCount64() - open_fade_start_;
-            if (elapsed >= static_cast<uint64_t>(kOpenFadeMs)) {
+            if (elapsed >= static_cast<uint64_t>(core::kUiAnimMs)) {
                 KillTimer(hwnd_, kOpenFadeTimerId);
                 open_timer_ = 0;
+                if (!IsIconic(hwnd_))
+                    SetWindowPos(hwnd_, nullptr, open_anim_x_, open_anim_y_, 0, 0,
+                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
                 const LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
                 if (ex & WS_EX_LAYERED)
@@ -1247,20 +1288,29 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
                              RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
                 return 0;
             }
-            const int alpha =
-                std::clamp(static_cast<int>(elapsed * 255 / kOpenFadeMs), 0, 255);
+            const double p = core::ui_ease_out(
+                static_cast<double>(elapsed) / static_cast<double>(core::kUiAnimMs));
+            const int alpha = std::clamp(static_cast<int>(p * 255.0 + 0.5), 1, 255);
+            if (!IsIconic(hwnd_)) {
+                const int y = open_anim_y_ +
+                              static_cast<int>((open_anim_start_y_ - open_anim_y_) * (1.0 - p));
+                SetWindowPos(hwnd_, nullptr, open_anim_x_, y, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             SetLayeredWindowAttributes(hwnd_, 0, static_cast<BYTE>(alpha), LWA_ALPHA);
             return 0;
         }
         if (wparam == kCloseFadeTimerId) {
             const uint64_t elapsed = GetTickCount64() - close_fade_start_;
-            if (elapsed >= static_cast<uint64_t>(kCloseFadeMs)) {
+            if (elapsed >= static_cast<uint64_t>(core::kUiAnimMs)) {
                 KillTimer(hwnd_, kCloseFadeTimerId);
                 close_timer_ = 0;
                 DestroyWindow(hwnd_);
                 return 0;
             }
-            const int alpha = std::clamp(255 - static_cast<int>(elapsed * 255 / kCloseFadeMs), 1, 255);
+            const double p = core::ui_ease_out(
+                static_cast<double>(elapsed) / static_cast<double>(core::kUiAnimMs));
+            const int alpha = std::clamp(static_cast<int>(255.0 * (1.0 - p) + 0.5), 1, 255);
             SetLayeredWindowAttributes(hwnd_, 0, static_cast<BYTE>(alpha), LWA_ALPHA);
             return 0;
         }

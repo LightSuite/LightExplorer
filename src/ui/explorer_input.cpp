@@ -317,7 +317,7 @@ Hit ExplorerApp::hit_test(int x, int y) const
         return Hit{ Hit::Kind::PreviewPane, -1 };
 
     // Status bar view toggles (right side).
-    if (pt_in(layout_.status_preview_toggle, x, y)) return Hit{ Hit::Kind::StatusPreview, -1 };
+    if (pt_in(layout_.status_large_toggle, x, y)) return Hit{ Hit::Kind::StatusLarge, -1 };
     if (pt_in(layout_.status_details_toggle, x, y)) return Hit{ Hit::Kind::StatusDetails, -1 };
     return Hit{};
 }
@@ -770,6 +770,8 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
     if (!tabs_.empty()) {
         TabState& t = tab();
         t.hover_item = (h.kind == Hit::Kind::Item) ? h.index : -1;
+        if (!from_wheel)
+            schedule_hover_context_prefetch(h);
         if (from_wheel) {
             // Synthetic cursor sync from WM_MOUSEWHEEL only updates position/hover; it never
             // arms or runs single-click point-to-select (scrolling must not select items).
@@ -827,6 +829,10 @@ void ExplorerApp::mouse_leave()
     if (!tabs_.empty() && tab().hover_item != -1) {
         tab().hover_item = -1;
         changed = true;
+    }
+    if (!last_hover_prefetch_key_.empty()) {
+        last_hover_prefetch_key_.clear();
+        platform_.cancel_pending_shell_context_prefetch();
     }
     if (changed)
         invalidate_hit_change(old, empty);
@@ -2578,8 +2584,8 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
     case Hit::Kind::StatusDetails:
         cmd_status_details();
         return;
-    case Hit::Kind::StatusPreview:
-        toggle_preview_pane();
+    case Hit::Kind::StatusLarge:
+        cmd_status_large();
         return;
     case Hit::Kind::PreviewPrev:
         step_preview(-1);

@@ -83,6 +83,9 @@ private:
     UINT_PTR close_timer_ = 0;
     UINT_PTR open_timer_ = 0;
     uint64_t open_fade_start_ = 0;
+    int open_anim_x_ = 0;
+    int open_anim_y_ = 0;
+    int open_anim_start_y_ = 0;
     UINT_PTR coalesce_timer_ = 0;
     UINT_PTR caret_timer_ = 0;
     UINT_PTR preview_timer_ = 0;

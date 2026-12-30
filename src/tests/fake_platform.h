@@ -87,7 +87,13 @@ public:
     void add_network_location() override;
     bool enumerate_shell_context_menu(const std::vector<std::wstring>& paths,
                                       const std::wstring& folder_path,
-                                      std::vector<core::ShellMenuEntry>& out) override;
+                                      std::vector<core::ShellMenuEntry>& out,
+                                      bool include_icons = true) override;
+    void prefetch_shell_context_menu(const std::vector<std::wstring>& paths,
+                                     const std::wstring& folder_path, int delay_ms = 180,
+                                     bool include_icons = true) override;
+    void cancel_pending_shell_context_prefetch() override;
+    void cancel_shell_context_prefetch() override;
     bool enumerate_shell_context_submenu(const std::vector<uint32_t>& path,
                                          std::vector<core::ShellMenuEntry>& out) override;
     bool invoke_shell_context_menu_command(uint32_t command_id) override;
@@ -193,6 +199,15 @@ public:
     std::vector<uint32_t> shell_context_menu_invoked;
     bool shell_menu_live = false;
     int shell_menu_releases = 0;
+    int shell_prefetch_requests = 0;
+    int shell_prefetch_hits = 0;
+    bool enable_shell_prefetch_cache = false;
+    bool shell_prefetch_cache_valid = false;
+    std::vector<std::wstring> last_shell_prefetch_paths;
+    std::wstring last_shell_prefetch_folder;
+    std::vector<std::wstring> shell_prefetch_cache_paths;
+    std::wstring shell_prefetch_cache_folder;
+    std::vector<core::ShellMenuEntry> shell_prefetch_cache_entries;
     // Deterministic delete seam: the app always calls delete_items directly (production shows
     // only the native IFileOperation dialog); tests can emulate a canceled shell operation.
     bool cancel_next_delete = false;
@@ -291,8 +306,12 @@ private:
 class FakeIconProvider : public core::IconProvider {
 public:
     const core::IconImage* file_icon(const core::FileEntry& entry, int px) override;
+    const core::IconImage* folder_icon(int px) override;
     bool request_icon(const core::FileEntry& entry, int px, std::function<void()> done) override;
     void complete_pending();
+    // When enabled, fake directory path icons resolve to the same stock folder image so tests can
+    // verify there is no pending -> resolved folder-icon swap.
+    bool folder_icon_enabled = false;
     int request_count = 0;
     int pending_count() const { return static_cast<int>(pending_.size()); }
     int cache_count() const { return static_cast<int>(cache_.size()); }
@@ -301,10 +320,12 @@ private:
     struct Pending {
         std::wstring path;
         int px = 0;
+        bool is_dir = false;
         std::function<void()> done;
     };
     std::map<std::wstring, core::IconImage> cache_;
     std::map<std::wstring, Pending> pending_;
+    std::map<int, core::IconImage> folder_icons_;
 };
 
 }  // namespace tests

@@ -268,8 +268,6 @@ int resolve_shell_start(std::wstring& path)
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 {
-    enable_per_monitor_dpi();
-
     bool dev_mode = exe_name_is_dev();
     bool version_flag = false;
     bool new_window = false;
@@ -370,6 +368,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         return platform::run_shell_menu_host(reinterpret_cast<void*>(shell_menu_in),
                                              reinterpret_cast<void*>(shell_menu_out));
     }
+    enable_per_monitor_dpi();
     if (!start_path.empty()) {
         if (resolve_shell_start(start_path) == 1)
             return 0;

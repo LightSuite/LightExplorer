@@ -217,6 +217,8 @@ std::vector<uint8_t> encode_shell_menu_request(const ShellMenuRequest& request)
     w.u8(static_cast<uint8_t>(request.type));
     switch (request.type) {
     case ShellMenuRequestType::Enumerate: {
+        w.u32(request.session);
+        w.u8(request.include_icons ? 1 : 0);
         w.u64(request.owner_hwnd);
         w.wstr(request.folder_path);
         const size_t count = request.paths.size() > kMaxPaths ? kMaxPaths : request.paths.size();
@@ -225,9 +227,13 @@ std::vector<uint8_t> encode_shell_menu_request(const ShellMenuRequest& request)
             w.wstr(request.paths[i]);
         break;
     }
-    case ShellMenuRequestType::Invoke: w.u32(request.command_id); break;
+    case ShellMenuRequestType::Invoke:
+        w.u32(request.session);
+        w.u32(request.command_id);
+        break;
     case ShellMenuRequestType::Quit: break;
     case ShellMenuRequestType::EnumerateSubmenu: {
+        w.u32(request.session);
         const size_t count = std::min<size_t>(request.submenu_path.size(), kMaxDepth + 1);
         w.u32(static_cast<uint32_t>(count));
         for (size_t i = 0; i < count; ++i)
@@ -250,8 +256,11 @@ bool decode_shell_menu_request(const uint8_t* data, size_t size, ShellMenuReques
     switch (static_cast<ShellMenuRequestType>(type)) {
     case ShellMenuRequestType::Enumerate: {
         out.type = ShellMenuRequestType::Enumerate;
-        if (!r.u64(out.owner_hwnd) || !r.wstr(out.folder_path))
+        uint8_t icons = 0;
+        if (!r.u32(out.session) || out.session >= kShellMenuMaxSessions || !r.u8(icons) ||
+            !r.u64(out.owner_hwnd) || !r.wstr(out.folder_path))
             return false;
+        out.include_icons = icons != 0;
         uint32_t count = 0;
         if (!r.u32(count) || count > kMaxPaths)
             return false;
@@ -264,14 +273,16 @@ bool decode_shell_menu_request(const uint8_t* data, size_t size, ShellMenuReques
     }
     case ShellMenuRequestType::Invoke:
         out.type = ShellMenuRequestType::Invoke;
-        if (!r.u32(out.command_id))
+        if (!r.u32(out.session) || out.session >= kShellMenuMaxSessions ||
+            !r.u32(out.command_id))
             return false;
         break;
     case ShellMenuRequestType::Quit: out.type = ShellMenuRequestType::Quit; break;
     case ShellMenuRequestType::EnumerateSubmenu: {
         out.type = ShellMenuRequestType::EnumerateSubmenu;
         uint32_t count = 0;
-        if (!r.u32(count) || count == 0 || count > static_cast<uint32_t>(kMaxDepth + 1))
+        if (!r.u32(out.session) || out.session >= kShellMenuMaxSessions || !r.u32(count) ||
+            count == 0 || count > static_cast<uint32_t>(kMaxDepth + 1))
             return false;
         out.submenu_path.resize(count);
         for (uint32_t i = 0; i < count; ++i) {
@@ -285,17 +296,30 @@ bool decode_shell_menu_request(const uint8_t* data, size_t size, ShellMenuReques
     return r.pos() == r.size();
 }
 
-std::vector<uint8_t> encode_shell_menu_entries(bool ok, const std::vector<ShellMenuEntry>& entries)
+std::vector<uint8_t> encode_shell_menu_entries(bool ok, const std::vector<ShellMenuEntry>& entries,
+                                               const ShellMenuTimings* timings)
 {
     Writer w;
     w.u8(ok ? 1 : 0);
     if (ok)
         write_entries(w, entries, 0);
+    const ShellMenuTimings t = timings ? *timings : ShellMenuTimings{};
+    w.u32(t.spawn_us);
+    w.u32(t.owner_us);
+    w.u32(t.query_us);
+    w.u32(t.walk_us);
+    w.u32(t.icon_us);
+    w.u32(t.host_total_us);
+    w.u32(t.pipe_us);
+    w.u32(t.decode_us);
+    w.u32(t.total_us);
+    w.u32(t.submenu_host_us);
+    w.u32(t.submenu_total_us);
     return w.take();
 }
 
 bool decode_shell_menu_entries(const uint8_t* data, size_t size, bool& ok,
-                               std::vector<ShellMenuEntry>& out)
+                               std::vector<ShellMenuEntry>& out, ShellMenuTimings* timings)
 {
     ok = false;
     out.clear();
@@ -308,6 +332,14 @@ bool decode_shell_menu_entries(const uint8_t* data, size_t size, bool& ok,
     ok = status != 0;
     if (ok && !read_entries(r, out, 0))
         return false;
+    ShellMenuTimings t;
+    if (!r.u32(t.spawn_us) || !r.u32(t.owner_us) || !r.u32(t.query_us) || !r.u32(t.walk_us) ||
+        !r.u32(t.icon_us) || !r.u32(t.host_total_us) || !r.u32(t.pipe_us) ||
+        !r.u32(t.decode_us) || !r.u32(t.total_us) || !r.u32(t.submenu_host_us) ||
+        !r.u32(t.submenu_total_us))
+        return false;
+    if (timings)
+        *timings = t;
     return r.pos() == r.size();
 }
 

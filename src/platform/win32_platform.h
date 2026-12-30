@@ -100,7 +100,13 @@ public:
     void add_network_location() override;
     bool enumerate_shell_context_menu(const std::vector<std::wstring>& paths,
                                       const std::wstring& folder_path,
-                                      std::vector<core::ShellMenuEntry>& out) override;
+                                      std::vector<core::ShellMenuEntry>& out,
+                                      bool include_icons = true) override;
+    void prefetch_shell_context_menu(const std::vector<std::wstring>& paths,
+                                     const std::wstring& folder_path, int delay_ms = 180,
+                                     bool include_icons = true) override;
+    void cancel_pending_shell_context_prefetch() override;
+    void cancel_shell_context_prefetch() override;
     bool enumerate_shell_context_submenu(const std::vector<uint32_t>& path,
                                          std::vector<core::ShellMenuEntry>& out) override;
     bool invoke_shell_context_menu_command(uint32_t command_id) override;
@@ -156,8 +162,16 @@ private:
     std::vector<std::wstring> last_delete_paths_;
     bool last_delete_undoable_ = false;
     void* owner_ = nullptr;
-    // Helper process owning the live shell IContextMenu session (kept out of this process).
+    // Helper processes owning live shell IContextMenu sessions (kept out of this process):
+    // shell_prefetch_host_ shadows hover/navigation targets without contending with the
+    // dedicated interactive fallback client shell_menu_host_; at most one of each is retained.
     std::unique_ptr<ShellMenuHostClient> shell_menu_host_;
+    std::unique_ptr<ShellMenuHostClient> shell_prefetch_host_;
+    ShellMenuHostClient* active_shell_client_ = nullptr;
+    struct EnumWorker;
+    struct EnumCache;
+    std::unique_ptr<EnumWorker> enum_worker_;
+    std::unique_ptr<EnumCache> enum_cache_;
     void release_shell_menu();
     std::shared_ptr<UpdateDownloadInfo> update_info_;
     std::shared_ptr<std::wstring> downloaded_update_;

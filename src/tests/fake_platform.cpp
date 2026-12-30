@@ -549,6 +549,20 @@ const core::IconImage* FakeIconProvider::file_icon(const core::FileEntry& entry,
     return it == cache_.end() ? nullptr : &it->second;
 }
 
+const core::IconImage* FakeIconProvider::folder_icon(int px)
+{
+    if (!folder_icon_enabled || px <= 0)
+        return nullptr;
+    auto it = folder_icons_.find(px);
+    if (it != folder_icons_.end())
+        return &it->second;
+    core::IconImage img;
+    img.w = px;
+    img.h = px;
+    img.bgra.assign(static_cast<size_t>(px) * static_cast<size_t>(px), 0xFFFFD24Au);
+    return &folder_icons_.emplace(px, std::move(img)).first->second;
+}
+
 bool FakeIconProvider::request_icon(const core::FileEntry& entry, int px, std::function<void()> done)
 {
     if (px <= 0 || !core::icon_path_based(entry))
@@ -556,7 +570,7 @@ bool FakeIconProvider::request_icon(const core::FileEntry& entry, int px, std::f
     const std::wstring cache_key = core::path_icon_cache_key(entry.path, entry.mtime, px);
     if (cache_.count(cache_key) || pending_.count(cache_key))
         return false;
-    pending_[cache_key] = Pending{ entry.path, px, std::move(done) };
+    pending_[cache_key] = Pending{ entry.path, px, entry.is_dir, std::move(done) };
     ++request_count;
     return true;
 }
@@ -564,6 +578,12 @@ bool FakeIconProvider::request_icon(const core::FileEntry& entry, int px, std::f
 void FakeIconProvider::complete_pending()
 {
     for (auto& kv : pending_) {
+        if (kv.second.is_dir && folder_icon_enabled) {
+            if (const core::IconImage* folder = folder_icon(kv.second.px)) {
+                cache_[kv.first] = *folder;
+                continue;
+            }
+        }
         core::IconImage img;
         img.w = kv.second.px;
         img.h = kv.second.px;
@@ -1249,8 +1269,10 @@ void FakePlatform::add_network_location() { ops_log.push_back(L"add_network_loca
 
 bool FakePlatform::enumerate_shell_context_menu(const std::vector<std::wstring>& paths,
                                                 const std::wstring& folder_path,
-                                                std::vector<core::ShellMenuEntry>& out)
+                                                std::vector<core::ShellMenuEntry>& out,
+                                                bool include_icons)
 {
+    (void)include_icons;
     std::wstring line = L"shell_menu:" + folder_path + L"|";
     for (size_t i = 0; i < paths.size(); ++i) {
         if (i)
@@ -1260,12 +1282,54 @@ bool FakePlatform::enumerate_shell_context_menu(const std::vector<std::wstring>&
     ops_log.push_back(line);
     shell_menu_live = false;
     if (!shell_context_menu_enabled || dev_flag || shell_context_menu_entries.empty()) {
+        shell_prefetch_cache_valid = false;
         out.clear();
         return false;
     }
+    if (shell_prefetch_cache_valid && shell_prefetch_cache_paths == paths &&
+        shell_prefetch_cache_folder == folder_path) {
+        ++shell_prefetch_hits;
+        shell_prefetch_cache_valid = false;
+        out = shell_prefetch_cache_entries;
+        shell_menu_live = true;
+        return true;
+    }
+    shell_prefetch_cache_valid = false;
     out = shell_context_menu_entries;
     shell_menu_live = true;
     return true;
+}
+
+void FakePlatform::prefetch_shell_context_menu(const std::vector<std::wstring>& paths,
+                                               const std::wstring& folder_path, int delay_ms,
+                                               bool include_icons)
+{
+    (void)delay_ms;
+    (void)include_icons;
+    if (dev_flag)
+        return;
+    ++shell_prefetch_requests;
+    last_shell_prefetch_paths = paths;
+    last_shell_prefetch_folder = folder_path;
+    if (enable_shell_prefetch_cache && shell_context_menu_enabled &&
+        !shell_context_menu_entries.empty()) {
+        shell_prefetch_cache_valid = true;
+        shell_prefetch_cache_paths = paths;
+        shell_prefetch_cache_folder = folder_path;
+        shell_prefetch_cache_entries = shell_context_menu_entries;
+    } else {
+        shell_prefetch_cache_valid = false;
+    }
+}
+
+void FakePlatform::cancel_pending_shell_context_prefetch()
+{
+    shell_prefetch_cache_valid = false;
+}
+
+void FakePlatform::cancel_shell_context_prefetch()
+{
+    shell_prefetch_cache_valid = false;
 }
 
 bool FakePlatform::enumerate_shell_context_submenu(const std::vector<uint32_t>& path,

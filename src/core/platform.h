@@ -164,6 +164,21 @@ struct ShellMenuEntry {
     std::vector<ShellMenuEntry> submenu;
 };
 
+// Per-request profile breakdown (microseconds) exchanged by the helper and client/probe.
+struct ShellMenuTimings {
+    uint32_t spawn_us = 0;        // client CreateProcess + pipes
+    uint32_t owner_us = 0;        // helper hidden owner window creation
+    uint32_t query_us = 0;        // helper shell object + QueryContextMenu/extension init
+    uint32_t walk_us = 0;         // helper menu walk (incl. icon extraction)
+    uint32_t icon_us = 0;         // helper icon bitmap extraction subset of walk
+    uint32_t host_total_us = 0;   // helper full request handling
+    uint32_t pipe_us = 0;         // client write request + read response
+    uint32_t decode_us = 0;       // client decode entries
+    uint32_t total_us = 0;        // client enumerate/submenu total
+    uint32_t submenu_host_us = 0; // helper submenu enumeration
+    uint32_t submenu_total_us = 0;// client submenu total
+};
+
 // UI-free platform seam. The real implementation lives in src/platform/win32_platform.cpp;
 // tests and the windowless harness use FakePlatform. Async completion callbacks are always
 // delivered on the UI thread (the real platform posts through its dispatcher).
@@ -270,7 +285,22 @@ public:
     // and the UI uses its built-in fallback items.
     virtual bool enumerate_shell_context_menu(const std::vector<std::wstring>& paths,
                                               const std::wstring& folder_path,
-                                              std::vector<ShellMenuEntry>& out) = 0;
+                                              std::vector<ShellMenuEntry>& out,
+                                              bool include_icons = true) = 0;
+    // Background pre-warm/prefetch for the upcoming right-click (UI thread, non-blocking).
+    // Real platform debounces, loads the helper off-thread and caches root entries in a small
+    // LRU; include_icons=false lets modern-menu prefetch skip shell bitmap extraction.
+    virtual void prefetch_shell_context_menu(const std::vector<std::wstring>& paths,
+                                             const std::wstring& folder_path,
+                                             int delay_ms = 180, bool include_icons = true)
+    {
+        (void)paths;
+        (void)folder_path;
+        (void)delay_ms;
+        (void)include_icons;
+    }
+    virtual void cancel_pending_shell_context_prefetch() {}
+    virtual void cancel_shell_context_prefetch() {}
     // Lazily populates one shell submenu identified by its positional path from the root popup
     // (top-level item index, then child index, ...), matching Explorer's hover-time expansion.
     virtual bool enumerate_shell_context_submenu(const std::vector<uint32_t>& path,
@@ -341,6 +371,13 @@ public:
     // Returns a cached icon image for the entry at the given pixel size, or nullptr. Must never
     // block: path-based shell icons are only read from cache here (paint path).
     virtual const IconImage* file_icon(const FileEntry& entry, int px) = 0;
+    // Cached stock Windows 11 folder icon (same style as resolved shell folder icons), used as the
+    // synchronous loading placeholder for directories so pending/resolved frames never swap shape.
+    virtual const IconImage* folder_icon(int px)
+    {
+        (void)px;
+        return nullptr;
+    }
     // Starts an async shell request for path-based entries on a cache miss (deduplicated by
     // path + mtime + size). `done` runs on the UI thread when the cache has been updated.
     virtual bool request_icon(const FileEntry& entry, int px, std::function<void()> done)

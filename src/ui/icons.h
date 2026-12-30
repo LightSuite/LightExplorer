@@ -62,9 +62,11 @@ enum class IconId {
     MoreOptions,
     // Command bar
     CmdSort, CmdMore, CmdCut, CmdCopy, CmdPaste, CmdRename, CmdShare, CmdDelete,
-    // Status bar / misc
-    StatusList, StatusPreview, ContextShare, ContextRunAsAdmin, ContextPin, ContextTerminal,
-    ContextOpenNew, ContextExtract, ContextPrint, ContextShield, ContextNewFolder, ChevronRight,
+    // Context / misc
+    ContextShare, ContextRunAsAdmin, ContextPin, ContextTerminal,
+    ContextOpenNew, ContextExtract, ContextPrint, ContextShield, ContextNewFolder,
+    CtxView, CtxSort, CtxGroup, CtxUndo, CtxNew, CtxProperties, CtxTerminal, CtxShowMore,
+    CtxRefresh, CtxOpen, CtxOpenWith, ChevronRight,
     CheckMark, AddressChevron, Magnifier, CloseIcon, NewTabPlus, PinIcon,
 };
 

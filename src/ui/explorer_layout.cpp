@@ -576,12 +576,12 @@ void ExplorerApp::relayout_content_frame()
     if (picker) {
         layout_.picker_select = {};
         layout_.picker_cancel = {};
-        layout_.status_preview_toggle = {};
+        layout_.status_large_toggle = {};
         layout_.status_details_toggle = {};
     } else {
         layout_.picker_select = {};
         layout_.picker_cancel = {};
-        layout_.status_preview_toggle = { client_w_ - S(38), status_top, client_w_ - S(8), client_h_ };
+        layout_.status_large_toggle = { client_w_ - S(38), status_top, client_w_ - S(8), client_h_ };
         layout_.status_details_toggle = { client_w_ - S(68), status_top, client_w_ - S(38), client_h_ };
     }
 

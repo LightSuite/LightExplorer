@@ -10,6 +10,18 @@ namespace core {
 
 constexpr wchar_t kThisPcPath[] = L"::thispc";
 
+// Shared UI motion contract (menus, tab open/close, window open): 150 ms gentle ease-out.
+constexpr int kUiAnimMs = 150;
+inline double ui_ease_out(double t)
+{
+    if (t <= 0.0)
+        return 0.0;
+    if (t >= 1.0)
+        return 1.0;
+    const double inv = 1.0 - t;
+    return 1.0 - inv * inv;
+}
+
 enum class ViewMode {
     ExtraLarge = 0,
     Large,

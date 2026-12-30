@@ -1437,6 +1437,39 @@ void flow_menus(FlowReport& r)
     click_rect(app, app.layout().btn_preview);
     r.check("preview_toggle_button", !app.preview_pane());
 
+    // Bottom-right status-bar switchers: left = Details, right = Large icons (not preview).
+    {
+        const RECT sl = app.layout().status_large_toggle;
+        const RECT sd = app.layout().status_details_toggle;
+        const bool status_hit = app.hit_test(cx(sl), cy(sl)).kind == Hit::Kind::StatusLarge &&
+                                app.hit_test(cx(sd), cy(sd)).kind == Hit::Kind::StatusDetails;
+        app.mouse_move(cx(sl), cy(sl));
+        const bool large_lbl =
+            app.accessible_item().active && app.accessible_item().name == L"Large icons";
+        click_rect(app, sl);
+        const bool to_large = app.tab().view == core::ViewMode::Large && !app.preview_pane() &&
+                              !app.details_pane();
+        click_rect(app, sl);
+        const bool large_stays = app.tab().view == core::ViewMode::Large && !app.preview_pane();
+        app.mouse_move(cx(sd), cy(sd));
+        const bool details_lbl =
+            app.accessible_item().active && app.accessible_item().name == L"Details";
+        click_rect(app, sd);
+        const bool to_details = app.tab().view == core::ViewMode::Details && !app.preview_pane();
+        click_rect(app, app.layout().btn_preview);
+        const bool preview_on = app.preview_pane();
+        click_rect(app, sl);
+        const bool large_keeps_preview = app.tab().view == core::ViewMode::Large && app.preview_pane();
+        click_rect(app, sd);
+        const bool details_keeps_preview =
+            app.tab().view == core::ViewMode::Details && app.preview_pane();
+        click_rect(app, app.layout().btn_preview);
+        r.check("status_view_switchers_details_large",
+                status_hit && large_lbl && to_large && large_stays && details_lbl && to_details &&
+                    preview_on && large_keeps_preview && details_keeps_preview &&
+                    !app.preview_pane());
+    }
+
     // Show submenu via hover, then hidden items.
     click_rect(app, app.layout().btn_view);
     const MenuItem* show = app.menus().empty() ? nullptr : menu_item_by_label(app.menus()[0], L"Show");
@@ -2327,6 +2360,26 @@ void flow_icons(FlowReport& r)
                     before_px != 0x002A6FB0u && after_px == 0x002A6FB0u &&
                         f.fake_icons.pending_count() == 0 && f.fake_icons.request_count == expected_new);
         }
+    }
+
+    {
+        // Folder icon placeholder consistency: the synchronous stock folder icon is the same
+        // Windows 11 folder image used when the async path icon resolves (no curved->straight swap).
+        tests::FakeIconProvider fi;
+        fi.folder_icon_enabled = true;
+        core::FileEntry dir;
+        dir.path = home + L"\\Downloads";
+        dir.name = L"Downloads";
+        dir.is_dir = true;
+        const core::IconImage* stock = fi.folder_icon(64);
+        const bool stock_ok = stock && stock->w == 64 && stock->h == 64 && !stock->bgra.empty();
+        core::IconImage stock_copy = stock ? *stock : core::IconImage{};
+        bool requested = fi.request_icon(dir, 64, {});
+        fi.complete_pending();
+        const core::IconImage* resolved = fi.file_icon(dir, 64);
+        r.check("folder_icon_placeholder_matches_resolved",
+                stock_ok && requested && resolved && resolved->w == 64 && resolved->h == 64 &&
+                    resolved->bgra == stock_copy.bgra);
     }
 
     app.navigate(home);
@@ -4048,6 +4101,140 @@ void flow_context(FlowReport& r)
                         menu_item_by_label(cm, L"Give access to") == nullptr;
         }
         m.key_down(VK_ESCAPE, false, false, false);
+
+        // Modern root stays curated even when the real shell exposes many classic verbs:
+        // third-party entries live only under Show more options (full classic menu).
+        {
+            core::ShellMenuEntry paste, undo, nw, props, term, winrar, light, code, custom, sep;
+            paste.label = L"Paste";
+            paste.command_id = 71;
+            undo.label = L"Undo Delete";
+            undo.command_id = 72;
+            nw.label = L"New";
+            nw.command_id = 73;
+            props.label = L"Properties";
+            props.command_id = 74;
+            term.label = L"Open in Terminal";
+            term.command_id = 75;
+            winrar.label = L"WinRAR";
+            winrar.command_id = 76;
+            light.label = L"LightCompressor";
+            light.command_id = 77;
+            code.label = L"Open with Code";
+            code.command_id = 78;
+            custom.label = L"Customize this folder...";
+            custom.command_id = 79;
+            sep.separator = true;
+            mf.fake.shell_context_menu_entries = { paste, undo, nw, props, term, winrar, light,
+                                                   code, custom, sep };
+            mf.fake.shell_context_menu_enabled = true;
+            const RECT vp2 = m.layout().content_viewport;
+            click(m, vp2.left + 40, vp2.bottom - 30, false, false, true);
+            bool bg_curated = false;
+            if (m.menus().size() == 1) {
+                const Menu& cm = m.menus()[0];
+                const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr,
+                                              L"Paste", L"Undo Delete", L"New", L"Properties",
+                                              L"Open in Terminal", nullptr, L"Show more options" };
+                const size_t count = sizeof(expected) / sizeof(expected[0]);
+                bg_curated = cm.items.size() == count;
+                for (size_t i = 0; bg_curated && i < count; ++i) {
+                    if (!expected[i])
+                        bg_curated = cm.items[i].kind == MenuItem::Kind::Separator;
+                    else
+                        bg_curated = cm.items[i].kind == MenuItem::Kind::Item &&
+                                     cm.items[i].label == expected[i];
+                }
+                bg_curated = bg_curated && menu_item_by_label(cm, L"WinRAR") == nullptr &&
+                             menu_item_by_label(cm, L"LightCompressor") == nullptr &&
+                             menu_item_by_label(cm, L"Open with Code") == nullptr &&
+                             menu_item_by_label(cm, L"Customize this folder...") == nullptr;
+                const MenuItem* term_item = menu_item_by_label(cm, L"Open in Terminal");
+                bg_curated = bg_curated && term_item && term_item->data == 75 &&
+                             term_item->icon == IconId::CtxTerminal;
+                if (bg_curated && click_menu_label(m, L"Show more options")) {
+                    const Menu& classic = m.menus()[0];
+                    bg_curated = m.menus().size() == 1 && classic.classic_style &&
+                                 menu_item_by_label(classic, L"WinRAR") != nullptr &&
+                                 menu_item_by_label(classic, L"LightCompressor") != nullptr &&
+                                 menu_item_by_label(classic, L"Open with Code") != nullptr &&
+                                 menu_item_by_label(classic, L"Customize this folder...") != nullptr &&
+                                 menu_item_by_label(classic, L"Open in Terminal") != nullptr;
+                } else {
+                    bg_curated = false;
+                }
+            }
+            r.check("modern_root_curated_background", bg_curated);
+            m.key_down(VK_ESCAPE, false, false, false);
+        }
+        {
+            core::ShellMenuEntry open, ow, sub, share, cpath, props, third, wr, light, cut, sep;
+            open.label = L"Open";
+            open.command_id = 81;
+            ow.label = L"Open with";
+            ow.command_id = 82;
+            sub.label = L"Notepad";
+            sub.command_id = 83;
+            ow.submenu = { sub };
+            share.label = L"Share";
+            share.command_id = 84;
+            cpath.label = L"Copy as path";
+            cpath.command_id = 85;
+            props.label = L"Properties";
+            props.command_id = 86;
+            third.label = L"Open with Visual Studio";
+            third.command_id = 87;
+            wr.label = L"WinRAR";
+            wr.command_id = 88;
+            light.label = L"LightCompressor";
+            light.command_id = 89;
+            cut.label = L"Cut";
+            cut.command_id = 90;
+            sep.separator = true;
+            mf.fake.shell_context_menu_entries = { open, sep, ow, share, cpath, props, third, wr,
+                                                   light, cut };
+            mf.fake.shell_context_menu_enabled = true;
+            click_item_by_name(m, L"Welcome.txt");
+            click_item_by_name(m, L"Welcome.txt", false, false, true);
+            bool file_curated = false;
+            if (m.menus().size() == 1) {
+                const Menu& cm = m.menus()[0];
+                const wchar_t* expected[] = { L"Open", L"Open with", L"Copy as path", L"Properties",
+                                              nullptr, L"Show more options" };
+                const size_t count = sizeof(expected) / sizeof(expected[0]);
+                file_curated = cm.items.size() == count;
+                for (size_t i = 0; file_curated && i < count; ++i) {
+                    if (!expected[i])
+                        file_curated = cm.items[i].kind == MenuItem::Kind::Separator;
+                    else
+                        file_curated = cm.items[i].kind == MenuItem::Kind::Item &&
+                                       cm.items[i].label == expected[i];
+                }
+                file_curated = file_curated &&
+                               menu_item_by_label(cm, L"Open with Visual Studio") == nullptr &&
+                               menu_item_by_label(cm, L"WinRAR") == nullptr &&
+                               menu_item_by_label(cm, L"LightCompressor") == nullptr &&
+                               menu_item_by_label(cm, L"Cut") == nullptr &&
+                               menu_item_by_label(cm, L"Share") == nullptr &&
+                               menu_item_by_label(cm, L"Show more options") != nullptr;
+                if (file_curated && click_menu_label(m, L"Show more options")) {
+                    const Menu& classic = m.menus()[0];
+                    file_curated = m.menus().size() == 1 && classic.classic_style &&
+                                   menu_item_by_label(classic, L"Open with Visual Studio") != nullptr &&
+                                   menu_item_by_label(classic, L"WinRAR") != nullptr &&
+                                   menu_item_by_label(classic, L"LightCompressor") != nullptr &&
+                                   menu_item_by_label(classic, L"Cut") != nullptr &&
+                                   menu_item_by_label(classic, L"Share") != nullptr;
+                } else {
+                    file_curated = false;
+                }
+            }
+            r.check("modern_root_curated_file", file_curated);
+            m.key_down(VK_ESCAPE, false, false, false);
+            mf.fake.shell_context_menu_enabled = false;
+            mf.fake.shell_context_menu_entries.clear();
+            mf.fake.shell_context_menu_invoked.clear();
+        }
         const bool toggled_off = menu_choose(m, m.layout().btn_more,
                                              { L"Options", L"Windows 11 context menu" }) &&
                                  !m.context_menu_modern() && !mf.fake.settings.context_menu_modern;
@@ -4059,6 +4246,82 @@ void flow_context(FlowReport& r)
         r.check("context_menu_modern_option", toggled_on && modern_ok && bar_copy_ok && classic_switch &&
                                                   bg_modern && toggled_off && classic_again);
         m.shutdown();
+    }
+
+    // Prewarm/prefetch: settled folder/selection schedules a prefetch and the first right-click
+    // consumes the cached root entries (live helper stays warm; no extra enumerate).
+    {
+        AppFixture pf;
+        boot(pf);
+        ExplorerApp& pa = *pf.app;
+        tests::FakePlatform& pfake = pf.fake;
+        const std::wstring docs_dir = L"C:\\Users\\Alex\\Documents";
+        core::ShellMenuEntry ent;
+        ent.label = L"Prefetched verb";
+        ent.command_id = 91;
+        pfake.shell_context_menu_entries = { ent };
+        pfake.shell_context_menu_enabled = true;
+        pfake.enable_shell_prefetch_cache = true;
+        pa.navigate(docs_dir);
+        render_pixels(pa, 1200, 760, 96);
+        const bool bg_scheduled = pfake.shell_prefetch_requests >= 1 &&
+                                  pfake.last_shell_prefetch_paths.empty() &&
+                                  pfake.last_shell_prefetch_folder == docs_dir;
+        const RECT vp2 = pa.layout().content_viewport;
+        const int hits_before = pfake.shell_prefetch_hits;
+        click(pa, vp2.left + 40, vp2.bottom - 30, false, false, true);
+        const bool bg_hit = pfake.shell_prefetch_hits == hits_before + 1 && pa.menus().size() == 1 &&
+                            menu_item_by_label(pa.menus()[0], L"Prefetched verb") != nullptr;
+        pa.key_down(VK_ESCAPE, false, false, false);
+        click_item_by_name(pa, L"Welcome.txt");
+        render_pixels(pa, 1200, 760, 96);
+        const bool sel_scheduled =
+            pfake.shell_prefetch_requests >= 2 && pfake.last_shell_prefetch_paths.size() == 1 &&
+            pfake.last_shell_prefetch_paths[0] == docs_dir + L"\\Welcome.txt" &&
+            pfake.last_shell_prefetch_folder == docs_dir;
+        const int hits_before2 = pfake.shell_prefetch_hits;
+        click_item_by_name(pa, L"Welcome.txt", false, false, true);
+        const bool sel_hit = pfake.shell_prefetch_hits == hits_before2 + 1 &&
+                             pa.menus().size() == 1 &&
+                             menu_item_by_label(pa.menus()[0], L"Prefetched verb") != nullptr;
+        pa.key_down(VK_ESCAPE, false, false, false);
+        r.check("shell_context_prefetch_schedules_and_hits",
+                bg_scheduled && bg_hit && sel_scheduled && sel_hit);
+        pa.shutdown();
+    }
+
+    // Hover-prefetch without prior selection: moving the pointer over a file prefetches that
+    // item target (debounced ~90 ms) and right-click uses the cached root entries.
+    {
+        AppFixture hf;
+        boot(hf);
+        ExplorerApp& ha = *hf.app;
+        tests::FakePlatform& hfake = hf.fake;
+        const std::wstring docs_dir = L"C:\\Users\\Alex\\Documents";
+        core::ShellMenuEntry ent;
+        ent.label = L"Hovered verb";
+        ent.command_id = 92;
+        hfake.shell_context_menu_entries = { ent };
+        hfake.shell_context_menu_enabled = true;
+        hfake.enable_shell_prefetch_cache = true;
+        ha.navigate(docs_dir);
+        const int idx = find_arr_index(ha, L"Welcome.txt");
+        int hx = 0, hy = 0;
+        const bool has_pt = idx >= 0 && item_center(ha, idx, hx, hy);
+        ha.mouse_move(hx, hy);
+        const bool hover_scheduled =
+            has_pt && hfake.shell_prefetch_requests >= 1 &&
+            hfake.last_shell_prefetch_paths.size() == 1 &&
+            hfake.last_shell_prefetch_paths[0] == docs_dir + L"\\Welcome.txt" &&
+            hfake.last_shell_prefetch_folder == docs_dir;
+        const int hhits = hfake.shell_prefetch_hits;
+        click_item_by_name(ha, L"Welcome.txt", false, false, true);
+        const bool hover_hit = hfake.shell_prefetch_hits == hhits + 1 &&
+                               ha.menus().size() == 1 &&
+                               menu_item_by_label(ha.menus()[0], L"Hovered verb") != nullptr;
+        ha.key_down(VK_ESCAPE, false, false, false);
+        r.check("shell_context_hover_prefetch_hits_cache", hover_scheduled && hover_hit);
+        ha.shutdown();
     }
 }
 
@@ -5564,7 +5827,7 @@ void flow_picker(FlowReport& r)
     r.check("picker_no_explorer_chrome", L0.tab_rects.empty() && L0.new_tab.right == L0.new_tab.left &&
                                              L0.btn_preview.right == L0.btn_preview.left &&
                                              L0.btn_new.right == L0.btn_new.left &&
-                                             L0.status_preview_toggle.right == L0.status_preview_toggle.left &&
+                                             L0.status_large_toggle.right == L0.status_large_toggle.left &&
                                              L0.status_details_toggle.right == L0.status_details_toggle.left);
     r.check("picker_folder_buttons", L0.picker_select.right > L0.picker_select.left &&
                                          L0.picker_cancel.right > L0.picker_cancel.left &&

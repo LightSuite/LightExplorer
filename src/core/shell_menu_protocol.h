@@ -21,7 +21,9 @@ enum class ShellMenuRequestType : uint8_t {
 
 struct ShellMenuRequest {
     ShellMenuRequestType type = ShellMenuRequestType::Quit;
-    uint64_t owner_hwnd = 0;  // UI window handle value (used only to position the helper's owner)
+    uint32_t session = 0;      // helper session slot (0..3) so the prefetch LRU can hold several live menus
+    uint64_t owner_hwnd = 0;   // UI window handle value (used only to position the helper's owner)
+    bool include_icons = true; // false for fast modern prefetch (built-in vector icons are used)
     std::wstring folder_path;
     std::vector<std::wstring> paths;
     std::vector<uint32_t> submenu_path;
@@ -30,13 +32,16 @@ struct ShellMenuRequest {
 
 constexpr size_t kShellMenuMaxMessageBytes = 32u * 1024u * 1024u;
 constexpr size_t kShellMenuMaxEntries = 512;
+constexpr uint32_t kShellMenuMaxSessions = 4;
 
 std::vector<uint8_t> encode_shell_menu_request(const ShellMenuRequest& request);
 bool decode_shell_menu_request(const uint8_t* data, size_t size, ShellMenuRequest& out);
 
-std::vector<uint8_t> encode_shell_menu_entries(bool ok, const std::vector<ShellMenuEntry>& entries);
+std::vector<uint8_t> encode_shell_menu_entries(bool ok, const std::vector<ShellMenuEntry>& entries,
+                                               const ShellMenuTimings* timings = nullptr);
 bool decode_shell_menu_entries(const uint8_t* data, size_t size, bool& ok,
-                               std::vector<ShellMenuEntry>& out);
+                               std::vector<ShellMenuEntry>& out,
+                               ShellMenuTimings* timings = nullptr);
 
 std::vector<uint8_t> encode_shell_menu_invoke_reply(bool ok);
 bool decode_shell_menu_invoke_reply(const uint8_t* data, size_t size, bool& ok);

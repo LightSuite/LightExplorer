@@ -153,8 +153,17 @@ bool ExplorerApp::draw_shell_folder_icon(Canvas& c, const std::wstring& path, co
             return true;
         }
     }
-    // Cache lookup only on the paint path; shell icons resolve on a worker (vector fallback).
+    // Cache lookup only on the paint path; shell icons resolve on a worker. Directories use the
+    // same stock Windows 11 folder icon immediately (no curved-vector -> shell-folder shape swap).
     request_icon_async(e, px);
+    if (icons_ && is_dir && !is_drive && path.rfind(L"::", 0) != 0) {
+        if (const core::IconImage* img = icons_->folder_icon(px)) {
+            if (img->w == px && img->h == px && !img->bgra.empty()) {
+                c.blend_premul(x, y, img->w, img->h, img->bgra.data(), img->w * 4);
+                return true;
+            }
+        }
+    }
     return false;
 }
 
@@ -169,6 +178,14 @@ void ExplorerApp::draw_item_icon(Canvas& c, const core::FileEntry& e, int x, int
         }
         // Cache lookup only on the paint path; shell icons resolve on a worker.
         request_icon_async(e, px);
+        if (e.is_dir && !e.is_drive) {
+            if (const core::IconImage* img = icons_->folder_icon(px)) {
+                if (img->w == px && img->h == px && !img->bgra.empty()) {
+                    c.blend_premul(x, y, img->w, img->h, img->bgra.data(), img->w * 4);
+                    return;
+                }
+            }
+        }
     }
     draw_file_icon_fallback(c, e, x, y, px, &fonts_);
 }
@@ -315,6 +332,7 @@ void ExplorerApp::paint(Canvas& c)
     } else {
         paint_picker_overlays(c);
     }
+    schedule_shell_context_prefetch();
 }
 
 void ExplorerApp::paint_tab_strip(Canvas& c)
@@ -345,22 +363,43 @@ void ExplorerApp::paint_tab_strip(Canvas& c)
         active_right = layout_.tab_rects[static_cast<size_t>(active_)].right;
     c.fill_rect(active_right, strip_h - std::max(1, S(1)), client_w_, strip_h, theme_.title_edge);
     if (picker_mode_ == 0) {
+    const uint64_t tab_anim_now = menu_clock_now();
+    const double tab_anim_p = animations_enabled_
+        ? core::ui_ease_out(static_cast<double>(tab_anim_now > tab_anim_start_ms_
+                                                    ? tab_anim_now - tab_anim_start_ms_
+                                                    : 0) /
+                            static_cast<double>(core::kUiAnimMs))
+        : 1.0;
+    const bool open_in_range = tab_open_index_ >= 0 &&
+                               static_cast<size_t>(tab_open_index_) < layout_.tab_rects.size();
+    const int open_dy = open_in_range
+        ? static_cast<int>((1.0 - tab_anim_p) * S(8) + 0.5)
+        : 0;
 
     // Active tab fill merges into the nav row (drawn after the nav band so it joins it).
     for (size_t i = 0; i < layout_.tab_rects.size(); ++i) {
         const RECT r = layout_.tab_rects[i];
         const bool active = static_cast<int>(i) == active_;
+        const bool opening = animations_enabled_ && open_in_range &&
+                             static_cast<int>(i) == tab_open_index_;
         const bool hovered = (hover_.kind == Hit::Kind::Tab || hover_.kind == Hit::Kind::TabClose) &&
                              hover_.index == static_cast<int>(i);
-        if (active)
-            c.round_fill(r.left, r.top, r.right, r.bottom + S(10), S(kTabRadius), theme_.chrome);
-        else if (hovered)
+        if (active) {
+            const int dy = opening ? open_dy : 0;
+            const COLORREF fill = opening
+                ? blend_color(theme_.title_mid, theme_.chrome, tab_anim_p)
+                : theme_.chrome;
+            c.round_fill(r.left, r.top + dy, r.right, r.bottom + S(10), S(kTabRadius), fill);
+        } else if (hovered)
             c.round_fill(r.left + S(1), r.top + S(2), r.right - S(1), r.bottom - S(2), S(6), theme_.tab_hover);
     }
     // Real shell folder icon for the tab (async path cache; vector fallback while pending).
     for (size_t i = 0; i < layout_.tab_rects.size(); ++i) {
         const RECT r = layout_.tab_rects[i];
         const bool active = static_cast<int>(i) == active_;
+        const bool opening = animations_enabled_ && open_in_range &&
+                             static_cast<int>(i) == tab_open_index_;
+        const int dy = opening ? open_dy : 0;
         const TabState& t = tabs_[i];
         const std::wstring title = core::tab_title_for(t.path, t.drives.empty() ? drives_ : t.drives);
         const int tab_w = rect_w(r);
@@ -368,7 +407,7 @@ void ExplorerApp::paint_tab_strip(Canvas& c)
         const bool show_title = tab_w >= S(64);
         const int isz = S(16);
         const int ix = r.left + S(8);
-        const int iy = r.top + (rect_h(r) - isz) / 2;
+        const int iy = r.top + dy + (rect_h(r) - isz) / 2;
         if (show_icon) {
             if (core::is_this_pc(t.path))
                 draw_pc_icon(c, ix, iy, isz);
@@ -379,10 +418,15 @@ void ExplorerApp::paint_tab_strip(Canvas& c)
         if (show_title) {
             const int text_left = static_cast<int>(r.left) + (show_icon ? S(34) : S(8));
             const int text_right = std::max(text_left, static_cast<int>(close.left) - S(2));
-            RECT tr{ text_left, r.top, text_right, r.bottom };
-            if (tr.right > tr.left)
+            RECT tr{ text_left, r.top + dy, text_right, r.bottom + dy };
+            if (tr.right > tr.left) {
+                const COLORREF base_col = active ? theme_.title_text_active : theme_.title_text_inactive;
+                const COLORREF title_col = opening
+                    ? blend_color(theme_.title_mid, base_col, tab_anim_p)
+                    : base_col;
                 c.text(active ? fonts_.tab : fonts_.tab_inactive, title, tr, DT_LEFT | DT_END_ELLIPSIS,
-                       active ? theme_.title_text_active : theme_.title_text_inactive);
+                       title_col);
+            }
         }
         const bool close_hover = hover_.kind == Hit::Kind::TabClose && hover_.index == static_cast<int>(i);
         const bool close_pressed = pressed_.kind == Hit::Kind::TabClose && pressed_.index == static_cast<int>(i) && close_hover;
@@ -393,6 +437,24 @@ void ExplorerApp::paint_tab_strip(Canvas& c)
         draw_icon(c, IconId::CloseIcon, (close.left + close.right) / 2 - xs / 2,
                   (close.top + close.bottom) / 2 - xs / 2, xs,
                   close_hover ? theme_.title_text_active : theme_.title_text_active, theme_.title_text_active, &fonts_);
+    }
+
+    // Closing tab ghost: width/fade collapse with the shared ease-out curve (logical tab already
+    // removed from tabs_/layout_, so input/undo/active-tab state stay instant and consistent).
+    if (animations_enabled_ && tab_close_anim_ && rect_w(tab_close_rect_) > 0 && tab_anim_p < 1.0) {
+        const int full_w = rect_w(tab_close_rect_);
+        const int w = static_cast<int>((1.0 - tab_anim_p) * full_w + 0.5);
+        if (w > 1) {
+            RECT gr{ tab_close_rect_.left, tab_close_rect_.top, tab_close_rect_.left + w,
+                     tab_close_rect_.bottom };
+            const COLORREF fill = blend_color(theme_.chrome, theme_.title_mid, tab_anim_p);
+            c.round_fill(gr.left, gr.top, gr.right, gr.bottom + S(10), S(kTabRadius), fill);
+            if (w > S(36)) {
+                const COLORREF text_col = blend_color(theme_.title_text_active, theme_.title_mid, tab_anim_p);
+                c.text(fonts_.tab, tab_close_title_, RECT{ gr.left + S(12), gr.top, gr.right - S(8), gr.bottom },
+                       DT_LEFT | DT_END_ELLIPSIS, text_col);
+            }
+        }
     }
 
     // "+" new tab button.
@@ -2103,18 +2165,21 @@ void ExplorerApp::paint_status(Canvas& c)
                    notice_error_ ? theme_.caption_close_hover : theme_.text_secondary);
     }
 
-    // Right view toggles: details/summary list mode + Preview pane toggle (pressed when open).
+    // Right view switchers: Details (left) and Large icons (right). Active state reflects the
+    // current tab view; preview/details panes remain on Alt+P / View menu.
     auto toggle = [&](const RECT& r, IconId icon, bool active, bool hovered) {
+        const bool pressed = hovered && (GetKeyState(VK_LBUTTON) & 0x8000) != 0;
         if (active || hovered)
-            c.round_fill(r.left + S(2), r.top + S(2), r.right - S(2), r.bottom - S(2), S(4), theme_.cmd_hover);
+            c.round_fill(r.left + S(2), r.top + S(2), r.right - S(2), r.bottom - S(2), S(4),
+                         pressed ? theme_.pressed : theme_.cmd_hover);
         const int isz = S(16);
         draw_icon(c, icon, (r.left + r.right) / 2 - isz / 2, (r.top + r.bottom) / 2 - isz / 2, isz,
                   active ? theme_.text : theme_.cmd_icon, active ? theme_.accent : theme_.cmd_icon, &fonts_);
     };
-    toggle(layout_.status_details_toggle, IconId::StatusList, tab().view == core::ViewMode::Details,
-           hover_.kind == Hit::Kind::StatusDetails);
-    toggle(layout_.status_preview_toggle, IconId::StatusPreview, preview_pane_,
-           hover_.kind == Hit::Kind::StatusPreview);
+    toggle(layout_.status_details_toggle, IconId::ViewDetails,
+           tab().view == core::ViewMode::Details, hover_.kind == Hit::Kind::StatusDetails);
+    toggle(layout_.status_large_toggle, IconId::ViewLarge,
+           tab().view == core::ViewMode::Large, hover_.kind == Hit::Kind::StatusLarge);
 }
 
 void ExplorerApp::paint_rename_overlay(Canvas& c)
@@ -2204,39 +2269,10 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, int level)
                               menu.kind == MenuKind::SendToSub || menu.kind == MenuKind::ShellSub);
     const int radius = S(st.radius);
     const int border = std::max(1, S(1));  // 1 px logical hairline outline (native Win11 flyout)
-    {
-        // Diffuse downward drop shadow for ALL menus (modern, classic and command-bar
-        // flyouts like View/Sort/New/More): 0-1 px lateral spread only so there is never a
-        // hard halo/gray band on the left/right edge; the shadow reads as a soft drop below.
-        struct ShadowLayer {
-            int side;
-            int bottom;
-            double alpha;
-        };
-        static const ShadowLayer kModernLayers[] = {
-            { 1, 18, 0.010 }, { 1, 15, 0.016 }, { 0, 12, 0.025 },
-            { 0, 9, 0.034 },  { 0, 6, 0.043 },  { 0, 4, 0.052 },
-        };
-        static const ShadowLayer kClassicLayers[] = {
-            { 1, 13, 0.008 }, { 0, 10, 0.016 }, { 0, 7, 0.024 }, { 0, 4, 0.032 },
-        };
-        static const ShadowLayer kFlyoutLayers[] = {
-            { 1, 13, 0.008 }, { 0, 10, 0.016 }, { 0, 7, 0.024 }, { 0, 4, 0.032 },
-        };
-        const ShadowLayer* layers = modern ? kModernLayers
-                                   : classic_ctx ? kClassicLayers : kFlyoutLayers;
-        const size_t layer_count = modern ? std::size(kModernLayers)
-                                    : classic_ctx ? std::size(kClassicLayers)
-                                                  : std::size(kFlyoutLayers);
-        const double strength = theme_.dark ? (modern ? 1.7 : 1.45) : 1.0;
-        for (size_t li = 0; li < layer_count; ++li) {
-            const ShadowLayer& sl = layers[li];
-            const COLORREF col = blend_color(theme_.base, theme_.menu_shadow_ink,
-                                             std::min(0.35, sl.alpha * strength));
-            c.round_fill(r.left - S(sl.side), r.top, r.right + S(sl.side), r.bottom + S(sl.bottom),
-                         S(st.radius + sl.side), col);
-        }
-    }
+    // All menu/flyout surfaces (modern context + submenus, classic, View/Sort/Group/New/More
+    // dropdowns, picker/overflow menus) use only the rounded 1 px card border as their contour:
+    // no external shadow layers are painted, so no gray band/strip can leak below or around the
+    // actual rounded menu rect (the previous layered draw extended several px past the card).
     const COLORREF panel_border = modern ? theme_.menu_modern_border
                                    : classic_ctx ? theme_.menu_classic_border : theme_.menu_border;
     c.round_fill(r.left, r.top, r.right, r.bottom, radius, panel_border);

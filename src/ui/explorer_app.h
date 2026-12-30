@@ -97,7 +97,7 @@ enum class Command {
     MoreShowInTaskbar,
     CmdExtractAll,
     CmdStatusDetails,
-    CmdStatusPreview,
+    CmdStatusLarge,
     CtxOpen,
     CtxOpenWith,
     CtxOpenNewTab,
@@ -308,7 +308,7 @@ struct Layout {
     RECT detail_hscroll_track{}, detail_hscroll_thumb{};
     RECT scrollbar_track{}, scrollbar_thumb{};
 
-    RECT status_details_toggle{}, status_preview_toggle{};
+    RECT status_details_toggle{}, status_large_toggle{};
 
     // Details-view "More columns" dialog (compact overlay with checkbox rows + OK/Cancel).
     RECT col_dialog_rect{}, col_dialog_ok{}, col_dialog_cancel{};
@@ -455,7 +455,7 @@ struct Hit {
         CmdSort, CmdView, CmdMore, CmdPreview,
         NavChevron, NavRow, NavDivider, PaneDivider, PreviewPrev, PreviewNext, PreviewPane,
         DetailHeader, DetailDivider, DetailSelectAll, DetailHScroll, VScrollbar, Item,
-        StatusDetails, StatusPreview,
+        StatusDetails, StatusLarge,
         MenuItem, SubMenuItem, MenuCmdBar,
         ColumnDialogRow, ColumnDialogOk, ColumnDialogCancel,
         FolderOptionsTab, FolderOptionsRow, FolderOptionsOk, FolderOptionsApply, FolderOptionsCancel,
@@ -545,6 +545,7 @@ public:
     // `right` selects the right-button release path (held right-drag marquee then menu).
     void mouse_up(int x, int y, bool right = false);
     void mouse_wheel(int delta, bool horizontal = false);
+    void prewarm_shell_context();
     void middle_click(int x, int y);
     bool key_down(int vk, bool ctrl, bool shift, bool alt);
     void char_input(wchar_t ch);
@@ -567,6 +568,7 @@ public:
     void system_theme_changed();
     // Popup animation clock/tick (host timer drives animation_tick while menu_animating()).
     void set_animation_clock(std::function<uint64_t()> clock) { animation_clock_ = std::move(clock); }
+    void set_animations_enabled(bool enabled) { animations_enabled_ = enabled; }
     bool menu_animating() const;
     void animation_tick();
     void finish_menu_animations();
@@ -938,8 +940,10 @@ private:
     void cmd_extract_here();
     void cmd_edit_notepad();
     void cmd_send_to(core::KnownFolder folder);
-    void refresh_shell_context_menu();
+    void refresh_shell_context_menu(bool force_classic = false);
     void release_shell_context();
+    void schedule_shell_context_prefetch(bool force = false);
+    void schedule_hover_context_prefetch(const Hit& h);
     void clear_menu_ui();
     void activate_menu_item(const MenuItem& item);
     void settings_start_check();
@@ -960,6 +964,7 @@ private:
     void cmd_select_none();
     void cmd_invert_selection();
     void cmd_status_details();
+    void cmd_status_large();
     void cmd_pin_selected();
     void cmd_create_shortcut_selected();
     void cmd_run_as_admin_selected();
@@ -1221,6 +1226,15 @@ private:
     std::vector<core::ShellMenuEntry> shell_entries_;
     std::vector<std::wstring> shell_menu_paths_;
     std::wstring shell_menu_folder_;
+    std::wstring last_shell_prefetch_key_;
+    std::wstring last_hover_prefetch_key_;
+    bool first_shell_prefetch_ = true;
+    bool animations_enabled_ = true;
+    uint64_t tab_anim_start_ms_ = 0;
+    int tab_open_index_ = -1;
+    bool tab_close_anim_ = false;
+    RECT tab_close_rect_{};
+    std::wstring tab_close_title_;
 
     std::vector<std::wstring> clipboard_paths_;
     bool clipboard_cut_ = false;

@@ -1,8 +1,10 @@
 #include "win32_platform.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstring>
 #include <cwchar>
+#include <list>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -831,12 +833,216 @@ const wchar_t* kDefaultManagerVerb = L"LightExplorer.Open";
 
 }  // namespace
 
+struct Win32Platform::EnumCache {
+    struct Entry {
+        std::wstring path;
+        bool show_hidden = false;
+        uint64_t stamp = 0;
+        std::vector<core::FileEntry> entries;
+    };
+    static uint64_t folder_stamp(const std::wstring& path)
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+            return 0;
+        uint64_t h = 1469598103934665603ULL;
+        auto mix = [&](const void* data, size_t bytes) {
+            const auto* p = static_cast<const unsigned char*>(data);
+            for (size_t i = 0; i < bytes; ++i) {
+                h ^= p[i];
+                h *= 1099511628211ULL;
+            }
+        };
+        const uint64_t mtime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                               fad.ftLastWriteTime.dwLowDateTime;
+        mix(&mtime, sizeof(mtime));
+        mix(&fad.dwFileAttributes, sizeof(fad.dwFileAttributes));
+        return h;
+    }
+    bool lookup(const std::wstring& path, bool show_hidden, uint64_t stamp,
+                std::vector<core::FileEntry>& out)
+    {
+        if (stamp == 0)
+            return false;
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto it = lru.begin(); it != lru.end(); ++it) {
+            if (it->show_hidden == show_hidden && it->stamp == stamp &&
+                core::iequals(it->path, path)) {
+                out = it->entries;
+                lru.splice(lru.begin(), lru, it);
+                return true;
+            }
+        }
+        return false;
+    }
+    void store(const std::wstring& path, bool show_hidden, uint64_t stamp,
+               std::vector<core::FileEntry> entries)
+    {
+        if (stamp == 0 || path.empty())
+            return;
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto it = lru.begin(); it != lru.end();) {
+            if (it->show_hidden == show_hidden && core::iequals(it->path, path)) {
+                total_entries = total_entries > it->entries.size() ? total_entries - it->entries.size() : 0;
+                it = lru.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        Entry e;
+        e.path = path;
+        e.show_hidden = show_hidden;
+        e.stamp = stamp;
+        e.entries = std::move(entries);
+        total_entries += e.entries.size();
+        lru.push_front(std::move(e));
+        while (!lru.empty() && (lru.size() > 16 || total_entries > 12000)) {
+            total_entries = total_entries > lru.back().entries.size()
+                                ? total_entries - lru.back().entries.size()
+                                : 0;
+            lru.pop_back();
+        }
+    }
+    void invalidate(const std::wstring& path)
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (path.empty()) {
+            lru.clear();
+            total_entries = 0;
+            return;
+        }
+        for (auto it = lru.begin(); it != lru.end();) {
+            if (core::iequals(it->path, path) || core::path_under_folder(it->path, path)) {
+                total_entries = total_entries > it->entries.size() ? total_entries - it->entries.size() : 0;
+                it = lru.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    std::mutex mu;
+    std::list<Entry> lru;
+    size_t total_entries = 0;
+};
+
+struct Win32Platform::EnumWorker {
+    struct Request {
+        uint64_t generation = 0;
+        std::wstring path;
+        bool show_hidden = false;
+        std::shared_ptr<core::CancelToken> token;
+        std::function<void(core::EnumResult)> done;
+    };
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread thread;
+    bool stop = false;
+    bool has_pending = false;
+    Request pending;
+    std::shared_ptr<Shared> shared;
+    EnumCache* cache = nullptr;
+
+    void start(std::shared_ptr<Shared> s, EnumCache* c)
+    {
+        shared = std::move(s);
+        cache = c;
+        thread = std::thread([this]() { loop(); });
+    }
+    void submit(Request r)
+    {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (has_pending && pending.token)
+                pending.token->cancelled.store(true);
+            pending = std::move(r);
+            has_pending = true;
+        }
+        cv.notify_all();
+    }
+    void stop_join()
+    {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            if (has_pending && pending.token)
+                pending.token->cancelled.store(true);
+        }
+        cv.notify_all();
+        if (thread.joinable())
+            thread.join();
+    }
+    void post(core::EnumResult result, const std::function<void(core::EnumResult)>& done)
+    {
+        auto done_fn = std::make_shared<std::function<void(core::EnumResult)>>(done);
+        auto deliver = [done_fn, result = std::move(result)]() mutable {
+            if (done_fn && *done_fn)
+                (*done_fn)(std::move(result));
+        };
+        if (shared && shared->dispatch)
+            shared->dispatch(std::move(deliver));
+    }
+    void loop()
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        while (!stop) {
+            cv.wait(lk, [&] { return stop || has_pending; });
+            if (stop)
+                break;
+            Request req = std::move(pending);
+            has_pending = false;
+            lk.unlock();
+            const uint64_t stamp = EnumCache::folder_stamp(req.path);
+            std::vector<core::FileEntry> cached;
+            if (cache && cache->lookup(req.path, req.show_hidden, stamp, cached)) {
+                core::EnumResult result;
+                result.generation = req.generation;
+                result.path = req.path;
+                result.entries = std::move(cached);
+                post(std::move(result), req.done);
+                lk.lock();
+                continue;
+            }
+            auto shared_copy = shared;
+            auto progress = [&](std::vector<core::FileEntry> batch) {
+                if (!req.token || req.token->cancelled.load())
+                    return;
+                core::EnumResult partial;
+                partial.generation = req.generation;
+                partial.path = req.path;
+                partial.entries = std::move(batch);
+                partial.partial = true;
+                auto done_fn = std::make_shared<std::function<void(core::EnumResult)>>(req.done);
+                auto deliver = [done_fn, partial = std::move(partial)]() mutable {
+                    if (done_fn && *done_fn)
+                        (*done_fn)(std::move(partial));
+                };
+                if (shared_copy && shared_copy->dispatch)
+                    shared_copy->dispatch(std::move(deliver));
+            };
+            core::EnumResult result;
+            result.generation = req.generation;
+            result.path = req.path;
+            result.entries = enumerate_impl(req.path, req.show_hidden, req.token.get(), result.error,
+                                           result.cancelled, progress);
+            if (req.token && req.token->cancelled.load())
+                result.cancelled = true;
+            if (!result.cancelled && result.error.empty() && cache && stamp != 0)
+                cache->store(req.path, req.show_hidden, stamp, result.entries);
+            post(std::move(result), req.done);
+            lk.lock();
+        }
+    }
+};
+
 Win32Platform::Win32Platform(bool dev, Dispatch dispatch)
     : dev_(dev), id_(core::app_identity(dev))
 {
     shared_ = std::make_shared<Shared>();
     shared_->dispatch = std::move(dispatch);
     search_ = std::make_shared<SearchEngine>(shared_->dispatch);
+    enum_cache_ = std::make_unique<EnumCache>();
+    enum_worker_ = std::make_unique<EnumWorker>();
+    enum_worker_->start(shared_, enum_cache_.get());
     local_app_ = shell_known_folder(FOLDERID_LocalAppData);
     if (local_app_.empty()) {
         wchar_t buf[MAX_PATH * 2]{};
@@ -961,35 +1167,15 @@ std::shared_ptr<core::CancelToken> Win32Platform::request_enum(uint64_t generati
                                                                std::function<void(core::EnumResult)> done)
 {
     auto token = std::make_shared<core::CancelToken>();
-    auto shared = shared_;
-    std::thread([token, shared, generation, path, show_hidden, done = std::move(done)]() {
-        auto done_fn = std::make_shared<std::function<void(core::EnumResult)>>(std::move(done));
-        auto post = [shared, done_fn](core::EnumResult result) {
-            auto deliver = [done_fn, result = std::move(result)]() mutable {
-                if (done_fn && *done_fn)
-                    (*done_fn)(std::move(result));
-            };
-            if (shared && shared->dispatch)
-                shared->dispatch(std::move(deliver));
-        };
-        auto progress = [&](std::vector<core::FileEntry> batch) {
-            if (token->cancelled.load())
-                return;
-            core::EnumResult partial;
-            partial.generation = generation;
-            partial.path = path;
-            partial.entries = std::move(batch);
-            partial.partial = true;
-            post(std::move(partial));
-        };
-        core::EnumResult result;
-        result.generation = generation;
-        result.path = path;
-        result.entries = enumerate_impl(path, show_hidden, token.get(), result.error, result.cancelled, progress);
-        if (token->cancelled.load())
-            result.cancelled = true;
-        post(std::move(result));
-    }).detach();
+    if (enum_worker_) {
+        EnumWorker::Request req;
+        req.generation = generation;
+        req.path = path;
+        req.show_hidden = show_hidden;
+        req.token = token;
+        req.done = std::move(done);
+        enum_worker_->submit(std::move(req));
+    }
     return token;
 }
 
@@ -1020,6 +1206,8 @@ void Win32Platform::invalidate_search_cache(const std::wstring& path)
 {
     if (search_)
         search_->invalidate(path);
+    if (enum_cache_)
+        enum_cache_->invalidate(path);
 }
 
 void Win32Platform::request_drives(std::function<void(std::vector<core::DriveInfo>)> done)
@@ -2444,11 +2632,12 @@ void Win32Platform::open_new_window(const std::wstring& path)
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    if (CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si,
-                       &pi)) {
-        // Let the fresh process bring its window to the foreground (it also cascades off the
-        // owner's placement, so the new window is visibly distinct from the existing one).
+    // Create suspended so AllowSetForegroundWindow(pid) is in place before the child can create
+    // and focus its window (avoids the child-beats-the-caller foreground race).
+    if (CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED,
+                       nullptr, nullptr, &si, &pi)) {
         AllowSetForegroundWindow(pi.dwProcessId);
+        ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
@@ -2497,9 +2686,12 @@ void Win32Platform::open_in_notepad(const std::wstring& path)
 
 void Win32Platform::release_shell_menu()
 {
-    // Mark the helper idle: it stays warm for a short idle window so rapid context menus reuse
-    // the already-loaded shell extensions; its reaper then kills the process (all third-party
-    // extensions/threads/handles die with it). This process never loaded them.
+    // Mark the helpers idle: both stay warm for a few minutes so rapid context menus reuse the
+    // already-loaded shell extensions; their reapers then kill the processes (all third-party
+    // extensions/threads/handles die with them). This process never loaded them.
+    active_shell_client_ = nullptr;
+    if (shell_prefetch_host_)
+        shell_prefetch_host_->release();
     if (shell_menu_host_)
         shell_menu_host_->release();
 }
@@ -2511,31 +2703,102 @@ void Win32Platform::release_shell_context_menu()
 
 Win32Platform::~Win32Platform()
 {
+    if (enum_worker_)
+        enum_worker_->stop_join();
+    enum_worker_.reset();
+    enum_cache_.reset();
     if (search_)
         search_->shutdown();
     search_.reset();
-    release_shell_menu();
+    active_shell_client_ = nullptr;
+    // Stop prefetch workers and kill both helper processes cleanly (no leftover shell hosts).
+    if (shell_prefetch_host_) {
+        shell_prefetch_host_->cancel_prefetch();
+        shell_prefetch_host_.reset();
+    }
+    if (shell_menu_host_) {
+        shell_menu_host_->cancel_prefetch();
+        shell_menu_host_.reset();
+    }
+}
+
+void Win32Platform::prefetch_shell_context_menu(const std::vector<std::wstring>& paths,
+                                                const std::wstring& folder_path, int delay_ms,
+                                                bool include_icons)
+{
+    if (dev_ || !owner_)
+        return;
+    HWND hwnd = static_cast<HWND>(owner_);
+    // Allow prewarm during creation before the first ShowWindow; minimized is still a no-op.
+    if (!IsWindow(hwnd) || IsIconic(hwnd))
+        return;
+    if (!shell_prefetch_host_)
+        shell_prefetch_host_ = std::make_unique<ShellMenuHostClient>();
+    shell_prefetch_host_->prefetch(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd)), paths,
+                                   folder_path, static_cast<uint32_t>(std::max(0, delay_ms)),
+                                   include_icons, last_delete_undoable_ ? 1ULL : 0ULL);
+}
+
+void Win32Platform::cancel_pending_shell_context_prefetch()
+{
+    if (shell_prefetch_host_)
+        shell_prefetch_host_->cancel_pending_prefetch();
+}
+
+void Win32Platform::cancel_shell_context_prefetch()
+{
+    if (shell_prefetch_host_)
+        shell_prefetch_host_->cancel_prefetch();
 }
 
 bool Win32Platform::enumerate_shell_context_menu(const std::vector<std::wstring>& paths,
                                                   const std::wstring& folder_path,
-                                                  std::vector<core::ShellMenuEntry>& out)
+                                                  std::vector<core::ShellMenuEntry>& out,
+                                                  bool include_icons)
 {
     out.clear();
     // DEV never loads third-party shell extensions; the harness uses FakePlatform instead.
     if (dev_ || !owner_)
         return false;
-    // The real IContextMenu session (COM in-proc shell extensions + namespace providers they
-    // load, their worker threads/handles/DLLs) lives in a helper process kept warm briefly
-    // between menus. This UI process only receives the top-level entry list over a pipe
-    // (submenus are fetched lazily on hover) and forwards the invoked id.
-    if (!shell_menu_host_)
-        shell_menu_host_ = std::make_unique<ShellMenuHostClient>();
     const uint64_t hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(owner_));
-    if (!shell_menu_host_->enumerate(hwnd, paths, folder_path, out)) {
-        out.clear();
-        return false;
+    const uint64_t extra_state = last_delete_undoable_ ? 1ULL : 0ULL;
+    if (!shell_prefetch_host_)
+        shell_prefetch_host_ = std::make_unique<ShellMenuHostClient>();
+    if (shell_prefetch_host_->try_cached(hwnd, paths, folder_path, include_icons, extra_state,
+                                         out)) {
+        active_shell_client_ = shell_prefetch_host_.get();
+        return true;
     }
+    shell_prefetch_host_->cancel_pending_prefetch();
+    ShellMenuHostClient* client = nullptr;
+    // A background prefetch must never block a real right-click: only reuse the prefetch
+    // helper when its worker is idle; otherwise use the dedicated interactive helper.
+    if (shell_prefetch_host_->has_live_helper() && !shell_prefetch_host_->is_prefetch_busy())
+        client = shell_prefetch_host_.get();
+    else if (shell_menu_host_ && shell_menu_host_->has_live_helper())
+        client = shell_menu_host_.get();
+    else if (!shell_prefetch_host_->is_prefetch_busy())
+        client = shell_prefetch_host_.get();
+    else {
+        if (!shell_menu_host_)
+            shell_menu_host_ = std::make_unique<ShellMenuHostClient>();
+        client = shell_menu_host_.get();
+    }
+    if (!client->enumerate(hwnd, paths, folder_path, out, include_icons, extra_state)) {
+        out.clear();
+        if (client != shell_prefetch_host_.get() && shell_prefetch_host_ &&
+            !shell_prefetch_host_->is_prefetch_busy()) {
+            if (!shell_prefetch_host_->enumerate(hwnd, paths, folder_path, out, include_icons,
+                                                 extra_state)) {
+                out.clear();
+                return false;
+            }
+            client = shell_prefetch_host_.get();
+        } else {
+            return false;
+        }
+    }
+    active_shell_client_ = client;
     return true;
 }
 
@@ -2543,16 +2806,16 @@ bool Win32Platform::enumerate_shell_context_submenu(const std::vector<uint32_t>&
                                                      std::vector<core::ShellMenuEntry>& out)
 {
     out.clear();
-    if (dev_ || !shell_menu_host_)
+    if (dev_ || !active_shell_client_)
         return false;
-    return shell_menu_host_->enumerate_submenu(path, out);
+    return active_shell_client_->enumerate_submenu(path, out);
 }
 
 bool Win32Platform::invoke_shell_context_menu_command(uint32_t command_id)
 {
-    if (dev_ || !shell_menu_host_)
+    if (dev_ || !active_shell_client_)
         return false;
-    return shell_menu_host_->invoke(command_id);
+    return active_shell_client_->invoke(command_id);
 }
 
 core::OpResult Win32Platform::run_as_admin(const std::wstring& path)

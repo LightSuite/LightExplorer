@@ -447,9 +447,17 @@ void draw_icon_art(Canvas& c, int ss, IconId id, int x, int y, int size, COLORRE
     case IconId::ViewExtraLarge:
         rout(a, 3.0f, 3.0f, 13.0f, 13.0f, 2.0f, th, color);
         break;
-    case IconId::ViewLarge:
-        rout(a, 4.2f, 4.2f, 11.8f, 11.8f, 1.8f, th, color);
+    case IconId::ViewLarge: {
+        // Win11 "Large icons" status/menu glyph: a crisp monitor outline with a short stand/base.
+        const float w = 1.5f;
+        a.fr(2.0f, 2.0f, 14.0f, 2.0f + w, color);      // top edge
+        a.fr(2.0f, 11.5f - w, 14.0f, 11.5f, color);    // bottom edge
+        a.fr(2.0f, 2.0f, 2.0f + w, 11.5f, color);      // left edge
+        a.fr(14.0f - w, 2.0f, 14.0f, 11.5f, color);    // right edge
+        a.fr(7.25f, 11.5f, 8.75f, 12.5f, color);       // stand neck
+        a.fr(4.5f, 12.5f, 11.5f, 14.0f, color);        // base line
         break;
+    }
     case IconId::ViewMedium:
         rout(a, 4.6f, 3.8f, 11.4f, 10.6f, 1.5f, th, color);
         a.fr(4.2f, 12.6f, 11.8f, 13.4f, color);
@@ -467,8 +475,9 @@ void draw_icon_art(Canvas& c, int ss, IconId id, int x, int y, int size, COLORRE
         }
         break;
     case IconId::ViewDetails:
-        for (float yy : { 4.3f, 6.8f, 9.3f, 11.8f })
-            a.fr(2.8f, yy - 0.65f, 13.2f, yy + 0.65f, color);
+        // Win11 Details: four equal crisp horizontal lines (1.5 px weight, even spacing).
+        for (float yy : { 3.5f, 6.5f, 9.5f, 12.5f })
+            a.fr(2.5f, yy - 0.75f, 13.5f, yy + 0.75f, color);
         break;
     case IconId::ViewTiles:
         rout(a, 2.8f, 3.4f, 6.4f, 7.0f, 1.0f, 1.1f, color);
@@ -616,8 +625,11 @@ void draw_icon_art(Canvas& c, int ss, IconId id, int x, int y, int size, COLORRE
         rout(a, 4.5f, 8.5f, 7.7f, 11.7f, 0.8f, 1.0f, color);
         break;
     case IconId::MoreProperties:
-        a.ln(3.2f, 12.8f, 8.8f, 7.2f, 2.0f, color);
-        a.cring(10.4f, 5.6f, 3.1f, 1.5f, color);
+        // Legacy More/Properties icon kept in sync with the refined wrench outline.
+        a.ln(3.2f, 12.8f, 8.4f, 7.6f, 1.3f, color);
+        a.ln(4.6f, 13.4f, 9.8f, 8.2f, 1.3f, color);
+        a.ln(3.2f, 12.8f, 4.6f, 13.4f, 1.3f, color);
+        a.cring(10.6f, 5.4f, 2.9f, 1.3f, color);
         break;
     case IconId::MoreOptions:
         a.cring(8.0f, 8.0f, 4.8f, 1.3f, color);
@@ -629,12 +641,116 @@ void draw_icon_art(Canvas& c, int ss, IconId id, int x, int y, int size, COLORRE
         a.disc(8.0f, 8.0f, 1.8f, accent);
         break;
     case IconId::CmdSort:
-        a.ln(5.4f, 12.2f, 5.4f, 4.0f, 1.4f, color);
-        a.ln(3.2f, 6.2f, 5.4f, 4.0f, 1.4f, color);
-        a.ln(7.6f, 6.2f, 5.4f, 4.0f, 1.4f, color);
-        a.ln(10.6f, 3.8f, 10.6f, 12.0f, 1.4f, accent);
-        a.ln(8.4f, 9.8f, 10.6f, 12.0f, 1.4f, accent);
-        a.ln(12.8f, 9.8f, 10.6f, 12.0f, 1.4f, accent);
+        a.ln(5.4f, 12.4f, 5.4f, 3.8f, 1.25f, color);
+        a.ln(3.5f, 5.7f, 5.4f, 3.8f, 1.25f, color);
+        a.ln(7.3f, 5.7f, 5.4f, 3.8f, 1.25f, color);
+        a.ln(10.6f, 3.6f, 10.6f, 12.2f, 1.25f, accent);
+        a.ln(8.7f, 10.3f, 10.6f, 12.2f, 1.25f, accent);
+        a.ln(12.5f, 10.3f, 10.6f, 12.2f, 1.25f, accent);
+        break;
+    case IconId::CtxView:
+        // Win11 View: 2x2 rounded-square grid outline.
+        for (int r = 0; r < 2; ++r) {
+            for (int c = 0; c < 2; ++c) {
+                const float l = c ? 8.9f : 2.5f, t = r ? 8.9f : 2.5f;
+                rout(a, l, t, l + 4.6f, t + 4.6f, 1.0f, 1.25f, color);
+            }
+        }
+        break;
+    case IconId::CtxSort:
+        // Win11 Sort by: thin dark up arrow + accent-blue down arrow.
+        a.ln(5.2f, 12.4f, 5.2f, 3.8f, 1.25f, color);
+        a.ln(3.3f, 5.7f, 5.2f, 3.8f, 1.25f, color);
+        a.ln(7.1f, 5.7f, 5.2f, 3.8f, 1.25f, color);
+        a.ln(10.8f, 3.6f, 10.8f, 12.2f, 1.25f, accent);
+        a.ln(8.9f, 10.3f, 10.8f, 12.2f, 1.25f, accent);
+        a.ln(12.7f, 10.3f, 10.8f, 12.2f, 1.25f, accent);
+        break;
+    case IconId::CtxGroup:
+        // Win11 Group by: accent bracket/section marker left + three dark lines.
+        a.ln(2.6f, 3.2f, 2.6f, 12.8f, 1.4f, accent);
+        a.ln(2.6f, 3.2f, 4.5f, 3.2f, 1.4f, accent);
+        a.ln(2.6f, 12.8f, 4.5f, 12.8f, 1.4f, accent);
+        for (float yy : { 4.4f, 8.0f, 11.6f })
+            a.ln(6.2f, yy, 13.4f, yy, 1.3f, color);
+        break;
+    case IconId::CtxUndo: {
+        // Win11 Undo Delete: curved undo arrow in accent blue.
+        const float pts[][2] = { { 4.8f, 4.8f }, { 8.8f, 4.8f }, { 10.4f, 4.9f },
+                                 { 11.5f, 5.7f }, { 12.0f, 7.0f }, { 12.2f, 8.6f },
+                                 { 12.2f, 12.0f } };
+        for (int i = 0; i + 1 < static_cast<int>(sizeof(pts) / sizeof(pts[0])); ++i)
+            a.ln(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], 1.5f, accent);
+        a.ln(4.8f, 4.8f, 6.8f, 2.8f, 1.5f, accent);
+        a.ln(4.8f, 4.8f, 6.8f, 6.8f, 1.5f, accent);
+        break;
+    }
+    case IconId::CtxNew:
+        // Win11 New: dark circle outline with accent-blue plus.
+        a.cring(8.0f, 8.0f, 4.8f, 1.4f, color);
+        a.ln(8.0f, 5.5f, 8.0f, 10.5f, 1.4f, accent);
+        a.ln(5.5f, 8.0f, 10.5f, 8.0f, 1.4f, accent);
+        break;
+    case IconId::CtxProperties: {
+        // Win11 Properties: wrench outline (open jaw + slim diagonal handle).
+        a.ln(3.0f, 12.8f, 8.2f, 7.6f, 1.3f, color);
+        a.ln(4.4f, 13.4f, 9.6f, 8.2f, 1.3f, color);
+        a.ln(3.0f, 12.8f, 4.4f, 13.4f, 1.3f, color);
+        const float cx = 10.6f, cy = 5.4f, rr = 2.9f;
+        float px = cx + rr * std::cos(20.0f * kPi / 180.0f);
+        float py = cy + rr * std::sin(20.0f * kPi / 180.0f);
+        for (int deg = 40; deg <= 300; deg += 20) {
+            const float ang = deg * kPi / 180.0f;
+            const float nx = cx + rr * std::cos(ang), ny = cy + rr * std::sin(ang);
+            a.ln(px, py, nx, ny, 1.3f, color);
+            px = nx;
+            py = ny;
+        }
+        break;
+    }
+    case IconId::CtxTerminal:
+        // Win11 Open in Terminal: dark terminal rectangle with >_ prompt.
+        a.rr(1.8f, 2.8f, 14.2f, 13.2f, 1.2f, RGB(30, 30, 30));
+        a.ln(4.2f, 5.8f, 6.8f, 8.0f, 1.4f, accent);
+        a.ln(6.8f, 8.0f, 4.2f, 10.2f, 1.4f, accent);
+        a.fr(8.2f, 9.3f, 11.8f, 10.4f, accent);
+        break;
+    case IconId::CtxShowMore:
+        // Win11 Show more options: two overlapping rounded windows + accent plus badge.
+        rout(a, 2.4f, 2.6f, 10.0f, 10.0f, 1.4f, 1.25f, color);
+        rout(a, 5.6f, 5.6f, 13.2f, 13.2f, 1.4f, 1.25f, color);
+        a.rr(9.2f, 9.2f, 13.8f, 13.8f, 1.4f, accent);
+        a.ln(11.5f, 10.4f, 11.5f, 12.6f, 1.4f, kWhite);
+        a.ln(10.4f, 11.5f, 12.6f, 11.5f, 1.4f, kWhite);
+        break;
+    case IconId::CtxRefresh: {
+        // Win11 Refresh: circular arrow outline with accent arrowhead.
+        const float cx = 8.0f, cy = 8.0f, rr = 4.3f;
+        float px = cx + rr * std::cos(40.0f * kPi / 180.0f);
+        float py = cy + rr * std::sin(40.0f * kPi / 180.0f);
+        for (int deg = 65; deg <= 330; deg += 25) {
+            const float ang = deg * kPi / 180.0f;
+            const float nx = cx + rr * std::cos(ang), ny = cy + rr * std::sin(ang);
+            a.ln(px, py, nx, ny, 1.35f, color);
+            px = nx;
+            py = ny;
+        }
+        a.ln(px, py, px + 2.3f, py - 0.6f, 1.35f, accent);
+        a.ln(px, py, px + 0.6f, py - 2.3f, 1.35f, accent);
+        break;
+    }
+    case IconId::CtxOpen:
+        // Win11 Open: window outline + accent open arrow.
+        rout(a, 2.4f, 3.0f, 13.6f, 13.0f, 1.6f, 1.3f, color);
+        a.ln(6.2f, 9.8f, 10.4f, 5.6f, 1.4f, accent);
+        a.ln(7.6f, 5.6f, 10.4f, 5.6f, 1.4f, accent);
+        a.ln(10.4f, 5.6f, 10.4f, 8.4f, 1.4f, accent);
+        break;
+    case IconId::CtxOpenWith:
+        // Win11 Open with: window outline + accent plus badge.
+        rout(a, 2.4f, 3.0f, 13.6f, 13.0f, 1.6f, 1.3f, color);
+        a.ln(10.8f, 7.6f, 10.8f, 11.2f, 1.4f, accent);
+        a.ln(9.0f, 9.4f, 12.6f, 9.4f, 1.4f, accent);
         break;
     case IconId::CmdMore:
         a.disc(3.8f, 8.0f, 1.5f, color);
@@ -674,12 +790,12 @@ void draw_icon_art(Canvas& c, int ss, IconId id, int x, int y, int size, COLORRE
         break;
     case IconId::CmdShare:
     case IconId::ContextShare:
-        a.ln(3.0f, 8.6f, 3.0f, 13.2f, 1.4f, color);
-        a.ln(3.0f, 13.2f, 13.0f, 13.2f, 1.4f, color);
-        a.ln(13.0f, 13.2f, 13.0f, 8.6f, 1.4f, color);
-        a.ln(5.6f, 9.6f, 11.4f, 3.8f, 1.5f, accent);
-        a.ln(8.2f, 3.8f, 11.4f, 3.8f, 1.5f, accent);
-        a.ln(11.4f, 3.8f, 11.4f, 7.0f, 1.5f, accent);
+        a.ln(3.0f, 8.6f, 3.0f, 13.2f, 1.3f, color);
+        a.ln(3.0f, 13.2f, 13.0f, 13.2f, 1.3f, color);
+        a.ln(13.0f, 13.2f, 13.0f, 8.6f, 1.3f, color);
+        a.ln(5.6f, 9.6f, 11.4f, 3.8f, 1.4f, accent);
+        a.ln(8.2f, 3.8f, 11.4f, 3.8f, 1.4f, accent);
+        a.ln(11.4f, 3.8f, 11.4f, 7.0f, 1.4f, accent);
         break;
     case IconId::CmdDelete:
         a.ln(3.2f, 5.0f, 12.8f, 5.0f, 1.4f, color);
@@ -691,14 +807,6 @@ void draw_icon_art(Canvas& c, int ss, IconId id, int x, int y, int size, COLORRE
         a.ln(10.6f, 13.6f, 11.6f, 5.4f, 1.4f, color);
         a.ln(6.8f, 7.6f, 7.2f, 11.6f, 1.2f, color);
         a.ln(9.2f, 7.6f, 8.8f, 11.6f, 1.2f, color);
-        break;
-    case IconId::StatusList:
-        for (float yy : { 3.8f, 8.0f, 12.2f })
-            a.fr(2.4f, yy - 0.7f, 13.6f, yy + 0.7f, color);
-        break;
-    case IconId::StatusPreview:
-        rout(a, 2.8f, 2.6f, 13.2f, 11.2f, 1.4f, th, color);
-        a.fr(3.0f, 13.6f, 13.0f, 14.4f, color);
         break;
     case IconId::ContextRunAsAdmin:
         a.ln(8.0f, 2.2f, 12.8f, 4.2f, 1.4f, accent);

@@ -90,9 +90,14 @@ private:
 
 struct ProviderState {
     std::function<void(std::function<void()>)> dispatch;
-    ProviderState() : ext_cache(kExtIconByteBudget), path_cache(kPathIconByteBudget) {}
+    ProviderState()
+        : ext_cache(kExtIconByteBudget), path_cache(kPathIconByteBudget),
+          folder_cache(512u * 1024u)
+    {
+    }
     IconCache ext_cache;    // ext|px (in-memory system image list)
     IconCache path_cache;   // icon|path|mtime|px (async shell lookup)
+    IconCache folder_cache; // stock Windows 11 folder icon per px (sync loading placeholder)
     std::set<std::wstring> pending;
     std::set<std::wstring> failed;
 };
@@ -131,6 +136,23 @@ public:
         if (core::icon_path_based(entry))
             return state_->path_cache.find(core::path_icon_cache_key(entry.path, entry.mtime, px));
         return state_->ext_cache.find(core::ext_icon_cache_key(entry.name, px));
+    }
+
+    const core::IconImage* folder_icon(int px) override
+    {
+        if (px <= 0)
+            return nullptr;
+        const std::wstring key = L"folder|" + std::to_wstring(px);
+        if (const core::IconImage* cached = state_->folder_cache.find(key))
+            return cached;
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        core::IconImage image;
+        const bool ok = shell_image::shell_folder_icon(px, image);
+        if (SUCCEEDED(com))
+            CoUninitialize();
+        if (!ok || image.w != px || image.h != px || image.bgra.empty())
+            return nullptr;
+        return state_->folder_cache.insert(key, std::move(image));
     }
 
     bool request_icon(const core::FileEntry& entry, int px, std::function<void()> done) override

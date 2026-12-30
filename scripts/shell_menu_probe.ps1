@@ -12,6 +12,7 @@ if (-not $Fixture) {
 if (-not $Fixture -or -not (Test-Path -LiteralPath $Fixture)) {
     throw "Shell menu probe needs a fixture audio file (run scripts\make-fixtures.py or pass -Fixture)."
 }
+$Fixture = (Resolve-Path -LiteralPath $Fixture).Path
 $obj = Join-Path $Root 'build\obj'
 $exe = Join-Path $Root 'build\qa\shell_menu_probe.exe'
 New-Item -ItemType Directory -Force -Path (Split-Path $exe -Parent) | Out-Null

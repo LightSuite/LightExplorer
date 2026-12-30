@@ -29,6 +29,55 @@ uint64_t filetime_now()
     return value.QuadPart;
 }
 
+namespace {
+
+int natural_compare_range(const wchar_t* a, size_t na, const wchar_t* b, size_t nb)
+{
+    size_t i = 0;
+    size_t j = 0;
+    while (i < na && j < nb) {
+        const wint_t ca = std::towlower(a[i]);
+        const wint_t cb = std::towlower(b[j]);
+        if (std::iswdigit(ca) && std::iswdigit(cb)) {
+            while (i < na && a[i] == L'0')
+                ++i;
+            while (j < nb && b[j] == L'0')
+                ++j;
+            const size_t si = i;
+            const size_t sj = j;
+            while (i < na && std::iswdigit(a[i]))
+                ++i;
+            while (j < nb && std::iswdigit(b[j]))
+                ++j;
+            const size_t la = i - si;
+            const size_t lb = j - sj;
+            if (la != lb)
+                return la < lb ? -1 : 1;
+            for (size_t k = 0; k < la; ++k) {
+                if (a[si + k] != b[sj + k])
+                    return a[si + k] < b[sj + k] ? -1 : 1;
+            }
+            continue;
+        }
+        if (ca != cb)
+            return ca < cb ? -1 : 1;
+        ++i;
+        ++j;
+    }
+    const size_t ra = na - i, rb = nb - j;
+    return ra == rb ? 0 : (ra < rb ? -1 : 1);
+}
+
+size_t display_len(const std::wstring& name, bool is_dir, bool show_extensions)
+{
+    if (is_dir || show_extensions)
+        return name.size();
+    const size_t dot = name.rfind(L'.');
+    if (dot == std::wstring::npos || dot == 0 || dot + 1 == name.size())
+        return name.size();
+    return dot;
+}
+
 int compare_field(const FileEntry& a, const FileEntry& b, SortField field, bool show_extensions)
 {
     switch (field) {
@@ -41,12 +90,13 @@ int compare_field(const FileEntry& a, const FileEntry& b, SortField field, bool 
             return a.ctime < b.ctime ? -1 : 1;
         break;
     case SortField::Type: {
-        const std::wstring ta = a.is_dir ? L"File folder" : a.type_name;
-        const std::wstring tb = b.is_dir ? L"File folder" : b.type_name;
-        if (natural_less(ta, tb))
-            return -1;
-        if (natural_less(tb, ta))
-            return 1;
+        const wchar_t* ta = a.is_dir ? L"File folder" : a.type_name.c_str();
+        const size_t la = a.is_dir ? 11 : a.type_name.size();
+        const wchar_t* tb = b.is_dir ? L"File folder" : b.type_name.c_str();
+        const size_t lb = b.is_dir ? 11 : b.type_name.size();
+        const int cmp = natural_compare_range(ta, la, tb, lb);
+        if (cmp != 0)
+            return cmp;
         break;
     }
     case SortField::Size:
@@ -59,16 +109,12 @@ int compare_field(const FileEntry& a, const FileEntry& b, SortField field, bool 
     default:
         break;
     }
-    const std::wstring na = display_name(a.name, a.is_dir, show_extensions);
-    const std::wstring nb = display_name(b.name, b.is_dir, show_extensions);
-    if (natural_less(na, nb))
-        return -1;
-    if (natural_less(nb, na))
-        return 1;
-    if (na != nb)
-        return na < nb ? -1 : 1;
-    return 0;
+    const size_t na = display_len(a.name, a.is_dir, show_extensions);
+    const size_t nb = display_len(b.name, b.is_dir, show_extensions);
+    return natural_compare_range(a.name.data(), na, b.name.data(), nb);
 }
+
+}  // namespace
 
 int group_rank(const std::wstring& label, GroupField group)
 {
@@ -654,7 +700,7 @@ void sort_entries(std::vector<FileEntry>& entries, SortField field, SortDirectio
         int cmp = compare_field(a, b, field, show_extensions);
         if (cmp == 0)
             cmp = compare_field(a, b, SortField::Name, show_extensions);
-        if (dir == SortDirection::Descending && compare_field(a, b, field, show_extensions) != 0)
+        else if (dir == SortDirection::Descending)
             cmp = -cmp;
         return cmp < 0;
     });
@@ -752,7 +798,7 @@ Arrangement arrange_entries(const std::vector<FileEntry>& entries, SortField sor
         int cmp = compare_field(a, b, sort, show_extensions);
         if (cmp == 0)
             cmp = compare_field(a, b, SortField::Name, show_extensions);
-        if (dir == SortDirection::Descending && compare_field(a, b, sort, show_extensions) != 0)
+        else if (dir == SortDirection::Descending)
             cmp = -cmp;
         return cmp < 0;
     });

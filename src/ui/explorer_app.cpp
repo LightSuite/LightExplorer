@@ -254,6 +254,9 @@ bool ExplorerApp::menu_animating() const
     for (const auto& m : menus_)
         if (menu_open_progress(m) < 1.0)
             return true;
+    if (animations_enabled_ && (tab_open_index_ >= 0 || tab_close_anim_) &&
+        menu_clock_now() < tab_anim_start_ms_ + static_cast<uint64_t>(core::kUiAnimMs))
+        return true;
     return false;
 }
 
@@ -290,12 +293,29 @@ void ExplorerApp::animation_tick()
     }
     if (opened_pending || animating_visual || settled_now)
         invalidate_menus_area();
+    const bool tab_anim_done = animations_enabled_ &&
+                               (tab_open_index_ >= 0 || tab_close_anim_) &&
+                               now >= tab_anim_start_ms_ + static_cast<uint64_t>(core::kUiAnimMs);
+    if (tab_anim_done || (animations_enabled_ && (tab_open_index_ >= 0 || tab_close_anim_) &&
+                          now < tab_anim_start_ms_ + static_cast<uint64_t>(core::kUiAnimMs))) {
+        if (tab_anim_done) {
+            tab_open_index_ = -1;
+            tab_close_anim_ = false;
+        }
+        const RECT strip{ 0, 0, client_w_, S(kTabStripH + 12) };
+        if (on_invalidate_rect_)
+            on_invalidate_rect_(strip);
+        else
+            invalidate();
+    }
 }
 
 void ExplorerApp::finish_menu_animations()
 {
     for (auto& m : menus_)
         m.animating = false;
+    tab_open_index_ = -1;
+    tab_close_anim_ = false;
 }
 
 void ExplorerApp::clear_notice()
@@ -632,7 +652,7 @@ bool ExplorerApp::hit_bounds(const Hit& h, RECT& out) const
             out = layout_.nav_rows[static_cast<size_t>(h.index)].chevron;
         return true;
     case Hit::Kind::StatusDetails: out = layout_.status_details_toggle; return true;
-    case Hit::Kind::StatusPreview: out = layout_.status_preview_toggle; return true;
+    case Hit::Kind::StatusLarge: out = layout_.status_large_toggle; return true;
     case Hit::Kind::PreviewPrev: out = layout_.preview_prev; return true;
     case Hit::Kind::PreviewNext: out = layout_.preview_next; return true;
     case Hit::Kind::VScrollbar: out = layout_.scrollbar_track; return true;
@@ -931,6 +951,7 @@ void ExplorerApp::rebuild_items(int tab_index, bool keep_selection, bool partial
 
     const bool recursive_search = !t.search.empty() && !core::is_this_pc(t.path);
     const std::vector<core::FileEntry>& source = recursive_search ? t.search_results : t.all_entries;
+    const bool has_filter = !recursive_search && !t.search.empty();
     std::vector<core::FileEntry> filtered;
     filtered.reserve(source.size());
     for (const auto& e : source) {
@@ -947,7 +968,7 @@ void ExplorerApp::rebuild_items(int tab_index, bool keep_selection, bool partial
             if (!core::picker_entry_allowed(e.name, e.is_dir, picker_request_.filters[static_cast<size_t>(fi)].pattern))
                 continue;
         }
-        if (!recursive_search && !core::matches_filter(e, t.search, show_extensions_))
+        if (has_filter && !core::matches_filter(e, t.search, show_extensions_))
             continue;
         filtered.push_back(e);
     }
@@ -1038,6 +1059,8 @@ void ExplorerApp::rebuild_items(int tab_index, bool keep_selection, bool partial
         update_preview_text();
         relayout();
         update_folder_size_requests();
+        if (tab_open_index_ >= static_cast<int>(tabs_.size()))
+            tab_open_index_ = -1;
     }
     if (!partial)
         invalidate();
@@ -1776,6 +1799,9 @@ void ExplorerApp::new_tab()
     }
     tabs_.insert(tabs_.begin() + active_ + 1, std::move(nt));
     ++active_;
+    tab_open_index_ = active_;
+    tab_close_anim_ = false;
+    tab_anim_start_ms_ = menu_clock_now();
     pending_select_.clear();
     pending_new_rename_path_.clear();
     load_tab(active_);
@@ -1811,6 +1837,9 @@ void ExplorerApp::reopen_closed_tab()
     nt.group = rec.group;
     tabs_.insert(tabs_.begin() + active_ + 1, std::move(nt));
     ++active_;
+    tab_open_index_ = active_;
+    tab_close_anim_ = false;
+    tab_anim_start_ms_ = menu_clock_now();
     pending_select_.clear();
     pending_new_rename_path_.clear();
     load_tab(active_);
@@ -1846,6 +1875,9 @@ void ExplorerApp::open_in_new_tab(const std::wstring& path)
     nt.group = cur.group;
     tabs_.insert(tabs_.begin() + active_ + 1, std::move(nt));
     ++active_;
+    tab_open_index_ = active_;
+    tab_close_anim_ = false;
+    tab_anim_start_ms_ = menu_clock_now();
     pending_select_.clear();
     pending_new_rename_path_.clear();
     load_tab(active_);
@@ -1874,6 +1906,20 @@ bool ExplorerApp::close_tab(int index)
             closed_tabs_.erase(closed_tabs_.begin());
     }
     const bool was_active = index == active_;
+    if (animations_enabled_ && static_cast<size_t>(index) < layout_.tab_rects.size()) {
+        const TabState& closed = tabs_[static_cast<size_t>(index)];
+        tab_close_rect_ = layout_.tab_rects[static_cast<size_t>(index)];
+        tab_close_title_ = core::tab_title_for(closed.path, closed.drives.empty() ? drives_ : closed.drives);
+        tab_close_anim_ = true;
+        tab_open_index_ = -1;
+        tab_anim_start_ms_ = menu_clock_now();
+    }
+    if (tab_open_index_ >= 0) {
+        if (index < tab_open_index_)
+            --tab_open_index_;
+        else if (index == tab_open_index_)
+            tab_open_index_ = -1;
+    }
     tabs_.erase(tabs_.begin() + index);
     if (index < active_)
         --active_;
@@ -2912,11 +2958,94 @@ void ExplorerApp::release_shell_context()
     shell_menu_active_ = false;
     shell_menu_paths_.clear();
     shell_menu_folder_.clear();
+    last_shell_prefetch_key_.clear();
     std::vector<core::ShellMenuEntry>().swap(shell_entries_);
     platform_.release_shell_context_menu();
 }
 
-void ExplorerApp::refresh_shell_context_menu()
+void ExplorerApp::prewarm_shell_context()
+{
+    schedule_shell_context_prefetch(true);
+}
+
+void ExplorerApp::schedule_shell_context_prefetch(bool force)
+{
+    if (tabs_.empty() || picker_mode_ != 0 || !menus_.empty() || settings_active_ ||
+        folder_options_active_ || columns_dialog_active_ || rename_active_ || path_edit_active_)
+        return;
+    const TabState& t = tab();
+    if (t.loading && !force)
+        return;
+    std::vector<std::wstring> paths;
+    for (const auto* e : selected_entries()) {
+        if (e && !e->is_drive)
+            paths.push_back(e->path);
+    }
+    const std::wstring folder = core::is_this_pc(t.path) ? std::wstring() : t.path;
+    if (paths.empty() && folder.empty())
+        return;
+    std::wstring key = L"sel|" + core::to_lower(folder) + L"|";
+    for (const auto& p : paths) {
+        key += core::to_lower(p);
+        key += L";";
+    }
+    if (key == last_shell_prefetch_key_)
+        return;
+    last_shell_prefetch_key_ = key;
+    const bool include_icons = !context_menu_modern_;
+    const int delay_ms = first_shell_prefetch_ ? 0 : 180;
+    first_shell_prefetch_ = false;
+    platform_.prefetch_shell_context_menu(paths, folder, delay_ms, include_icons);
+}
+
+void ExplorerApp::schedule_hover_context_prefetch(const Hit& h)
+{
+    if (tabs_.empty() || picker_mode_ != 0 || !menus_.empty() || settings_active_ ||
+        folder_options_active_ || columns_dialog_active_ || rename_active_ || path_edit_active_) {
+        if (!last_hover_prefetch_key_.empty()) {
+            last_hover_prefetch_key_.clear();
+            platform_.cancel_pending_shell_context_prefetch();
+        }
+        return;
+    }
+    const TabState& t = tab();
+    if (t.loading || t.entries_dirty || t.search_loading) {
+        if (!last_hover_prefetch_key_.empty()) {
+            last_hover_prefetch_key_.clear();
+            platform_.cancel_pending_shell_context_prefetch();
+        }
+        return;
+    }
+    const std::wstring folder = core::is_this_pc(t.path) ? std::wstring() : t.path;
+    std::vector<std::wstring> paths;
+    std::wstring key;
+    if (h.kind == Hit::Kind::Item && h.index >= 0 &&
+        static_cast<size_t>(h.index) < t.arrangement.items.size()) {
+        const int idx = t.arrangement.items[static_cast<size_t>(h.index)].index;
+        if (idx >= 0 && static_cast<size_t>(idx) < t.entries.size()) {
+            const core::FileEntry& e = t.entries[static_cast<size_t>(idx)];
+            if (e.is_drive || core::is_this_pc(e.path))
+                return;
+            paths.push_back(e.path);
+            key = L"hover|" + core::to_lower(folder) + L"|" + core::to_lower(e.path);
+        }
+    } else if (h.kind == Hit::Kind::None && folder.empty() == false) {
+        key = L"hover-bg|" + core::to_lower(folder);
+    }
+    if (key.empty()) {
+        if (!last_hover_prefetch_key_.empty()) {
+            last_hover_prefetch_key_.clear();
+            platform_.cancel_pending_shell_context_prefetch();
+        }
+        return;
+    }
+    if (key == last_hover_prefetch_key_)
+        return;
+    last_hover_prefetch_key_ = key;
+    platform_.prefetch_shell_context_menu(paths, folder, 90, !context_menu_modern_);
+}
+
+void ExplorerApp::refresh_shell_context_menu(bool force_classic)
 {
     release_shell_context();
     if (tabs_.empty())
@@ -2927,7 +3056,9 @@ void ExplorerApp::refresh_shell_context_menu()
     }
     shell_menu_folder_ = core::is_this_pc(tab().path) ? std::wstring() : tab().path;
     std::vector<core::ShellMenuEntry> entries;
-    if (!platform_.enumerate_shell_context_menu(shell_menu_paths_, shell_menu_folder_, entries))
+    const bool include_icons = !context_menu_modern_ || force_classic;
+    if (!platform_.enumerate_shell_context_menu(shell_menu_paths_, shell_menu_folder_, entries,
+                                                include_icons))
         return;
     bool has_item = false;
     for (const auto& e : entries) {
@@ -3376,10 +3507,14 @@ void ExplorerApp::cmd_status_details()
 {
     if (tabs_.empty())
         return;
-    if (tab().view == core::ViewMode::Details)
-        set_view(core::ViewMode::Tiles);
-    else
-        set_view(core::ViewMode::Details);
+    set_view(core::ViewMode::Details);
+}
+
+void ExplorerApp::cmd_status_large()
+{
+    if (tabs_.empty())
+        return;
+    set_view(core::ViewMode::Large);
 }
 
 void ExplorerApp::cmd_pin_selected()
@@ -4009,7 +4144,7 @@ void ExplorerApp::open_menu(MenuKind kind, POINT anchor, bool from_context)
     if (from_context)
         context_anchor_ = anchor;
     if (kind == MenuKind::Context)
-        refresh_shell_context_menu();
+        refresh_shell_context_menu(force_classic);
     m.items = build_menu_items(kind, force_classic);
     // Native-feeling open: dropdowns slide up from the anchor, context menus fade/scale
     // from the cursor position (~150 ms ease-out).
@@ -4518,27 +4653,32 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                     const wchar_t* shortcut;
                 };
                 static const Decor kDecor[] = {
-                    { L"Open", IconId::ContextOpenNew, L"Enter" },
-                    { L"Open in new tab", IconId::ContextOpenNew, nullptr },
-                    { L"Open in new window", IconId::ContextOpenNew, nullptr },
-                    { L"Open with", IconId::ContextOpenNew, nullptr },
+                    { L"Open", IconId::CtxOpen, L"Enter" },
+                    { L"Open in new tab", IconId::CtxOpen, nullptr },
+                    { L"Open in new window", IconId::CtxOpen, nullptr },
+                    { L"Open with", IconId::CtxOpenWith, nullptr },
                     { L"Pin to Quick access", IconId::ContextPin, nullptr },
                     { L"Unpin from Quick access", IconId::ContextPin, nullptr },
                     { L"Run as administrator", IconId::ContextShield, nullptr },
                     { L"Edit in Notepad", IconId::NewText, nullptr },
+                    { L"Open in Terminal", IconId::CtxTerminal, nullptr },
                     { L"Compress to ZIP file", IconId::MoreZip, nullptr },
                     { L"Copy as path", IconId::MoreCopyPath, L"Ctrl+Shift+C" },
                     { L"Share", IconId::ContextShare, nullptr },
-                    { L"Send to", IconId::ContextOpenNew, nullptr },
+                    { L"Send to", IconId::CtxOpen, nullptr },
                     { L"Cut", IconId::CmdCut, nullptr },
                     { L"Copy", IconId::CmdCopy, nullptr },
                     { L"Create shortcut", IconId::NewShortcut, nullptr },
                     { L"Delete", IconId::CmdDelete, nullptr },
                     { L"Rename", IconId::CmdRename, nullptr },
-                    { L"Properties", IconId::MoreProperties, L"Alt+Enter" },
+                    { L"Undo Delete", IconId::CtxUndo, L"Ctrl+Z" },
+                    { L"Properties", IconId::CtxProperties, L"Alt+Enter" },
                     { L"Paste", IconId::CmdPaste, nullptr },
-                    { L"New", IconId::ContextNewFolder, nullptr },
-                    { L"Refresh", IconId::MoreInvert, nullptr },
+                    { L"New", IconId::CtxNew, nullptr },
+                    { L"Refresh", IconId::CtxRefresh, nullptr },
+                    { L"Extract All...", IconId::ContextExtract, nullptr },
+                    { L"Extract here", IconId::ContextExtract, nullptr },
+                    { L"Add to Favorites", IconId::MoreFavorite, nullptr },
                 };
                 for (const Decor& d : kDecor) {
                     if (!core::iequals(it.label, d.label))
@@ -4552,8 +4692,9 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
             }
         };
         auto append_show_more_options = [&]() {
-            add_sep();
-            add(L"Show more options", Command::CtxShowMoreOptions, IconId::ContextOpenNew);
+            if (!items.empty())
+                add_sep();
+            add(L"Show more options", Command::CtxShowMoreOptions, IconId::CtxShowMore);
         };
         // Win11 modern file menu is curated, not the classic verb dump: top-bar commands
         // (Cut/Copy/Rename/Share/Delete) and classic-only verbs (Send to/Create shortcut/
@@ -4568,7 +4709,7 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                 L"Play with Windows Media Player Legacy", L"Open with RSCode", L"Open with Code",
                 L"Cast to Device", L"7-Zip", L"Scan with Microsoft Defender...", L"AIMP",
             };
-            std::vector<MenuItem> system, apps;
+            std::vector<MenuItem> system;
             for (MenuItem& it : list) {
                 if (it.kind != MenuItem::Kind::Item)
                     continue;
@@ -4583,9 +4724,9 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                     continue;
                 static const wchar_t* kSystem[] = {
                     L"Open", L"Open with", L"Open in new tab", L"Open in new window",
-                    L"Pin to Quick access", L"Unpin from Quick access", L"Run as administrator",
-                    L"Compress to ZIP file", L"Copy as path", L"Properties",
-                    L"Set as desktop background", L"Rotate right", L"Rotate left",
+                    L"Open in Terminal", L"Pin to Quick access", L"Unpin from Quick access",
+                    L"Run as administrator", L"Compress to ZIP file", L"Copy as path",
+                    L"Properties", L"Set as desktop background", L"Rotate right", L"Rotate left",
                     L"Extract All...", L"Extract here", L"Send to My Phone", L"Share with",
                     L"Add to Favorites",
                 };
@@ -4596,10 +4737,10 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                         break;
                     }
                 }
+                // Third-party/classic-only shell verbs (WinRAR, LightCompressor, LightTaskMgr,
+                // Open with Code/Visual Studio, Git, RSCode, 7-Zip, ...) stay under Show more options.
                 if (is_system)
                     system.push_back(std::move(it));
-                else
-                    apps.push_back(std::move(it));
             }
             // Keep Open at the very front if present.
             for (size_t i = 0; i < system.size(); ++i) {
@@ -4615,15 +4756,6 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
             list.clear();
             for (auto& it : system)
                 list.push_back(std::move(it));
-            if (!apps.empty()) {
-                if (!list.empty()) {
-                    MenuItem sep;
-                    sep.kind = MenuItem::Kind::Separator;
-                    list.push_back(std::move(sep));
-                }
-                for (auto& it : apps)
-                    list.push_back(std::move(it));
-            }
         };
         const auto entries = selected_entries();
         if (entries.empty()) {
@@ -4633,10 +4765,10 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
             // (This PC only) | Give access to | New | Properties. DEV/harness/empty shell
             // fall back to built-in items with the same ordering.
             const bool this_pc = core::is_this_pc(t.path);
-            add_sub(L"View", MenuKind::View, modern_context ? IconId::ViewList : IconId::None);
-            add_sub(L"Sort by", MenuKind::Sort, modern_context ? IconId::CmdSort : IconId::None);
-            add_sub(L"Group by", MenuKind::GroupSub, modern_context ? IconId::MoreSelectAll : IconId::None);
-            add(L"Refresh", Command::MoreRefresh, modern_context ? IconId::MoreInvert : IconId::None);
+            add_sub(L"View", MenuKind::View, modern_context ? IconId::CtxView : IconId::None);
+            add_sub(L"Sort by", MenuKind::Sort, modern_context ? IconId::CtxSort : IconId::None);
+            add_sub(L"Group by", MenuKind::GroupSub, modern_context ? IconId::CtxGroup : IconId::None);
+            add(L"Refresh", Command::MoreRefresh, modern_context ? IconId::CtxRefresh : IconId::None);
 
             std::vector<MenuItem> shell_items;
             if (shell_menu_active_ && !shell_entries_.empty()) {
@@ -4719,26 +4851,29 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                 prop_items.push_back(make_item(L"Properties", Command::CtxProperties, !this_pc));
 
             if (modern_context) {
-                // Win11 modern folder background: View / Sort by / Group by / Refresh |
-                // Paste / New / Properties (Alt+Enter) | third-party apps | Show more options.
-                // "Give access to" is classic-only and intentionally omitted here.
+                // Win11 modern folder background: curated standard commands only
+                // (View / Sort by / Group by / Refresh | Paste / Undo Delete / New / Properties /
+                // Open in Terminal) + Show more options. All other real shell IContextMenu entries
+                // (third-party verbs, submenus, Customize, Give access to, Add a network location)
+                // stay only under Show more options (full classic shell menu).
                 std::vector<MenuItem> middle;
                 for (auto& it : paste_items) middle.push_back(std::move(it));
+                for (auto& it : undo_items) middle.push_back(std::move(it));
                 for (auto& it : new_items) middle.push_back(std::move(it));
                 for (auto& it : prop_items) middle.push_back(std::move(it));
+                for (auto it = extension_items.begin(); it != extension_items.end();) {
+                    if (it->kind != MenuItem::Kind::Separator &&
+                        core::iequals(it->label, L"Open in Terminal")) {
+                        middle.push_back(std::move(*it));
+                        it = extension_items.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
                 decorate_modern_items(middle);
-                std::vector<MenuItem> extras;
-                for (auto& it : customize_items) extras.push_back(std::move(it));
-                for (auto& it : undo_items) extras.push_back(std::move(it));
-                for (auto& it : extension_items) extras.push_back(std::move(it));
-                for (auto& it : network_items) extras.push_back(std::move(it));
                 if (!middle.empty()) {
                     add_sep();
                     for (auto& it : middle) items.push_back(std::move(it));
-                }
-                if (!extras.empty()) {
-                    add_sep();
-                    for (auto& it : extras) items.push_back(std::move(it));
                 }
                 append_show_more_options();
                 break;
@@ -5047,7 +5182,7 @@ void ExplorerApp::execute_command(Command command, int data)
     case Command::CmdExtractAll:
     case Command::CtxExtractAll: cmd_extract_selected(); break;
     case Command::CmdStatusDetails: cmd_status_details(); break;
-    case Command::CmdStatusPreview: toggle_preview_pane(); break;
+    case Command::CmdStatusLarge: cmd_status_large(); break;
     case Command::CtxUnpinQuickAccess:
         if (!nav_context_path_.empty())
             unpin_path(nav_context_path_);
@@ -5901,8 +6036,18 @@ ExplorerApp::AccessibleItem ExplorerApp::accessible_item() const
         }
         return out;
     }
-    if (menus_.empty())
+    if (menus_.empty()) {
+        if (hover_.kind == Hit::Kind::StatusDetails) {
+            out.active = true;
+            out.menu = false;
+            out.name = L"Details";
+        } else if (hover_.kind == Hit::Kind::StatusLarge) {
+            out.active = true;
+            out.menu = false;
+            out.name = L"Large icons";
+        }
         return out;
+    }
     int level = -1;
     int index = -1;
     if (hover_.kind == Hit::Kind::MenuItem) {

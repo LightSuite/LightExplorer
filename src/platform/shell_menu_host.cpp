@@ -1,8 +1,12 @@
 #include "shell_menu_host.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -29,6 +33,21 @@ namespace {
 constexpr DWORD kEnumerateTimeoutMs = 20000;
 constexpr DWORD kSubmenuTimeoutMs = 8000;
 constexpr uint32_t kMaxMessage = static_cast<uint32_t>(core::kShellMenuMaxMessageBytes);
+constexpr uint32_t kMaxSessions = core::kShellMenuMaxSessions;
+
+uint32_t now_us()
+{
+    static const LARGE_INTEGER freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f;
+    }();
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    return static_cast<uint32_t>(static_cast<double>(c.QuadPart) * 1e6 /
+                                 static_cast<double>(freq.QuadPart > 0 ? freq.QuadPart : 1));
+}
+uint32_t elapsed_us(uint32_t since) { return now_us() - since; }
 
 // ---- framing over the anonymous pipe handles ------------------------------------------------
 
@@ -67,6 +86,7 @@ bool read_exact_timeout(HANDLE h, void* buf, size_t n, DWORD timeout_ms, HANDLE 
     auto* p = static_cast<uint8_t*>(buf);
     size_t got = 0;
     const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    unsigned spins = 0;
     while (got < n) {
         DWORD avail = 0;
         if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr))
@@ -77,6 +97,7 @@ bool read_exact_timeout(HANDLE h, void* buf, size_t n, DWORD timeout_ms, HANDLE 
             if (!ReadFile(h, p + got, want, &chunk, nullptr) || chunk == 0)
                 return false;
             got += chunk;
+            spins = 0;
             continue;
         }
         if (GetTickCount64() >= deadline)
@@ -86,7 +107,11 @@ bool read_exact_timeout(HANDLE h, void* buf, size_t n, DWORD timeout_ms, HANDLE 
             if (GetExitCodeProcess(process, &state) && state != STILL_ACTIVE)
                 return false;
         }
-        Sleep(1);
+        // Yield briefly first so a fast warm reply is not delayed by 1 ms poll ticks.
+        if (spins++ < 400)
+            SwitchToThread();
+        else
+            Sleep(1);
     }
     return true;
 }
@@ -241,7 +266,8 @@ void convert_menu_bitmap(HBITMAP hbmp, core::ShellMenuEntry& entry)
 // empty until the UI asks for that exact path on hover (matching Explorer's lazy expansion):
 // eagerly calling WM_INITMENUPOPUP on every WinRAR/7-Zip/LightCompressor/AIMP/Cast/Open-with
 // submenu at right-click time loaded every extension's submenu work before the menu appeared.
-void walk_menu_level(HMENU hm, std::vector<core::ShellMenuEntry>& dst)
+void walk_menu_level(HMENU hm, std::vector<core::ShellMenuEntry>& dst, bool include_icons = true,
+                     uint32_t* icon_us = nullptr)
 {
     if (!hm)
         return;
@@ -294,17 +320,24 @@ void walk_menu_level(HMENU hm, std::vector<core::ShellMenuEntry>& dst)
         entry.has_submenu = mii.hSubMenu != nullptr;
         if (mii.wID >= 1 && mii.wID <= 0x7FFF)
             entry.command_id = static_cast<uint32_t>(mii.wID - 1);
-        convert_menu_bitmap(mii.hbmpItem, entry);
+        if (include_icons && mii.hbmpItem) {
+            const uint32_t t0 = now_us();
+            convert_menu_bitmap(mii.hbmpItem, entry);
+            if (icon_us)
+                *icon_us += elapsed_us(t0);
+        }
         dst.push_back(std::move(entry));
     }
 }
 
 bool host_enumerate(HostState& st, const std::vector<std::wstring>& paths,
-                    const std::wstring& folder_path, HWND hwnd,
-                    std::vector<core::ShellMenuEntry>& out)
+                    const std::wstring& folder_path, HWND hwnd, bool include_icons,
+                    std::vector<core::ShellMenuEntry>& out, core::ShellMenuTimings& timings)
 {
     out.clear();
     release_host_menu(st);
+    st.owner = hwnd;
+    const uint32_t t_start = now_us();
 
     struct Pidl {
         PIDLIST_ABSOLUTE p = nullptr;
@@ -419,11 +452,18 @@ bool host_enumerate(HostState& st, const std::vector<std::wstring>& paths,
         else if (menu2)
             menu2->HandleMenuMsg(WM_INITMENUPOPUP, wp, lp);
     };
-    if (SUCCEEDED(menu->QueryContextMenu(popup, 0, id_first, id_last, CMF_NORMAL | CMF_EXPLORE))) {
+    const HRESULT query_hr = menu->QueryContextMenu(popup, 0, id_first, id_last, CMF_NORMAL | CMF_EXPLORE);
+    if (SUCCEEDED(query_hr))
         init_popup(popup, 0);
+    timings.query_us = elapsed_us(t_start);
+    if (SUCCEEDED(query_hr)) {
         // Top-level only: submenu HandleMenuMsg work is deferred until the user hovers/opens
         // that submenu (see host_submenu), which removes the multi-extension startup pause.
-        walk_menu_level(popup, out);
+        const uint32_t walk_start = now_us();
+        uint32_t icon_us = 0;
+        walk_menu_level(popup, out, include_icons, &icon_us);
+        timings.walk_us = elapsed_us(walk_start);
+        timings.icon_us = icon_us;
         bool has_item = false;
         for (const auto& e : out) {
             if (!e.separator) {
@@ -451,9 +491,11 @@ bool host_enumerate(HostState& st, const std::vector<std::wstring>& paths,
 }
 
 bool host_submenu(HostState& st, const std::vector<uint32_t>& path,
-                  std::vector<core::ShellMenuEntry>& out)
+                  std::vector<core::ShellMenuEntry>& out, bool include_icons,
+                  uint32_t* host_us)
 {
     out.clear();
+    const uint32_t t0 = now_us();
     if (!st.popup || path.empty())
         return false;
     HMENU hm = st.popup;
@@ -475,7 +517,9 @@ bool host_submenu(HostState& st, const std::vector<uint32_t>& path,
         else if (st.menu2)
             st.menu2->HandleMenuMsg(WM_INITMENUPOPUP, wp, lp);
     }
-    walk_menu_level(hm, out);
+    walk_menu_level(hm, out, include_icons);
+    if (host_us)
+        *host_us = elapsed_us(t0);
     bool has_item = false;
     for (const auto& e : out) {
         if (!e.separator) {
@@ -526,40 +570,56 @@ int run_shell_menu_host(void* in_handle, void* out_handle)
     if (!in || !out || in == INVALID_HANDLE_VALUE || out == INVALID_HANDLE_VALUE)
         return 1;
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    HostState st;
+    std::array<HostState, kMaxSessions> sessions;
+    HWND owner = nullptr;
     std::vector<uint8_t> payload;
-    while (read_message(in, payload)) {
+    bool quit = false;
+    while (!quit && read_message(in, payload)) {
         core::ShellMenuRequest req;
         if (!core::decode_shell_menu_request(payload.data(), payload.size(), req))
             break;
+        const uint32_t slot = req.session < kMaxSessions ? req.session : 0;
+        HostState& st = sessions[slot];
         if (req.type == core::ShellMenuRequestType::Enumerate) {
-            if (!st.owner) {
-                st.owner = create_owner_window(
+            core::ShellMenuTimings timings;
+            const uint32_t req_start = now_us();
+            if (!owner) {
+                const uint32_t t0 = now_us();
+                owner = create_owner_window(
                     reinterpret_cast<HWND>(static_cast<uintptr_t>(req.owner_hwnd)), &st);
+                timings.owner_us = elapsed_us(t0);
             }
             std::vector<core::ShellMenuEntry> entries;
-            const bool ok = st.owner && host_enumerate(st, req.paths, req.folder_path, st.owner, entries);
-            if (!write_message(out, core::encode_shell_menu_entries(ok, entries)))
+            const bool ok = owner && host_enumerate(st, req.paths, req.folder_path, owner,
+                                                    req.include_icons, entries, timings);
+            timings.host_total_us = elapsed_us(req_start);
+            if (!write_message(out, core::encode_shell_menu_entries(ok, entries, &timings)))
                 break;
             if (!ok)
-                break;
+                quit = true;
         } else if (req.type == core::ShellMenuRequestType::EnumerateSubmenu) {
+            core::ShellMenuTimings timings;
+            const uint32_t req_start = now_us();
             std::vector<core::ShellMenuEntry> entries;
-            const bool ok = host_submenu(st, req.submenu_path, entries);
-            if (!write_message(out, core::encode_shell_menu_entries(ok, entries)))
+            const bool ok = host_submenu(st, req.submenu_path, entries, req.include_icons,
+                                         &timings.submenu_host_us);
+            timings.host_total_us = elapsed_us(req_start);
+            if (!write_message(out, core::encode_shell_menu_entries(ok, entries, &timings)))
                 break;
             // An empty/failed submenu keeps the root session alive for other submenus.
         } else if (req.type == core::ShellMenuRequestType::Invoke) {
             const bool ok = host_invoke(st, req.command_id);
             write_message(out, core::encode_shell_menu_invoke_reply(ok));
-            break;
+            // A session is single-use after Invoke; keep the process alive for other cached
+            // sessions unless the client closes the pipes.
         } else {
             break;
         }
     }
-    release_host_menu(st);
-    if (st.owner)
-        DestroyWindow(st.owner);
+    for (HostState& st : sessions)
+        release_host_menu(st);
+    if (owner)
+        DestroyWindow(owner);
     if (SUCCEEDED(com))
         CoUninitialize();
     return 0;
@@ -567,17 +627,149 @@ int run_shell_menu_host(void* in_handle, void* out_handle)
 
 // ---- UI-process side: spawn helper, relay requests, kill on close ---------------------------
 
+namespace {
+uint64_t fs_stamp(const std::vector<std::wstring>& paths, const std::wstring& folder)
+{
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](const void* data, size_t bytes) {
+        const auto* p = static_cast<const unsigned char*>(data);
+        for (size_t i = 0; i < bytes; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ULL;
+        }
+    };
+    auto add_path = [&](const std::wstring& p) {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!p.empty() && GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) {
+            const uint64_t mtime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                                   fad.ftLastWriteTime.dwLowDateTime;
+            const uint64_t size = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+            mix(&mtime, sizeof(mtime));
+            mix(&size, sizeof(size));
+            mix(&fad.dwFileAttributes, sizeof(fad.dwFileAttributes));
+        } else {
+            const uint32_t missing = 0xFFFFFFFFu;
+            mix(&missing, sizeof(missing));
+        }
+    };
+    if (paths.empty()) {
+        add_path(folder);
+    } else {
+        for (const auto& p : paths)
+            add_path(p);
+    }
+    return h;
+}
+}  // namespace
+
 struct ShellMenuHostClient::Impl {
-    static constexpr uint64_t kIdleKeepAliveMs = 15000;  // warm helper reuse between right-clicks
+    static constexpr uint64_t kIdleKeepAliveMs = 300000;   // keep warm while window is alive (5 min idle)
+    static constexpr uint64_t kPrefetchCacheTtlMs = 120000; // cached prefetched root entries
+    static constexpr size_t kMaxCacheKeys = 4;
+    struct PrefetchRequest {
+        bool pending = false;
+        uint64_t gen = 0;
+        uint64_t owner = 0;
+        uint32_t delay_ms = 180;
+        bool include_icons = true;
+        uint64_t extra_state = 0;
+        uint32_t clip = 0;
+        std::vector<std::wstring> paths;
+        std::wstring folder;
+    };
+    struct CacheEntry {
+        std::vector<std::wstring> paths;
+        std::wstring folder;
+        bool include_icons = true;
+        uint32_t session = 0;
+        uint32_t clip = 0;
+        uint64_t extra_state = 0;
+        uint64_t stamp = 0;
+        ULONGLONG time = 0;
+        std::vector<core::ShellMenuEntry> entries;
+        core::ShellMenuTimings host_timings;
+    };
     std::mutex mu;
+    std::condition_variable prefetch_cv;
+    std::condition_variable reaper_cv;
     std::thread reaper;
+    std::thread prefetch_thread;
     std::atomic<bool> stop_reaper{ false };
+    bool prefetch_stop = false;
+    bool prefetch_running = false;
     uint64_t idle_deadline = 0;
     HANDLE process = nullptr;
     HANDLE in_write = nullptr;  // parent end -> helper command pipe
     HANDLE out_read = nullptr;  // helper response pipe -> parent end
+    PrefetchRequest pending;
+    std::list<CacheEntry> cache;
+    uint32_t active_session = 0;
+    bool menu_active = false;
+    bool last_from_cache = false;
+    core::ShellMenuTimings last_timings;
 
     ~Impl() { shutdown(); }
+
+    static bool same_paths(const std::vector<std::wstring>& a, const std::vector<std::wstring>& b)
+    {
+        if (a.size() != b.size())
+            return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (!core::iequals(a[i], b[i]))
+                return false;
+        return true;
+    }
+
+    static bool cache_matches(const CacheEntry& e, const std::vector<std::wstring>& paths,
+                              const std::wstring& folder, bool include_icons, uint32_t clip,
+                              uint64_t extra, uint64_t stamp)
+    {
+        return e.include_icons == include_icons && e.clip == clip && e.extra_state == extra &&
+               e.stamp == stamp && same_paths(e.paths, paths) &&
+               core::iequals(e.folder, folder) &&
+               GetTickCount64() - e.time <= kPrefetchCacheTtlMs;
+    }
+
+    std::list<CacheEntry>::iterator find_cache_locked(const std::vector<std::wstring>& paths,
+                                                       const std::wstring& folder,
+                                                       bool include_icons, uint32_t clip,
+                                                       uint64_t extra, uint64_t stamp)
+    {
+        const ULONGLONG now = GetTickCount64();
+        for (auto it = cache.begin(); it != cache.end();) {
+            if (now - it->time > kPrefetchCacheTtlMs) {
+                it = cache.erase(it);
+                continue;
+            }
+            if (cache_matches(*it, paths, folder, include_icons, clip, extra, stamp))
+                return it;
+            ++it;
+        }
+        return cache.end();
+    }
+
+    // Picks a helper session slot not bound to a cached entry (evicting the oldest cache entry
+    // when all slots are busy) so a new prefetch/enumeration never invalidates another cached key.
+    uint32_t allocate_session_locked()
+    {
+        for (uint32_t s = 0; s < kMaxSessions; ++s) {
+            bool used = false;
+            for (const auto& e : cache) {
+                if (e.session == s) {
+                    used = true;
+                    break;
+                }
+            }
+            if (!used)
+                return s;
+        }
+        if (!cache.empty()) {
+            const uint32_t s = cache.back().session;
+            cache.pop_back();
+            return s;
+        }
+        return 0;
+    }
 
     void close_pipes_locked()
     {
@@ -600,14 +792,28 @@ struct ShellMenuHostClient::Impl {
             process = nullptr;
         }
         close_pipes_locked();
+        cache.clear();
+        active_session = 0;
     }
 
     void shutdown()
     {
         stop_reaper.store(true);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            prefetch_stop = true;
+            pending.pending = false;
+            pending.gen++;
+            cache.clear();
+            prefetch_cv.notify_all();
+            reaper_cv.notify_all();
+        }
         if (reaper.joinable())
             reaper.join();
+        if (prefetch_thread.joinable())
+            prefetch_thread.join();
         std::lock_guard<std::mutex> lk(mu);
+        cache.clear();
         terminate_locked();
     }
 
@@ -624,34 +830,212 @@ struct ShellMenuHostClient::Impl {
         return true;
     }
 
+    // Synchronous helper round-trip using a specific session slot. Caller must not hold mu.
+    bool enumerate_uncached(uint64_t owner_hwnd, const std::vector<std::wstring>& paths,
+                            const std::wstring& folder_path, bool include_icons,
+                            uint32_t session, std::vector<core::ShellMenuEntry>& out,
+                            core::ShellMenuTimings& timings)
+    {
+        out.clear();
+        timings = core::ShellMenuTimings{};
+        core::ShellMenuRequest req;
+        req.type = core::ShellMenuRequestType::Enumerate;
+        req.session = session;
+        req.include_icons = include_icons;
+        req.owner_hwnd = owner_hwnd;
+        req.paths = paths;
+        req.folder_path = folder_path;
+        const std::vector<uint8_t> request = core::encode_shell_menu_request(req);
+        std::vector<uint8_t> payload;
+        std::lock_guard<std::mutex> lk(mu);
+        idle_deadline = 0;
+        bool cold = !alive_locked();
+        std::vector<uint8_t> warm_request;
+        if (include_icons && cold) {
+            core::ShellMenuRequest warm_req = req;
+            warm_req.include_icons = false;
+            warm_request = core::encode_shell_menu_request(warm_req);
+        }
+        if (cold) {
+            terminate_locked();
+            const uint32_t sp0 = now_us();
+            const bool spawned = spawn_locked();
+            timings.spawn_us = elapsed_us(sp0);
+            if (!spawned)
+                return false;
+        }
+        auto request_entries = [&](const std::vector<uint8_t>& bytes,
+                                   std::vector<core::ShellMenuEntry>& dst,
+                                   core::ShellMenuTimings& rt) -> bool {
+            payload.clear();
+            const uint32_t pipe0 = now_us();
+            if (!write_message(in_write, bytes) ||
+                !read_message(out_read, payload, kEnumerateTimeoutMs, process)) {
+                terminate_locked();
+                return false;
+            }
+            timings.pipe_us += elapsed_us(pipe0);
+            bool ok = false;
+            const uint32_t dec0 = now_us();
+            if (!core::decode_shell_menu_entries(payload.data(), payload.size(), ok, dst, &rt) || !ok) {
+                dst.clear();
+                timings.decode_us += elapsed_us(dec0);
+                terminate_locked();
+                return false;
+            }
+            timings.decode_us += elapsed_us(dec0);
+            return true;
+        };
+        if (cold) {
+            // First request in a fresh helper process can miss shell handlers that only register
+            // themselves once the shell's handler cache warms up. Prime the same helper once.
+            // For the icon-less modern prefetch path the first pass already carries every curated
+            // entry (missing late third-party handlers are hidden behind Show more options), so
+            // it is used directly instead of paying a second QueryContextMenu round-trip.
+            core::ShellMenuTimings warm_t;
+            std::vector<core::ShellMenuEntry> warmup;
+            const bool warm_ok =
+                request_entries(warm_request.empty() ? request : warm_request, warmup, warm_t);
+            if (!warm_ok)
+                return false;
+            if (!include_icons) {
+                out = std::move(warmup);
+                timings.owner_us = warm_t.owner_us;
+                timings.query_us = warm_t.query_us;
+                timings.walk_us = warm_t.walk_us;
+                timings.icon_us = warm_t.icon_us;
+                timings.host_total_us = warm_t.host_total_us;
+                return true;
+            }
+        }
+        core::ShellMenuTimings resp;
+        if (!request_entries(request, out, resp)) {
+            out.clear();
+            return false;
+        }
+        timings.owner_us = resp.owner_us;
+        timings.query_us = resp.query_us;
+        timings.walk_us = resp.walk_us;
+        timings.icon_us = resp.icon_us;
+        timings.host_total_us = resp.host_total_us;
+        return true;
+    }
+
+    void prefetch_loop()
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        while (!prefetch_stop) {
+            prefetch_cv.wait(lk, [&] { return prefetch_stop || pending.pending; });
+            if (prefetch_stop)
+                break;
+            // Debounce: coalesce rapid hover/navigation/selection changes into the latest request.
+            while (!prefetch_stop && pending.pending) {
+                const uint64_t gen = pending.gen;
+                const auto delay = std::chrono::milliseconds(
+                    std::max<uint32_t>(0, pending.delay_ms));
+                const bool notified = prefetch_cv.wait_for(lk, delay) != std::cv_status::timeout;
+                if (!notified)
+                    break;
+                if (!pending.pending || pending.gen != gen)
+                    continue;
+            }
+            if (prefetch_stop)
+                break;
+            if (!pending.pending || menu_active)
+                continue;
+            PrefetchRequest req = pending;
+            pending.pending = false;
+            const uint64_t gen = req.gen;
+            const uint32_t clip = GetClipboardSequenceNumber();
+            const uint64_t stamp = fs_stamp(req.paths, req.folder);
+            if (find_cache_locked(req.paths, req.folder, req.include_icons, clip, req.extra_state,
+                                  stamp) != cache.end())
+                continue;
+            const uint32_t slot = allocate_session_locked();
+            prefetch_running = true;
+            lk.unlock();
+            core::ShellMenuTimings timings;
+            std::vector<core::ShellMenuEntry> entries;
+            const bool ok = enumerate_uncached(req.owner, req.paths, req.folder, req.include_icons,
+                                               slot, entries, timings);
+            bool has_item = false;
+            for (const auto& e : entries) {
+                if (!e.separator) {
+                    has_item = true;
+                    break;
+                }
+            }
+            lk.lock();
+            prefetch_running = false;
+            if (ok && has_item && !prefetch_stop && !menu_active && pending.gen == gen) {
+                join_cache_locked(req.paths, req.folder, req.include_icons, clip,
+                                  req.extra_state, stamp, slot, std::move(entries), timings);
+            }
+        }
+    }
+
+    void join_cache_locked(const std::vector<std::wstring>& paths, const std::wstring& folder,
+                           bool include_icons, uint32_t clip, uint64_t extra, uint64_t stamp,
+                           uint32_t slot, std::vector<core::ShellMenuEntry> entries,
+                           const core::ShellMenuTimings& timings)
+    {
+        for (auto it = cache.begin(); it != cache.end();) {
+            if (same_paths(it->paths, paths) && core::iequals(it->folder, folder) &&
+                it->include_icons == include_icons) {
+                it = cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        CacheEntry e;
+        e.paths = paths;
+        e.folder = folder;
+        e.include_icons = include_icons;
+        e.session = slot;
+        e.clip = clip;
+        e.extra_state = extra;
+        e.stamp = stamp;
+        e.time = GetTickCount64();
+        e.entries = std::move(entries);
+        e.host_timings = timings;
+        cache.push_front(std::move(e));
+        while (cache.size() > kMaxCacheKeys)
+            cache.pop_back();
+    }
+
     void start_reaper_locked()
     {
         if (reaper.joinable())
             return;
         reaper = std::thread([this]() {
+            std::unique_lock<std::mutex> lk(mu);
             while (!stop_reaper.load()) {
-                Sleep(100);
-                if (stop_reaper.load())
-                    break;
-                std::lock_guard<std::mutex> lk(mu);
-                if (idle_deadline != 0 && GetTickCount64() >= idle_deadline) {
+                if (idle_deadline == 0) {
+                    reaper_cv.wait(lk, [&] {
+                        return stop_reaper.load() || idle_deadline != 0;
+                    });
+                    continue;
+                }
+                const ULONGLONG now = GetTickCount64();
+                if (now >= idle_deadline) {
                     terminate_locked();
                     idle_deadline = 0;
+                    continue;
                 }
+                reaper_cv.wait_for(lk, std::chrono::milliseconds(idle_deadline - now));
             }
         });
     }
 
-    // Menu closed/cancelled: keep the helper (and the shell extensions it already loaded) warm
-    // for a short idle window so the next right-click does not cold-start every extension again;
-    // the reaper kills it after kIdleKeepAliveMs so memory is not retained long-term.
     void mark_idle()
     {
         std::lock_guard<std::mutex> lk(mu);
+        menu_active = false;
         if (!alive_locked())
             return;
         idle_deadline = GetTickCount64() + kIdleKeepAliveMs;
         start_reaper_locked();
+        reaper_cv.notify_all();
     }
 
     void terminate()
@@ -726,57 +1110,170 @@ void ShellMenuHostClient::release()
         impl_->mark_idle();
 }
 
+void ShellMenuHostClient::prefetch(uint64_t owner_hwnd, const std::vector<std::wstring>& paths,
+                                   const std::wstring& folder_path, uint32_t debounce_ms,
+                                   bool include_icons, uint64_t extra_state)
+{
+    if (!impl_)
+        impl_ = std::make_unique<Impl>();
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->pending.pending = true;
+    impl_->pending.gen++;
+    impl_->pending.owner = owner_hwnd;
+    impl_->pending.paths = paths;
+    impl_->pending.folder = folder_path;
+    impl_->pending.delay_ms = debounce_ms;
+    impl_->pending.include_icons = include_icons;
+    impl_->pending.extra_state = extra_state;
+    impl_->pending.clip = GetClipboardSequenceNumber();
+    if (!impl_->prefetch_thread.joinable())
+        impl_->prefetch_thread = std::thread([this]() { impl_->prefetch_loop(); });
+    impl_->prefetch_cv.notify_all();
+}
+
+void ShellMenuHostClient::cancel_pending_prefetch()
+{
+    if (!impl_)
+        return;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->pending.pending = false;
+    impl_->pending.gen++;
+    impl_->prefetch_cv.notify_all();
+}
+
+void ShellMenuHostClient::cancel_prefetch()
+{
+    if (!impl_)
+        return;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->pending.pending = false;
+    impl_->pending.gen++;
+    impl_->cache.clear();
+    impl_->prefetch_cv.notify_all();
+}
+
+bool ShellMenuHostClient::prefetch_ready() const
+{
+    if (!impl_)
+        return false;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return !impl_->pending.pending && !impl_->prefetch_running && !impl_->cache.empty();
+}
+
+bool ShellMenuHostClient::has_live_helper() const
+{
+    if (!impl_)
+        return false;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->alive_locked();
+}
+
+bool ShellMenuHostClient::is_prefetch_busy() const
+{
+    if (!impl_)
+        return false;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->prefetch_running;
+}
+
+bool ShellMenuHostClient::last_enumerate_from_cache() const
+{
+    if (!impl_)
+        return false;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->last_from_cache;
+}
+
+core::ShellMenuTimings ShellMenuHostClient::last_timings() const
+{
+    if (!impl_)
+        return core::ShellMenuTimings{};
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->last_timings;
+}
+
+bool ShellMenuHostClient::try_cached(uint64_t owner_hwnd, const std::vector<std::wstring>& paths,
+                                     const std::wstring& folder_path, bool include_icons,
+                                     uint64_t extra_state, std::vector<core::ShellMenuEntry>& out,
+                                     core::ShellMenuTimings* timings)
+{
+    (void)owner_hwnd;
+    out.clear();
+    if (!impl_)
+        return false;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->alive_locked())
+        return false;
+    const uint32_t clip = GetClipboardSequenceNumber();
+    const uint64_t stamp = fs_stamp(paths, folder_path);
+    auto it = impl_->find_cache_locked(paths, folder_path, include_icons, clip, extra_state, stamp);
+    if (it == impl_->cache.end())
+        return false;
+    impl_->menu_active = true;
+    impl_->pending.pending = false;
+    impl_->pending.gen++;
+    impl_->prefetch_cv.notify_all();
+    impl_->active_session = it->session;
+    impl_->last_from_cache = true;
+    impl_->idle_deadline = 0;
+    out = it->entries;
+    impl_->last_timings = it->host_timings;
+    impl_->last_timings.total_us = 0;
+    if (timings)
+        *timings = impl_->last_timings;
+    return true;
+}
+
 bool ShellMenuHostClient::enumerate(uint64_t owner_hwnd, const std::vector<std::wstring>& paths,
                                     const std::wstring& folder_path,
-                                    std::vector<core::ShellMenuEntry>& out)
+                                    std::vector<core::ShellMenuEntry>& out, bool include_icons,
+                                    uint64_t extra_state)
 {
     out.clear();
     if (!impl_)
         impl_ = std::make_unique<Impl>();
-    core::ShellMenuRequest req;
-    req.type = core::ShellMenuRequestType::Enumerate;
-    req.owner_hwnd = owner_hwnd;
-    req.paths = paths;
-    req.folder_path = folder_path;
-    const std::vector<uint8_t> request = core::encode_shell_menu_request(req);
-    std::vector<uint8_t> payload;
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->idle_deadline = 0;
-    bool cold = !impl_->alive_locked();
-    if (cold) {
-        impl_->terminate_locked();
-        if (!impl_->spawn_locked())
-            return false;
+    const uint32_t total0 = now_us();
+    bool hit = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->menu_active = true;
+        impl_->pending.pending = false;
+        impl_->pending.gen++;
+        impl_->prefetch_cv.notify_all();
+        const uint32_t clip = GetClipboardSequenceNumber();
+        const uint64_t stamp = fs_stamp(paths, folder_path);
+        auto it = impl_->find_cache_locked(paths, folder_path, include_icons, clip, extra_state,
+                                           stamp);
+        if (it != impl_->cache.end() && impl_->alive_locked()) {
+            impl_->active_session = it->session;
+            impl_->last_from_cache = true;
+            impl_->idle_deadline = 0;
+            out = it->entries;
+            impl_->last_timings = it->host_timings;
+            impl_->last_timings.total_us = elapsed_us(total0);
+            hit = true;
+        }
     }
-    auto request_entries = [&](std::vector<core::ShellMenuEntry>& dst) -> bool {
-        payload.clear();
-        if (!write_message(impl_->in_write, request) ||
-            !read_message(impl_->out_read, payload, kEnumerateTimeoutMs, impl_->process)) {
-            impl_->terminate_locked();
-            return false;
-        }
-        bool ok = false;
-        if (!core::decode_shell_menu_entries(payload.data(), payload.size(), ok, dst) || !ok) {
-            dst.clear();
-            impl_->terminate_locked();
-            return false;
-        }
+    if (hit)
         return true;
-    };
-    if (cold) {
-        // First request in a fresh helper process can miss shell handlers that only register
-        // themselves once the shell's handler cache warms up (observed: "Edit with Clipchamp"
-        // appeared only on the second menu). Prime the same helper once with a discarded pass
-        // so the menu shown on the very first right-click matches every warm one.
-        std::vector<core::ShellMenuEntry> warmup;
-        if (!request_entries(warmup))
-            return false;
+    uint32_t slot = 0;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        slot = impl_->allocate_session_locked();
+        impl_->last_from_cache = false;
     }
-    if (!request_entries(out)) {
+    core::ShellMenuTimings t;
+    const bool ok = impl_->enumerate_uncached(owner_hwnd, paths, folder_path, include_icons, slot,
+                                              out, t);
+    t.total_us = elapsed_us(total0);
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->active_session = slot;
+    impl_->last_timings = t;
+    if (!ok) {
+        impl_->cache.clear();
         out.clear();
-        return false;
     }
-    return true;
+    return ok;
 }
 
 bool ShellMenuHostClient::enumerate_submenu(const std::vector<uint32_t>& path,
@@ -785,28 +1282,44 @@ bool ShellMenuHostClient::enumerate_submenu(const std::vector<uint32_t>& path,
     out.clear();
     if (!impl_ || path.empty())
         return false;
+    const uint32_t total0 = now_us();
     core::ShellMenuRequest req;
     req.type = core::ShellMenuRequestType::EnumerateSubmenu;
+    req.session = impl_->active_session;
+    req.include_icons = true;
     req.submenu_path = path;
     const std::vector<uint8_t> request = core::encode_shell_menu_request(req);
     std::vector<uint8_t> payload;
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    if (!impl_->alive_locked())
-        return false;
-    if (!write_message(impl_->in_write, request) ||
-        !read_message(impl_->out_read, payload, kSubmenuTimeoutMs, impl_->process)) {
-        impl_->terminate_locked();
-        return false;
+    core::ShellMenuTimings resp;
+    uint32_t pipe_us = 0, decode_us = 0;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        if (!impl_->alive_locked())
+            return false;
+        const uint32_t pipe0 = now_us();
+        if (!write_message(impl_->in_write, request) ||
+            !read_message(impl_->out_read, payload, kSubmenuTimeoutMs, impl_->process)) {
+            impl_->terminate_locked();
+            return false;
+        }
+        pipe_us = elapsed_us(pipe0);
+        bool ok = false;
+        const uint32_t dec0 = now_us();
+        if (!core::decode_shell_menu_entries(payload.data(), payload.size(), ok, out, &resp)) {
+            out.clear();
+            impl_->terminate_locked();
+            return false;
+        }
+        decode_us = elapsed_us(dec0);
+        if (!ok)
+            out.clear();
+        impl_->last_timings.submenu_host_us = resp.submenu_host_us;
+        impl_->last_timings.submenu_total_us = elapsed_us(total0);
+        impl_->last_timings.pipe_us = pipe_us;
+        impl_->last_timings.decode_us = decode_us;
+        impl_->last_timings.total_us = elapsed_us(total0);
+        return ok;
     }
-    bool ok = false;
-    if (!core::decode_shell_menu_entries(payload.data(), payload.size(), ok, out)) {
-        out.clear();
-        impl_->terminate_locked();
-        return false;
-    }
-    if (!ok)
-        out.clear();
-    return ok;
 }
 
 bool ShellMenuHostClient::invoke(uint32_t command_id)
@@ -815,6 +1328,7 @@ bool ShellMenuHostClient::invoke(uint32_t command_id)
         return false;
     core::ShellMenuRequest req;
     req.type = core::ShellMenuRequestType::Invoke;
+    req.session = impl_->active_session;
     req.command_id = command_id;
     const std::vector<uint8_t> request = core::encode_shell_menu_request(req);
     std::vector<uint8_t> payload;
@@ -826,8 +1340,19 @@ bool ShellMenuHostClient::invoke(uint32_t command_id)
         if (!core::decode_shell_menu_invoke_reply(payload.data(), payload.size(), ok))
             ok = false;
     }
-    // The helper exits right after replying; terminate/reap it (or kill a lingering handler).
-    impl_->terminate_locked();
+    // The helper session is single-use after Invoke; drop its cache entry and keep the process
+    // alive when other cached sessions exist, otherwise terminate/reap cleanly.
+    for (auto it = impl_->cache.begin(); it != impl_->cache.end();) {
+        if (it->session == req.session)
+            it = impl_->cache.erase(it);
+        else
+            ++it;
+    }
+    impl_->menu_active = false;
+    if (impl_->cache.empty())
+        impl_->terminate_locked();
+    else
+        impl_->idle_deadline = 0;
     return ok;
 }
 

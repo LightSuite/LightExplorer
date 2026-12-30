@@ -31,6 +31,8 @@ core::IconImage scale_square(const core::IconImage& src, int px);
 // system image list, no per-file disk access).
 bool shell_icon_from_path(const std::wstring& path, int px, bool link_overlay, core::IconImage& out);
 bool shell_icon_from_extension(const std::wstring& name, int px, core::IconImage& out);
+// Stock Windows 11 folder icon (SHGFI_USEFILEATTRIBUTES directory) from the system image list.
+bool shell_folder_icon(int px, core::IconImage& out);
 // Returns real thumbnails for images/videos/documents and content previews for folders
 // (SIIGBF_THUMBNAILONLY); fails when the shell has no thumbnail for the item.
 // `cancel` is checked after acquiring the serialized shell slot so queued stale requests bail
