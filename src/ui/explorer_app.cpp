@@ -81,7 +81,12 @@ void ExplorerApp::initialize(bool fresh_window)
     window_maximized_ = s.maximized;
     theme_mode_ = s.theme_mode;
     theme_ = load_theme(theme_mode_);
+    nav_font_size_ = std::clamp(s.nav_font_size, 12, 14);
+    main_font_size_ = std::clamp(s.main_font_size, 12, 15);
+    menu_font_size_ = std::clamp(s.menu_font_size, 13, 15);
+    chrome_font_size_ = std::clamp(s.chrome_font_size, 12, 15);
     fonts_ = make_fonts(dpi_);
+    apply_font_sizes();
     show_hidden_ = s.show_hidden;
     show_extensions_ = s.show_extensions;
     hide_os_files_ = s.hide_os_files;
@@ -198,6 +203,7 @@ void ExplorerApp::set_dpi(int dpi)
         return;
     dpi_ = dpi;
     fonts_ = make_fonts(dpi_);
+    apply_font_sizes();
     cancel_pending_thumbs();
     clear_thumb_cache();
     thumb_pending_.clear();
@@ -359,6 +365,10 @@ core::Settings ExplorerApp::current_settings() const
     s.preview_pane = preview_pane_;
     s.show_in_taskbar = show_in_taskbar_;
     s.restore_tabs_on_startup = restore_tabs_on_startup_;
+    s.nav_font_size = nav_font_size_;
+    s.main_font_size = main_font_size_;
+    s.menu_font_size = menu_font_size_;
+    s.chrome_font_size = chrome_font_size_;
     s.nav_pane_width = nav_width_;
     s.pane_width = pane_width_;
     s.preview_pane_width = preview_width_;
@@ -1263,17 +1273,19 @@ void ExplorerApp::trim_preview_cache()
 void ExplorerApp::schedule_preview_settle(const core::FileEntry& entry, int max_w, int max_h)
 {
     const std::wstring key = core::preview_cache_key(entry.path, entry.mtime, entry.size);
-    // Cancel any superseded in-flight vector render; keep showing the cached lower-res image.
-    auto pit = preview_pending_.find(key);
-    if (pit != preview_pending_.end()) {
-        auto tit = preview_tokens_.find(key);
-        if (tit != preview_tokens_.end() && tit->second)
-            platform_.cancel_preview(tit->second);
-        preview_tokens_.erase(key);
-        preview_pending_.erase(pit);
-    }
+    // A render for this exact source/target is already in flight: keep it instead of
+    // cancelling/restarting it from every repaint that still sees the lower-res cache.
+    if (preview_pending_.find(key) != preview_pending_.end())
+        return;
     if (preview_settle_key_ == key && preview_settle_w_ == max_w && preview_settle_h_ == max_h)
         return;  // same target already debouncing; keep original deadline
+    // Cancel any superseded in-flight vector render for this key; keep showing the cached image.
+    auto tit = preview_tokens_.find(key);
+    if (tit != preview_tokens_.end()) {
+        if (tit->second)
+            platform_.cancel_preview(tit->second);
+        preview_tokens_.erase(tit);
+    }
     preview_settle_key_ = key;
     preview_settle_path_ = entry.path;
     preview_settle_mtime_ = entry.mtime;
@@ -2965,11 +2977,24 @@ void ExplorerApp::release_shell_context()
 
 void ExplorerApp::prewarm_shell_context()
 {
+    user_interacted_ = true;
     schedule_shell_context_prefetch(true);
+}
+
+void ExplorerApp::suspend_shell_context()
+{
+    if (shell_menu_active_ || !menus_.empty())
+        return;
+    release_shell_context();
+    platform_.suspend_shell_context_menu();
 }
 
 void ExplorerApp::schedule_shell_context_prefetch(bool force)
 {
+    // Lazy pre-warm: never spawn the shell-menu helper on launch/settled paint alone; wait for
+    // a real pointer/keyboard interaction so an idle window keeps zero helper RAM.
+    if (!user_interacted_)
+        return;
     if (tabs_.empty() || picker_mode_ != 0 || !menus_.empty() || settings_active_ ||
         folder_options_active_ || columns_dialog_active_ || rename_active_ || path_edit_active_)
         return;
@@ -6022,6 +6047,12 @@ ExplorerApp::AccessibleItem ExplorerApp::accessible_item() const
             out.checkable = true;
             out.checked = idx == 0 ? restore_tabs_on_startup_
                                    : (idx == 1 ? desktop_shortcut_ : start_menu_shortcut_);
+        } else if (settings_focus_ >= 6 && settings_focus_ <= 9) {
+            static const wchar_t* const kFontNames[4] = {
+                L"Sidebar text size", L"Main text size", L"Menu text size", L"Top bar text size"
+            };
+            out.name = kFontNames[settings_focus_ - 6];
+            out.enabled = true;
         } else {
             switch (update_state_) {
             case UpdateUiState::Checking: out.name = L"Checking..."; break;
@@ -6342,6 +6373,48 @@ bool ExplorerApp::settings_toggle_enabled(int index) const
     return false;
 }
 
+void ExplorerApp::apply_font_sizes()
+{
+    const wchar_t* face = L"Segoe UI Variable Text";
+    const int nav = std::clamp(nav_font_size_, 12, 14);
+    const int main = std::clamp(main_font_size_, 12, 15);
+    const int menu = std::clamp(menu_font_size_, 13, 15);
+    const int chrome = std::clamp(chrome_font_size_, 12, 15);
+    fonts_.nav = make_ui_font(nav, 400, face, dpi_);
+    // Main content: item names and their secondary/type metadata share one scale.
+    fonts_.item = make_ui_font(main, 400, face, dpi_);
+    fonts_.drive_title = make_ui_font(main, 400, face, dpi_);
+    fonts_.sub = make_ui_font(std::clamp(main - 1, 11, 14), 400, face, dpi_);
+    // Right-click menus: modern/Win11 style = base, classic = one px smaller (Segoe UI).
+    fonts_.menu_flyout = make_ui_font(menu, 400, face, dpi_);
+    fonts_.menu = make_ui_font(std::clamp(menu - 1, 12, 14), 400, face, dpi_);
+    fonts_.menu_classic = make_ui_font(std::clamp(menu - 1, 12, 14), 400, L"Segoe UI", dpi_);
+    // Top chrome: tabs one px under the base, address/search one px over, command bar = base.
+    fonts_.cmd = make_ui_font(chrome, 400, face, dpi_);
+    fonts_.breadcrumb = make_ui_font(std::clamp(chrome + 1, 13, 16), 400, face, dpi_);
+    const int tab_px = std::clamp(chrome - 1, 11, 14);
+    fonts_.tab = make_ui_font(tab_px, 600, face, dpi_);
+    fonts_.tab_inactive = make_ui_font(tab_px, 400, face, dpi_);
+}
+
+void ExplorerApp::settings_cycle_font(int which)
+{
+    int* value = nullptr;
+    int lo = 12, hi = 15;
+    switch (which) {
+    case 0: value = &nav_font_size_; lo = 12; hi = 14; break;
+    case 1: value = &main_font_size_; lo = 12; hi = 15; break;
+    case 2: value = &menu_font_size_; lo = 13; hi = 15; break;
+    case 3: value = &chrome_font_size_; lo = 12; hi = 15; break;
+    default: return;
+    }
+    *value = *value >= hi ? lo : *value + 1;
+    apply_font_sizes();
+    platform_.save_settings(current_settings());
+    relayout();
+    invalidate();
+}
+
 void ExplorerApp::settings_open_link()
 {
     if (platform_.is_dev())
@@ -6546,6 +6619,10 @@ std::vector<int> ExplorerApp::settings_focus_order() const
         order.push_back(4);
     if (settings_toggle_enabled(2))
         order.push_back(5);
+    order.push_back(6);
+    order.push_back(7);
+    order.push_back(8);
+    order.push_back(9);
     return order;
 }
 
@@ -6594,6 +6671,10 @@ void ExplorerApp::settings_activate_focus()
     }
     if (settings_focus_ >= 3 && settings_focus_ <= 5) {
         settings_toggle_action(settings_focus_ - 3);
+        return;
+    }
+    if (settings_focus_ >= 6 && settings_focus_ <= 9) {
+        settings_cycle_font(settings_focus_ - 6);
         return;
     }
     settings_update_action();
@@ -6645,7 +6726,8 @@ void ExplorerApp::lightlink_tick()
         serialized += '\n';
     }
     const bool dirty = !lightlink_ever_published_ || serialized != lightlink_last_state_;
-    const bool heartbeat = lightlink_tick_ - lightlink_last_publish_tick_ >= 2;
+    // Hidden/minimized window: keep polling show_window commands but stop heartbeat writes.
+    const bool heartbeat = visible && lightlink_tick_ - lightlink_last_publish_tick_ >= 2;
     if (!dirty && !heartbeat)
         return;
     if (platform_.lightlink_publish_state(fields)) {

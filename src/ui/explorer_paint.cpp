@@ -2820,6 +2820,42 @@ void ExplorerApp::paint_settings(Canvas& c)
         }
     }
 
+    // Text size card: 2x2 grid of font size cycling buttons with a section gap above it.
+    const RECT fcard = layout_.settings_fonts_card;
+    if (!rect_empty(fcard)) {
+        c.boxed(fcard.left, fcard.top, fcard.right, fcard.bottom, S(kSettingsCardRadius),
+                theme_.card, theme_.card_border);
+        c.text(fonts_.app_subtitle, L"Text size",
+               RECT{ fcard.left + card_pad, fcard.top + card_pad,
+                     fcard.right - card_pad, fcard.top + card_pad + S(kAppSubtitleLine) },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.menu_text);
+        static const wchar_t* const kFontRows[4] = {
+            L"Sidebar", L"Main content", L"Menus", L"Top bar"
+        };
+        const int font_px[4] = { nav_font_size_, main_font_size_, menu_font_size_, chrome_font_size_ };
+        for (int i = 0; i < 4; ++i) {
+            const RECT frow = layout_.settings_font_rows[i];
+            const RECT fbtn = layout_.settings_font_buttons[i];
+            if (rect_empty(frow) || rect_empty(fbtn))
+                continue;
+            c.text(fonts_.app_body, kFontRows[i],
+                   RECT{ frow.left + S(4), frow.top, fbtn.left - S(8), frow.bottom },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                   theme_.menu_text);
+            const std::wstring flabel = std::to_wstring(font_px[i]) + L" px";
+            const bool hot = hover_.kind == Hit::Kind::SettingsFontSize && hover_.index == i;
+            const bool pressed = hot && (GetKeyState(VK_LBUTTON) & 0x8000) != 0;
+            const COLORREF fill = pressed ? blend_color(theme_.control, theme_.text, 0.12)
+                                          : (hot ? theme_.cmd_hover : theme_.control);
+            c.boxed(fbtn.left, fbtn.top, fbtn.right, fbtn.bottom, S(4), fill, theme_.control_border);
+            c.text(fonts_.app_body_strong, flabel, fbtn,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                   theme_.menu_text);
+            if (settings_focus_ == 6 + i && settings_focus_visible_)
+                focus_ring(fbtn);
+        }
+    }
+
     // Updates card (height already computed from content in layout_settings).
     const RECT card = layout_.settings_card;
     if (rect_empty(card))

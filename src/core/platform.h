@@ -309,6 +309,9 @@ public:
     // Releases the live shell IContextMenu session and unloads unused in-proc shell extensions
     // as soon as the popup closes/cancels or the folder/application goes away.
     virtual void release_shell_context_menu() = 0;
+    // Immediately drops warm shell-menu helper processes (e.g. window minimized/hidden) so
+    // third-party shell extensions do not sit in RAM while the user is not using the app.
+    virtual void suspend_shell_context_menu() { release_shell_context_menu(); }
     // Opens a file in Notepad (context menu "Edit in Notepad" / "Open with > Notepad").
     virtual void open_in_notepad(const std::wstring& path) = 0;
     // Opens an https URL in the default browser (GitHub project link in Settings). DEV-blocked.

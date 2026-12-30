@@ -26,12 +26,12 @@ struct Fonts {
     // Reference roles.
     UiFont tab;          // 12 semibold: tab titles
     UiFont tab_inactive; // 12 regular: inactive tab titles
-    UiFont nav;          // 12 regular: navigation pane rows
+    UiFont nav;          // 13 regular default: navigation pane rows (user size 12..14)
     UiFont breadcrumb;   // 14 regular: address bar segments / edit text
     UiFont cmd;          // 13 regular: command bar labels, drive titles, grid names, menu items
     UiFont item;         // 13 regular: grid/tile item names, drive titles
     UiFont menu;         // 13 regular: classic context / column header menu items
-    UiFont menu_classic; // 12 regular Segoe UI: Windows classic shell context menu (Win11)
+    UiFont menu_classic; // 13 regular Segoe UI: Windows classic shell context menu (Win11)
     UiFont menu_flyout;  // 14 regular: command-bar flyout items (View/Sort/New/More)
     UiFont group;        // 15 regular Display: group headers ("Devices and drives")
     UiFont drive_title;  // 13 regular
@@ -60,12 +60,12 @@ inline Fonts make_fonts(int dpi)
     f.app_title = make_ui_font(28, 600, display_face, dpi);
     f.tab = make_ui_font(12, 600, text_face, dpi);
     f.tab_inactive = make_ui_font(12, 400, text_face, dpi);
-    f.nav = make_ui_font(12, 400, text_face, dpi);
+    f.nav = make_ui_font(13, 400, text_face, dpi);
     f.breadcrumb = make_ui_font(14, 400, text_face, dpi);
     f.cmd = make_ui_font(13, 400, text_face, dpi);
     f.item = make_ui_font(13, 400, text_face, dpi);
     f.menu = make_ui_font(13, 400, text_face, dpi);
-    f.menu_classic = make_ui_font(12, 400, L"Segoe UI", dpi);
+    f.menu_classic = make_ui_font(13, 400, L"Segoe UI", dpi);
     f.menu_flyout = make_ui_font(14, 400, text_face, dpi);
     f.group = make_ui_font(15, 400, display_face, dpi);
     f.drive_title = make_ui_font(13, 400, text_face, dpi);

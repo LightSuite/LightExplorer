@@ -2139,12 +2139,12 @@ bool Win32Platform::get_clipboard_files(std::vector<std::wstring>& paths, bool& 
     paths.clear();
     cut = false;
     bool opened = false;
-    for (int attempt = 0; attempt < 8; ++attempt) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
         if (OpenClipboard(nullptr)) {
             opened = true;
             break;
         }
-        Sleep(8);
+        Sleep(2);
     }
     if (!opened)
         return false;
@@ -2197,12 +2197,12 @@ bool Win32Platform::get_clipboard_text(std::wstring& text)
 {
     text.clear();
     bool opened = false;
-    for (int attempt = 0; attempt < 8; ++attempt) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
         if (OpenClipboard(nullptr)) {
             opened = true;
             break;
         }
-        Sleep(8);
+        Sleep(2);
     }
     if (!opened)
         return false;
@@ -2699,6 +2699,21 @@ void Win32Platform::release_shell_menu()
 void Win32Platform::release_shell_context_menu()
 {
     release_shell_menu();
+}
+
+void Win32Platform::suspend_shell_context_menu()
+{
+    // Minimized/hidden: terminate warm helpers instead of keeping third-party shell extensions
+    // loaded for the idle keep-alive window.
+    active_shell_client_ = nullptr;
+    if (shell_prefetch_host_) {
+        shell_prefetch_host_->cancel_prefetch();
+        shell_prefetch_host_.reset();
+    }
+    if (shell_menu_host_) {
+        shell_menu_host_->cancel_prefetch();
+        shell_menu_host_.reset();
+    }
 }
 
 Win32Platform::~Win32Platform()

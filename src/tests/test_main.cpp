@@ -462,6 +462,18 @@ void test_names_selection_settings()
     check(!parsed.show_nav_pane && parsed.compact_view && parsed.item_check_boxes &&
               parsed.context_menu_modern, "settings.show_menu_flags");
     check(parsed.nav_pane_width == 260 && parsed.pane_width == 340 && parsed.theme_mode == 2, "settings.metrics");
+    check(parsed.nav_font_size == 13 && core::Settings{}.nav_font_size == 13 &&
+              core::settings_parse(L"nav_font_size=99\n").nav_font_size == 14 &&
+              core::settings_parse(L"nav_font_size=1\n").nav_font_size == 12 &&
+              core::Settings{}.main_font_size == 13 && core::Settings{}.menu_font_size == 14 &&
+              core::Settings{}.chrome_font_size == 13 &&
+              core::settings_parse(L"main_font_size=99\nmenu_font_size=1\nchrome_font_size=99\n")
+                      .main_font_size == 15 &&
+              core::settings_parse(L"main_font_size=99\nmenu_font_size=1\nchrome_font_size=99\n")
+                      .menu_font_size == 13 &&
+              core::settings_parse(L"main_font_size=99\nmenu_font_size=1\nchrome_font_size=99\n")
+                      .chrome_font_size == 15,
+          "settings.font_sizes");
     check(core::settings_serialize(s).find(L"nav_pane_width=260") != std::wstring::npos, "settings.nav_key");
     check(!parsed.restore_tabs_on_startup &&
               core::settings_serialize(s).find(L"restore_tabs_on_startup=0") != std::wstring::npos &&

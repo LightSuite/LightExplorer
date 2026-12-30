@@ -3378,8 +3378,8 @@ void flow_context(FlowReport& r)
                     menu_item_by_label(m, L"Undo Delete") == nullptr &&
                     m.items[0].submenu == MenuKind::View && m.items[1].submenu == MenuKind::Sort &&
                     m.items[2].submenu == MenuKind::GroupSub &&
-                    (m.rect.right - m.rect.left) == 278 && (m.rect.bottom - m.rect.top) == 197 &&
-                    (m.items[0].rect.bottom - m.items[0].rect.top) == 24 &&
+                    (m.rect.right - m.rect.left) == 294 && (m.rect.bottom - m.rect.top) == 225 &&
+                    (m.items[0].rect.bottom - m.items[0].rect.top) == 28 &&
                     (m.items[4].rect.bottom - m.items[4].rect.top) == 7 &&
                     !m.anim_scale && m.anim_dy > 0 && app.menu_animating();
         }
@@ -3468,9 +3468,9 @@ void flow_context(FlowReport& r)
                               new_item->children.size() == 1 && new_item->children[0].label == L"Folder" &&
                               m.items[14].data == 45 &&
                               menu_item_by_label(m, L"Add a network location") == nullptr &&
-                              (m.rect.right - m.rect.left) == 278 &&
-                              (m.rect.bottom - m.rect.top) == 283 &&
-                              (m.items[0].rect.bottom - m.items[0].rect.top) == 24;
+                              (m.rect.right - m.rect.left) == 294 &&
+                              (m.rect.bottom - m.rect.top) == 323 &&
+                              (m.items[0].rect.bottom - m.items[0].rect.top) == 28;
             }
         }
         r.check("background_shell_order_and_geometry", shell_bg_ok);
@@ -3479,7 +3479,7 @@ void flow_context(FlowReport& r)
             click_menu_label(app, L"New");
             if (app.menus().size() == 2 && app.menus()[1].kind == MenuKind::ShellSub) {
                 const RECT sr = app.menus()[1].rect;
-                bg_sub = (sr.right - sr.left) == 278 && click_menu_label(app, L"Folder") &&
+                bg_sub = (sr.right - sr.left) == 294 && click_menu_label(app, L"Folder") &&
                          fake.shell_context_menu_invoked.size() == 1 &&
                          fake.shell_context_menu_invoked[0] == 44 && app.menus().empty();
             }
@@ -3538,7 +3538,7 @@ void flow_context(FlowReport& r)
                  m.items[3].submenu == MenuKind::OpenWithSub &&
                  m.items[8].submenu == MenuKind::SendToSub &&
                  menu_item_by_label(m, L"Show more options") == nullptr &&
-                 (m.rect.right - m.rect.left) == 278 && !m.anim_scale && m.anim_dy > 0;
+                 (m.rect.right - m.rect.left) == 294 && !m.anim_scale && m.anim_dy > 0;
         }
         r.check("file_context_win11_structure", ok);
         bool ow_ok = false, st_ok = false;
@@ -3657,7 +3657,7 @@ void flow_context(FlowReport& r)
                        it[2].children[1].label == L"Broken handler" && !it[2].children[1].enabled &&
                        it[3].label == L"Third-party Tool" && it[3].checked && it[3].data == 21 &&
                        menu_item_by_label(m, L"Show more options") == nullptr &&
-                       (m.rect.right - m.rect.left) >= 239 && (it[0].rect.bottom - it[0].rect.top) == 24;
+                       (m.rect.right - m.rect.left) == 294 && (it[0].rect.bottom - it[0].rect.top) == 28;
         }
         r.check("shell_menu_items_icons_submenu", shell_ok);
         bool sub_open = false;
@@ -3940,7 +3940,7 @@ void flow_context(FlowReport& r)
             const RECT r = app.menus()[0].rect;
             edge_ok = r.left >= 8 && r.top >= 8 && r.right <= 1200 - 8 && r.bottom <= 760 - 8 &&
                       r.right <= ex && r.bottom <= ey && r.left < ex && r.top < ey &&
-                      (r.right - r.left) == 278 && (r.bottom - r.top) == 197;
+                      (r.right - r.left) == 294 && (r.bottom - r.top) == 225;
         }
         r.check("context_flip_bottom_right", edge_ok);
 
@@ -4070,7 +4070,7 @@ void flow_context(FlowReport& r)
                                     menu_item_by_label(m.menus()[0], L"Show more options") != nullptr &&
                                     click_menu_label(m, L"Show more options") && m.menus().size() == 1 &&
                                     m.menus()[0].classic_style && !m.menus()[0].command_bar &&
-                                    (m.menus()[0].rect.right - m.menus()[0].rect.left) == 278;
+                                    (m.menus()[0].rect.right - m.menus()[0].rect.left) == 294;
         m.key_down(VK_ESCAPE, false, false, false);
         // Background menu stays modern-width with no command bar, ordered own items first,
         // Properties shortcut Alt+Enter, icons, and Show more options last.
@@ -4241,7 +4241,7 @@ void flow_context(FlowReport& r)
         click_item_by_name(m, L"Welcome.txt");
         click_item_by_name(m, L"Welcome.txt", false, false, true);
         const bool classic_again = m.menus().size() == 1 && !m.menus()[0].command_bar &&
-                                   (m.menus()[0].rect.right - m.menus()[0].rect.left) == 278;
+                                   (m.menus()[0].rect.right - m.menus()[0].rect.left) == 294;
         m.key_down(VK_ESCAPE, false, false, false);
         r.check("context_menu_modern_option", toggled_on && modern_ok && bar_copy_ok && classic_switch &&
                                                   bg_modern && toggled_off && classic_again);
@@ -4264,10 +4264,13 @@ void flow_context(FlowReport& r)
         pfake.enable_shell_prefetch_cache = true;
         pa.navigate(docs_dir);
         render_pixels(pa, 1200, 760, 96);
-        const bool bg_scheduled = pfake.shell_prefetch_requests >= 1 &&
+        // Lazy pre-warm: rendering an idle window must not spawn the shell helper yet.
+        const bool lazy_idle = pfake.shell_prefetch_requests == 0;
+        const RECT vp2 = pa.layout().content_viewport;
+        pa.mouse_move(vp2.left + 40, vp2.bottom - 30);
+        const bool bg_scheduled = lazy_idle && pfake.shell_prefetch_requests >= 1 &&
                                   pfake.last_shell_prefetch_paths.empty() &&
                                   pfake.last_shell_prefetch_folder == docs_dir;
-        const RECT vp2 = pa.layout().content_viewport;
         const int hits_before = pfake.shell_prefetch_hits;
         click(pa, vp2.left + 40, vp2.bottom - 30, false, false, true);
         const bool bg_hit = pfake.shell_prefetch_hits == hits_before + 1 && pa.menus().size() == 1 &&
@@ -5257,7 +5260,9 @@ void flow_settings(FlowReport& r)
     {
         const Layout& L = app2.layout();
         bool geom = L.settings_prefs_card.top >= L.settings_link.bottom &&
-                    L.settings_prefs_card.bottom <= L.settings_card.top &&
+                    L.settings_fonts_card.top >= L.settings_prefs_card.bottom + 8 &&
+                    L.settings_fonts_card.bottom <= L.settings_card.top &&
+                    L.settings_card.top >= L.settings_fonts_card.bottom + 8 &&
                     L.settings_prefs_card.right > L.settings_prefs_card.left &&
                     L.settings_link.bottom - L.settings_link.top == 32 &&
                     L.settings_link.right - L.settings_link.left >= 96 &&
@@ -5279,6 +5284,42 @@ void flow_settings(FlowReport& r)
         const bool restore_off = !app2.current_settings().restore_tabs_on_startup &&
                                  !fake2.settings.restore_tabs_on_startup;
         r.check("settings_toggles_actions", geom && desk_on && start_off && restore_off);
+        bool font_geom = L.settings_fonts_card.right > L.settings_fonts_card.left &&
+                         L.settings_fonts_card.bottom > L.settings_fonts_card.top;
+        for (int i = 0; i < 4; ++i) {
+            const RECT frow = app2.layout().settings_font_rows[i];
+            const RECT fbtn = app2.layout().settings_font_buttons[i];
+            const bool inside = frow.left >= L.settings_fonts_card.left + 12 &&
+                                frow.right <= L.settings_fonts_card.right - 12 &&
+                                frow.top >= L.settings_fonts_card.top &&
+                                frow.bottom <= L.settings_fonts_card.bottom &&
+                                fbtn.right == frow.right && fbtn.left < fbtn.right &&
+                                fbtn.top >= frow.top && fbtn.bottom <= frow.bottom;
+            font_geom = font_geom && inside;
+            if (i >= 2)
+                font_geom = font_geom && frow.top >= app2.layout().settings_font_rows[i - 2].bottom;
+        }
+        click_rect(app2, app2.layout().settings_font_buttons[0]);
+        const bool font_large = app2.nav_font_size() == 14 &&
+                                app2.current_settings().nav_font_size == 14;
+        click_rect(app2, app2.layout().settings_font_buttons[0]);
+        const bool font_small = app2.nav_font_size() == 12 &&
+                                app2.current_settings().nav_font_size == 12;
+        click_rect(app2, app2.layout().settings_font_buttons[0]);
+        const bool font_default = app2.nav_font_size() == 13 &&
+                                  app2.current_settings().nav_font_size == 13;
+        click_rect(app2, app2.layout().settings_font_buttons[1]);
+        const bool main_large = app2.main_font_size() == 14 &&
+                                app2.current_settings().main_font_size == 14;
+        click_rect(app2, app2.layout().settings_font_buttons[2]);
+        const bool menu_large = app2.menu_font_size() == 15 &&
+                                app2.current_settings().menu_font_size == 15;
+        click_rect(app2, app2.layout().settings_font_buttons[3]);
+        const bool chrome_large = app2.chrome_font_size() == 14 &&
+                                  app2.current_settings().chrome_font_size == 14;
+        r.check("settings_font_sizes",
+                font_geom && font_large && font_small && font_default && main_large &&
+                    menu_large && chrome_large);
     }
     click_rect(app2, app2.layout().settings_update);
     core::UpdateCheckResult err;

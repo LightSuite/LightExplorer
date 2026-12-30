@@ -99,8 +99,11 @@ struct ProviderState {
     IconCache path_cache;   // icon|path|mtime|px (async shell lookup)
     IconCache folder_cache; // stock Windows 11 folder icon per px (sync loading placeholder)
     std::set<std::wstring> pending;
-    std::set<std::wstring> failed;
+    // Failed lookups retry after a short TTL instead of sticking for the whole session or
+    // repeating a synchronous shell call on every paint frame.
+    std::unordered_map<std::wstring, ULONGLONG> failed_until;
 };
+constexpr ULONGLONG kIconFailureRetryMs = 15000;
 
 bool load_path_icon_worker(const std::wstring& path, int px, bool link_overlay, core::IconImage& out)
 {
@@ -145,13 +148,24 @@ public:
         const std::wstring key = L"folder|" + std::to_wstring(px);
         if (const core::IconImage* cached = state_->folder_cache.find(key))
             return cached;
+        const ULONGLONG now = GetTickCount64();
+        auto fit = state_->failed_until.find(key);
+        if (fit != state_->failed_until.end()) {
+            if (now < fit->second)
+                return nullptr;
+            state_->failed_until.erase(fit);
+        }
         const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         core::IconImage image;
         const bool ok = shell_image::shell_folder_icon(px, image);
         if (SUCCEEDED(com))
             CoUninitialize();
-        if (!ok || image.w != px || image.h != px || image.bgra.empty())
+        if (!ok || image.w != px || image.h != px || image.bgra.empty()) {
+            if (state_->failed_until.size() >= kFailedCap)
+                state_->failed_until.clear();
+            state_->failed_until[key] = now + kIconFailureRetryMs;
             return nullptr;
+        }
         return state_->folder_cache.insert(key, std::move(image));
     }
 
@@ -163,8 +177,14 @@ public:
         const std::wstring key = path_based ? core::path_icon_cache_key(entry.path, entry.mtime, px)
                                             : core::ext_icon_cache_key(entry.name, px);
         const bool cached = path_based ? state_->path_cache.contains(key) : state_->ext_cache.contains(key);
-        if (cached || state_->pending.count(key) || state_->failed.count(key))
+        if (cached || state_->pending.count(key))
             return false;
+        auto fit = state_->failed_until.find(key);
+        if (fit != state_->failed_until.end()) {
+            if (GetTickCount64() < fit->second)
+                return false;
+            state_->failed_until.erase(fit);
+        }
         state_->pending.insert(key);
         std::shared_ptr<ProviderState> state = state_;
         std::wstring path = entry.path;
@@ -187,9 +207,9 @@ public:
                     else
                         state->ext_cache.insert(key, std::move(image));
                 } else {
-                    if (state->failed.size() >= kFailedCap)
-                        state->failed.clear();
-                    state->failed.insert(key);
+                    if (state->failed_until.size() >= kFailedCap)
+                        state->failed_until.clear();
+                    state->failed_until[key] = GetTickCount64() + kIconFailureRetryMs;
                 }
                 if (done)
                     done();

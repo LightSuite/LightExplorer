@@ -1382,6 +1382,10 @@ void merge_shared_settings(Settings& incoming, const Settings& disk)
     incoming.show_in_taskbar = disk.show_in_taskbar;
     incoming.restore_tabs_on_startup = disk.restore_tabs_on_startup;
     incoming.nav_pane_width = disk.nav_pane_width;
+    incoming.nav_font_size = disk.nav_font_size;
+    incoming.main_font_size = disk.main_font_size;
+    incoming.menu_font_size = disk.menu_font_size;
+    incoming.chrome_font_size = disk.chrome_font_size;
     incoming.pane_width = disk.pane_width;
     incoming.preview_pane_width = disk.preview_pane_width;
     incoming.theme_mode = disk.theme_mode;
@@ -1425,6 +1429,10 @@ Settings merge_settings_on_save(const Settings& incoming, const Settings& disk,
     pick_bool(&Settings::show_in_taskbar);
     pick_bool(&Settings::restore_tabs_on_startup);
     pick_int(&Settings::nav_pane_width);
+    pick_int(&Settings::nav_font_size);
+    pick_int(&Settings::main_font_size);
+    pick_int(&Settings::menu_font_size);
+    pick_int(&Settings::chrome_font_size);
     pick_int(&Settings::pane_width);
     pick_int(&Settings::preview_pane_width);
     pick_int(&Settings::theme_mode);
@@ -1509,6 +1517,14 @@ void settings_clamp(Settings& s)
     if (s.group_field < 0 || s.group_field >= static_cast<int>(GroupField::Count)) s.group_field = 0;
     if (s.nav_pane_width < 160) s.nav_pane_width = 160;
     if (s.nav_pane_width > 420) s.nav_pane_width = 420;
+    if (s.nav_font_size < 12) s.nav_font_size = 12;
+    if (s.nav_font_size > 14) s.nav_font_size = 14;
+    if (s.main_font_size < 12) s.main_font_size = 12;
+    if (s.main_font_size > 15) s.main_font_size = 15;
+    if (s.menu_font_size < 13) s.menu_font_size = 13;
+    if (s.menu_font_size > 15) s.menu_font_size = 15;
+    if (s.chrome_font_size < 12) s.chrome_font_size = 12;
+    if (s.chrome_font_size > 15) s.chrome_font_size = 15;
     if (s.pane_width < 220) s.pane_width = 220;
     if (s.pane_width > 640) s.pane_width = 640;
     if (s.preview_pane_width < 220) s.preview_pane_width = 220;
@@ -1587,6 +1603,10 @@ std::wstring settings_serialize(const Settings& input)
     line(L"show_in_taskbar", std::to_wstring(b(s.show_in_taskbar)));
     line(L"restore_tabs_on_startup", std::to_wstring(b(s.restore_tabs_on_startup)));
     line(L"nav_pane_width", std::to_wstring(s.nav_pane_width));
+    line(L"nav_font_size", std::to_wstring(s.nav_font_size));
+    line(L"main_font_size", std::to_wstring(s.main_font_size));
+    line(L"menu_font_size", std::to_wstring(s.menu_font_size));
+    line(L"chrome_font_size", std::to_wstring(s.chrome_font_size));
     line(L"pane_width", std::to_wstring(s.pane_width));
     line(L"preview_pane_width", std::to_wstring(s.preview_pane_width));
     line(L"theme_mode", std::to_wstring(s.theme_mode));
@@ -1703,6 +1723,10 @@ Settings settings_parse(const std::wstring& text)
         else if (key == L"show_in_taskbar") s.show_in_taskbar = to_int(value, 1) != 0;
         else if (key == L"restore_tabs_on_startup") s.restore_tabs_on_startup = to_int(value, 1) != 0;
         else if (key == L"nav_pane_width") s.nav_pane_width = to_int(value, s.nav_pane_width);
+        else if (key == L"nav_font_size") s.nav_font_size = to_int(value, s.nav_font_size);
+        else if (key == L"main_font_size") s.main_font_size = to_int(value, s.main_font_size);
+        else if (key == L"menu_font_size") s.menu_font_size = to_int(value, s.menu_font_size);
+        else if (key == L"chrome_font_size") s.chrome_font_size = to_int(value, s.chrome_font_size);
         else if (key == L"nav_width") s.nav_pane_width = to_int(value, s.nav_pane_width);  // legacy key
         else if (key == L"pane_width") s.pane_width = to_int(value, s.pane_width);
         else if (key == L"preview_pane_width") s.preview_pane_width = to_int(value, s.preview_pane_width);

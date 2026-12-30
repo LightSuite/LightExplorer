@@ -132,10 +132,13 @@ void run_build(std::shared_ptr<Index> idx)
     flush();
     {
         std::lock_guard<std::mutex> lock(idx->mu);
+        const bool cancelled = token->cancelled.load() || idx->cancelled;
         idx->building = false;
-        idx->complete = true;
-        if (token->cancelled.load() || idx->cancelled)
-            idx->entries.clear();
+        idx->complete = !cancelled;
+        if (cancelled) {
+            idx->cancelled = true;
+            std::vector<core::FileEntry>().swap(idx->entries);
+        }
     }
     idx->cv.notify_all();
 }
@@ -217,6 +220,21 @@ std::shared_ptr<core::CancelToken> SearchEngine::request_search(
             return token;
         }
         auto it = impl_->indexes.find(cache_key);
+        if (it != impl_->indexes.end()) {
+            bool stale = false;
+            {
+                std::lock_guard<std::mutex> ilock(it->second->mu);
+                stale = it->second->cancelled || impl_->shutdown;
+            }
+            if (stale) {
+                if (it->second->build_token)
+                    it->second->build_token->cancelled.store(true);
+                it->second->cancelled = true;
+                it->second->cv.notify_all();
+                impl_->indexes.erase(it);
+                it = impl_->indexes.end();
+            }
+        }
         if (it == impl_->indexes.end()) {
             idx = std::make_shared<Index>();
             idx->folder = norm_folder;
@@ -230,33 +248,39 @@ std::shared_ptr<core::CancelToken> SearchEngine::request_search(
             idx = it->second;
         }
         idx->last_use = GetTickCount64();
-        // LRU: keep memory bounded by evicting completed idle indexes.
-        if (impl_->indexes.size() > kMaxCachedIndexes) {
-            std::vector<std::pair<uint64_t, std::wstring>> idle;
-            for (const auto& kv : impl_->indexes) {
-                if (kv.first == cache_key)
-                    continue;
-                std::lock_guard<std::mutex> ilock(kv.second->mu);
-                if (kv.second->complete && kv.second->active_queries == 0)
-                    idle.push_back({ kv.second->last_use, kv.first });
+        // LRU bound: at most one cached/building index; cancel the walk and free entries of any
+        // other index instead of letting incomplete trees accumulate in memory.
+        for (auto oit = impl_->indexes.begin(); oit != impl_->indexes.end();) {
+            if (oit->first == cache_key) {
+                ++oit;
+                continue;
             }
-            std::sort(idle.begin(), idle.end());
-            while (impl_->indexes.size() > kMaxCachedIndexes && !idle.empty()) {
-                impl_->indexes.erase(idle.front().second);
-                idle.erase(idle.begin());
+            std::shared_ptr<Index> old = oit->second;
+            oit = impl_->indexes.erase(oit);
+            if (old->build_token)
+                old->build_token->cancelled.store(true);
+            {
+                std::lock_guard<std::mutex> olock(old->mu);
+                old->cancelled = true;
+                std::vector<core::FileEntry>().swap(old->entries);
             }
+            old->cv.notify_all();
+        }
+        {
+            std::lock_guard<std::mutex> qlock(idx->mu);
+            idx->active_queries++;
         }
     }
     if (start_build) {
         std::thread([idx]() { run_build(idx); }).detach();
     }
     auto dispatch = impl_->dispatch;
-    std::thread([idx, token, query, show_hidden, generation, dispatch, done]() {
+    std::shared_ptr<Impl> impl_ref = impl_;
+    std::thread([idx, token, query, show_hidden, generation, dispatch, done, impl_ref]() {
         bool cache_hit = false;
         {
             std::lock_guard<std::mutex> lock(idx->mu);
             cache_hit = idx->complete;
-            idx->active_queries++;
             idx->last_use = GetTickCount64();
         }
         const uint64_t start = GetTickCount64();
@@ -327,10 +351,24 @@ std::shared_ptr<core::CancelToken> SearchEngine::request_search(
             target = std::min(kMaxBatch, target * 3);
         }
         (void)emitted_done;
+        bool cancel_build = false;
         {
             std::lock_guard<std::mutex> lock(idx->mu);
             idx->active_queries--;
             idx->last_use = GetTickCount64();
+            if (idx->active_queries <= 0 && !idx->complete) {
+                idx->cancelled = true;
+                if (idx->build_token)
+                    idx->build_token->cancelled.store(true);
+                cancel_build = true;
+            }
+        }
+        if (cancel_build) {
+            idx->cv.notify_all();
+            std::lock_guard<std::mutex> ilock(impl_ref->mu);
+            auto mit = impl_ref->indexes.find(idx->query_key);
+            if (mit != impl_ref->indexes.end() && mit->second == idx)
+                impl_ref->indexes.erase(mit);
         }
     }).detach();
     return token;

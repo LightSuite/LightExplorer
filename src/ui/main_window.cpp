@@ -502,8 +502,8 @@ bool MainWindow::create()
         app_->navigate(start_path_);
         sync_folder_watch_path();
     }
-    if (!picker)
-        app_->prewarm_shell_context();  // overlap helper/extension warm-up with window show
+    // Shell-menu helper pre-warm is lazy (first user interaction in ExplorerApp); launching an
+    // idle window no longer spawns a helper process that loads every shell extension.
     if (picker) {
         const int pw = std::min(MulDiv(ui::metrics::kPickerW, dpi_, 96),
                                 std::max(MulDiv(320, dpi_, 96), static_cast<int>(monitor_work_.right - monitor_work_.left)));
@@ -638,8 +638,7 @@ void MainWindow::handle_shell_change(WPARAM wparam, LPARAM lparam)
         item2 = buf;
     SHChangeNotification_Unlock(lock);
     const std::wstring folder = app_->tab().path;
-    if (folder.empty() || core::is_this_pc(folder))
-        return;
+    const bool active_folder = !folder.empty() && !core::is_this_pc(folder);
     const uint32_t mask = static_cast<uint32_t>(event_mask);
     struct BitKind {
         decltype(SHCNE_DELETE) bit;
@@ -660,8 +659,9 @@ void MainWindow::handle_shell_change(WPARAM wparam, LPARAM lparam)
     for (const BitKind& bk : kBits) {
         if ((mask & static_cast<uint32_t>(bk.bit)) == 0)
             continue;
-        if (core::file_change_affects_folder(bk.kind, item1, item2, folder))
+        if (active_folder && core::file_change_affects_folder(bk.kind, item1, item2, folder))
             affects = true;
+        // Inactive folder tabs must be marked stale even when This PC is the active tab.
         app_->mark_inactive_tabs_for_change(bk.kind, item1, item2);
     }
     if (!affects)
@@ -1161,6 +1161,8 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
                 app_->set_size(w, h);
                 sync_window_state();
             }
+            if (wparam == SIZE_MINIMIZED)
+                app_->suspend_shell_context();
         }
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;

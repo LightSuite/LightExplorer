@@ -315,12 +315,15 @@ struct Layout {
     std::vector<RECT> col_dialog_rows;
 
     // Settings / About overlay (Win11 Fluent panel rendered in-window).
-    RECT settings_rect{}, settings_prefs_card{}, settings_card{}, settings_close{}, settings_link{};
+    RECT settings_rect{}, settings_prefs_card{}, settings_fonts_card{}, settings_card{}, settings_close{}, settings_link{};
     RECT settings_tile{}, settings_name{}, settings_sub{}, settings_tagline{}, settings_status{}, settings_note{};
     RECT settings_update{}, settings_cancel{}, settings_progress{};
     // Indexed by SettingsToggleItem: 0 = restore tabs, 1 = Desktop shortcut, 2 = Start Menu shortcut.
     RECT settings_toggle_rows[3]{};
     RECT settings_toggle_switches[3]{};
+    // Font size option rows: 0 = sidebar, 1 = main content, 2 = menus, 3 = top chrome.
+    RECT settings_font_rows[4]{};
+    RECT settings_font_buttons[4]{};
 
     // Folder Options dialog (Windows Folder Options style; single source for paint + hit-test).
     RECT fo_rect{}, fo_page{};
@@ -460,7 +463,7 @@ struct Hit {
         ColumnDialogRow, ColumnDialogOk, ColumnDialogCancel,
         FolderOptionsTab, FolderOptionsRow, FolderOptionsOk, FolderOptionsApply, FolderOptionsCancel,
         FolderOptionsRestore, FolderOptionsImportPins, FolderOptionsRestoreQuick,
-        SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink, SettingsToggle,
+        SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink, SettingsToggle, SettingsFontSize,
         PickerSelect, PickerCancel,
         PickerOrganize, PickerNewFolder, PickerView, PickerHelp, PickerField, PickerFilter,
         PickerHelpClose, PickerOverwriteYes, PickerOverwriteNo,
@@ -546,6 +549,8 @@ public:
     void mouse_up(int x, int y, bool right = false);
     void mouse_wheel(int delta, bool horizontal = false);
     void prewarm_shell_context();
+    // Minimized/hidden window: drop warm shell-menu helper processes until the next use.
+    void suspend_shell_context();
     void middle_click(int x, int y);
     bool key_down(int vk, bool ctrl, bool shift, bool alt);
     void char_input(wchar_t ch);
@@ -587,6 +592,10 @@ public:
     int update_progress() const { return update_progress_; }
     int settings_focus() const { return settings_focus_; }
     bool settings_focus_visible() const { return settings_focus_visible_; }
+    int nav_font_size() const { return nav_font_size_; }
+    int main_font_size() const { return main_font_size_; }
+    int menu_font_size() const { return menu_font_size_; }
+    int chrome_font_size() const { return chrome_font_size_; }
     bool settings_update_enabled() const;
     bool settings_toggle_enabled(int index) const;
     bool settings_cancel_visible() const { return settings_active_ && update_state_ == UpdateUiState::Downloading; }
@@ -957,6 +966,8 @@ private:
     void settings_activate_focus();
     void settings_clamp_focus();
     void settings_toggle_action(int index);
+    void settings_cycle_font(int which);
+    void apply_font_sizes();
     void settings_open_link();
     std::vector<int> settings_focus_order() const;
     void cmd_add_favorite();
@@ -1229,6 +1240,7 @@ private:
     std::wstring last_shell_prefetch_key_;
     std::wstring last_hover_prefetch_key_;
     bool first_shell_prefetch_ = true;
+    bool user_interacted_ = false; // no shell helper pre-warm before real user input
     bool animations_enabled_ = true;
     uint64_t tab_anim_start_ms_ = 0;
     int tab_open_index_ = -1;
@@ -1297,6 +1309,10 @@ private:
     int settings_focus_ = 0;
     int settings_pressed_toggle_ = -1;
     bool restore_tabs_on_startup_ = true;
+    int nav_font_size_ = 13;
+    int main_font_size_ = 13;
+    int menu_font_size_ = 14;
+    int chrome_font_size_ = 13;
     bool desktop_shortcut_ = false;
     bool start_menu_shortcut_ = false;
     UpdateUiState update_state_ = UpdateUiState::Idle;

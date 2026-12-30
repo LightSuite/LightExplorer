@@ -663,9 +663,9 @@ uint64_t fs_stamp(const std::vector<std::wstring>& paths, const std::wstring& fo
 }  // namespace
 
 struct ShellMenuHostClient::Impl {
-    static constexpr uint64_t kIdleKeepAliveMs = 300000;   // keep warm while window is alive (5 min idle)
+    static constexpr uint64_t kIdleKeepAliveMs = 120000;   // keep warm while window is alive (2 min idle)
     static constexpr uint64_t kPrefetchCacheTtlMs = 120000; // cached prefetched root entries
-    static constexpr size_t kMaxCacheKeys = 4;
+    static constexpr size_t kMaxCacheKeys = 2;
     struct PrefetchRequest {
         bool pending = false;
         uint64_t gen = 0;
@@ -925,11 +925,13 @@ struct ShellMenuHostClient::Impl {
     {
         std::unique_lock<std::mutex> lk(mu);
         while (!prefetch_stop) {
-            prefetch_cv.wait(lk, [&] { return prefetch_stop || pending.pending; });
+            prefetch_cv.wait(lk, [&] {
+                return prefetch_stop || (!menu_active && pending.pending);
+            });
             if (prefetch_stop)
                 break;
             // Debounce: coalesce rapid hover/navigation/selection changes into the latest request.
-            while (!prefetch_stop && pending.pending) {
+            while (!prefetch_stop && !menu_active && pending.pending) {
                 const uint64_t gen = pending.gen;
                 const auto delay = std::chrono::milliseconds(
                     std::max<uint32_t>(0, pending.delay_ms));
@@ -1035,6 +1037,7 @@ struct ShellMenuHostClient::Impl {
             return;
         idle_deadline = GetTickCount64() + kIdleKeepAliveMs;
         start_reaper_locked();
+        prefetch_cv.notify_all();
         reaper_cv.notify_all();
     }
 
@@ -1353,6 +1356,7 @@ bool ShellMenuHostClient::invoke(uint32_t command_id)
         impl_->terminate_locked();
     else
         impl_->idle_deadline = 0;
+    impl_->prefetch_cv.notify_all();
     return ok;
 }
 

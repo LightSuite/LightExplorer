@@ -107,6 +107,7 @@ public:
                                      bool include_icons = true) override;
     void cancel_pending_shell_context_prefetch() override;
     void cancel_shell_context_prefetch() override;
+    void suspend_shell_context_menu() override;
     bool enumerate_shell_context_submenu(const std::vector<uint32_t>& path,
                                          std::vector<core::ShellMenuEntry>& out) override;
     bool invoke_shell_context_menu_command(uint32_t command_id) override;

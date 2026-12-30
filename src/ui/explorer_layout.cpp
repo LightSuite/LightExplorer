@@ -124,13 +124,13 @@ MenuStyle ExplorerApp::menu_style(MenuKind kind, bool force_classic) const
             s.shortcut_x = 243;
             s.full_sep = false; s.icons = true; s.accent_chevron = false; s.radius = 8;
         } else {
-            // Classic shell menu (Win11 "Show more options"): 278 px minimum, 24 px rows,
-            // 6 px radius, 1 px separators inset 5 px (7 px blocks), 16 px icon at x11,
-            // 12 px text at x37, thin neutral chevron ~18 px from right, no shortcut column.
-            s.width = 278; s.row_h = 24; s.sep_h = 7; s.pad_y = 4;
+            // Classic shell menu (Win11 "Show more options"): 294 px minimum, 28 px rows,
+            // 6 px radius, 1 px separators inset 5 px (7 px blocks), 16 px icon at x19,
+            // 13 px Segoe UI text at x40, thin neutral chevron ~18 px from right, no shortcuts.
+            s.width = 294; s.row_h = 28; s.sep_h = 7; s.pad_y = 4;
             s.pad_top = 4; s.pad_bottom = 4;
             s.icon_x = 19; s.icon_size = 16;
-            s.text_x = 37; s.chevron_right = 18; s.sep_inset = 5;
+            s.text_x = 40; s.chevron_right = 18; s.sep_inset = 5;
             s.full_sep = false; s.icons = true; s.accent_chevron = false; s.radius = 6;
         }
         break;
@@ -1132,6 +1132,7 @@ void ExplorerApp::layout_settings()
 {
     layout_.settings_rect = {};
     layout_.settings_prefs_card = {};
+    layout_.settings_fonts_card = {};
     layout_.settings_card = {};
     layout_.settings_close = {};
     layout_.settings_link = {};
@@ -1144,6 +1145,10 @@ void ExplorerApp::layout_settings()
     layout_.settings_update = {};
     layout_.settings_cancel = {};
     layout_.settings_progress = {};
+    for (int i = 0; i < 4; ++i) {
+        layout_.settings_font_rows[i] = {};
+        layout_.settings_font_buttons[i] = {};
+    }
     for (int i = 0; i < 3; ++i) {
         layout_.settings_toggle_rows[i] = {};
         layout_.settings_toggle_switches[i] = {};
@@ -1179,6 +1184,10 @@ void ExplorerApp::layout_settings()
     const int prefs_top = y;
     const int prefs_h = card_pad + card_title_h + S(8) + 3 * toggle_row_h + card_pad;
     y += prefs_h + S(kSettingsCardGap);
+    const int fonts_top = y;
+    const int font_cell_h = S(36);
+    const int fonts_h = card_pad + card_title_h + S(8) + 2 * font_cell_h + card_pad;
+    y += fonts_h + S(kSettingsCardGap);
     const int card_top = y;
 
     const auto status_lines = text_wrap_measure(fonts_.app_body, settings_status_text(), card_inner_w, 2);
@@ -1224,6 +1233,23 @@ void ExplorerApp::layout_settings()
         layout_.settings_toggle_switches[i] = {
             prefs_inner_r - sw_w, row_top + (toggle_row_h - sw_h) / 2, prefs_inner_r,
             row_top + (toggle_row_h - sw_h) / 2 + sw_h
+        };
+    }
+    // Text size card: 2x2 grid (0 sidebar, 1 main / 2 menus, 3 top chrome).
+    layout_.settings_fonts_card = { l + pad, t + fonts_top, l + w - pad, t + fonts_top + fonts_h };
+    const int col_gap = S(12);
+    const int cell_w = (prefs_inner_r - prefs_inner_l - col_gap) / 2;
+    const int font_btn_w = S(64);
+    for (int i = 0; i < 4; ++i) {
+        const int col = i % 2;
+        const int row = i / 2;
+        const int cell_l = prefs_inner_l + col * (cell_w + col_gap);
+        const int row_top = layout_.settings_fonts_card.top + card_pad + card_title_h + S(8) +
+                            row * font_cell_h;
+        layout_.settings_font_rows[i] = { cell_l, row_top, cell_l + cell_w, row_top + font_cell_h };
+        layout_.settings_font_buttons[i] = {
+            cell_l + cell_w - font_btn_w, row_top + (font_cell_h - S(kButtonH)) / 2,
+            cell_l + cell_w, row_top + (font_cell_h - S(kButtonH)) / 2 + S(kButtonH)
         };
     }
 

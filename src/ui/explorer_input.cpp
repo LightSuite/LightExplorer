@@ -151,6 +151,10 @@ Hit ExplorerApp::hit_test(int x, int y) const
             if (settings_toggle_enabled(i) && pt_in(layout_.settings_toggle_rows[i], x, y))
                 return Hit{ Hit::Kind::SettingsToggle, i };
         }
+        for (int i = 0; i < 4; ++i) {
+            if (pt_in(layout_.settings_font_buttons[i], x, y))
+                return Hit{ Hit::Kind::SettingsFontSize, i };
+        }
         return Hit{};
     }
     if (columns_dialog_active_) {
@@ -532,6 +536,7 @@ void ExplorerApp::update_item_drag_drop(int x, int y)
 
 void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_wheel)
 {
+    user_interacted_ = true;
     mouse_ = { x, y };
     if (nav_drag_pending_ || nav_drag_active_) {
         if (nav_drag_pending_ && !from_wheel) {
@@ -840,6 +845,7 @@ void ExplorerApp::mouse_leave()
 
 void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click)
 {
+    user_interacted_ = true;
     mouse_ = { x, y };
     pressed_ = Hit{};
     hover_select_armed_ = false;
@@ -927,6 +933,10 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             settings_focus_ = 1;
             invalidate();
             settings_open_link();
+        } else if (h.kind == Hit::Kind::SettingsFontSize) {
+            settings_focus_ = 6 + std::clamp(h.index, 0, 3);
+            invalidate();
+            settings_cycle_font(std::clamp(h.index, 0, 3));
         } else if (!right && h.kind == Hit::Kind::SettingsToggle) {
             settings_focus_ = 3 + h.index;
             settings_pressed_toggle_ = h.index;
@@ -1816,6 +1826,7 @@ void ExplorerApp::middle_click(int x, int y)
 
 bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
 {
+    user_interacted_ = true;
     if (item_drag_pending_ || item_drag_active_) {
         if (vk == VK_ESCAPE)
             cancel_item_drag();
@@ -2271,6 +2282,7 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
 
 void ExplorerApp::char_input(wchar_t ch)
 {
+    user_interacted_ = true;
     if (settings_active_ || columns_dialog_active_ || folder_options_active_ || !menus_.empty())
         return;
     if (picker_mode_ != 0 && (picker_overwrite_active_ || picker_help_active_))

@@ -175,6 +175,10 @@ struct Settings {
     bool show_in_taskbar = true;
     bool restore_tabs_on_startup = true;  // restore persisted tabs/active tab on fresh launch
     int nav_pane_width = 197;  // resizable navigation pane (160..420 logical px)
+    int nav_font_size = 13;    // sidebar text size in logical px (12..14, layout rows unchanged)
+    int main_font_size = 13;   // main content text size (12..15)
+    int menu_font_size = 14;   // right-click/flyout menus base text size (13..15)
+    int chrome_font_size = 13; // tab/address/search/command bar base text size (12..15)
     int pane_width = 275;       // details pane width (220..640 logical px)
     int preview_pane_width = 320;  // resizable preview pane width (220..640 logical px)
     int theme_mode = 0;  // 0 system, 1 light, 2 dark
