@@ -643,7 +643,7 @@ void ExplorerApp::relayout_content_frame()
             col.field = core::column_sort_field(v.id);
             col.sortable = core::column_is_sortable(v.id);
             col.label = core::column_label(v.id);
-            col.right_align = v.id == core::ColumnId::Size;
+            col.right_align = v.id == core::ColumnId::Size || v.id == core::ColumnId::FolderSize;
             col.rect = { x, vp_t, x + v.w, vp_t + S(kDetailsHeaderH) };
             col.body_rect = { x, vp_t + S(kDetailsHeaderH), x + v.w, body_bottom };
             layout_.detail_cols.push_back(col);
@@ -674,7 +674,9 @@ void ExplorerApp::relayout_nav_pane()
         // Literal Win11 picker navigation pane:
         // Desktop / Downloads / Documents / Pictures / Music / Videos / OneDrive /
         // This PC / drives / Network / Recycle Bin.
-        const int count = static_cast<int>(core::KnownFolder::Count) + 1 + 1 +
+        const std::wstring onedrive = platform_.onedrive_folder();
+        const bool has_onedrive = !onedrive.empty();
+        const int count = static_cast<int>(core::KnownFolder::Count) + (has_onedrive ? 1 : 0) + 1 +
                           static_cast<int>(drives_.size()) + 2;
         const int available = static_cast<int>(layout_.status.top) - layout_.content_top -
                               S(kPickerNavTop) - S(4);
@@ -701,14 +703,8 @@ void ExplorerApp::relayout_nav_pane()
             const std::wstring path = platform_.known_folder(static_cast<core::KnownFolder>(i));
             add(NavRow::Kind::Quick, kQuickLabels[i], path, path, i);
         }
-        std::wstring onedrive;
-        wchar_t env_buf[MAX_PATH * 2]{};
-        const DWORD env_len = GetEnvironmentVariableW(L"OneDrive", env_buf, static_cast<DWORD>(std::size(env_buf)));
-        if (env_len > 0 && env_len < std::size(env_buf))
-            onedrive = std::wstring(env_buf, env_len);
-        else
-            onedrive = core::join_path(platform_.home_dir(), L"OneDrive");
-        add(NavRow::Kind::OneDrive, L"OneDrive", onedrive, onedrive, -1);
+        if (has_onedrive)
+            add(NavRow::Kind::OneDrive, L"OneDrive", onedrive, onedrive, -1);
         add(NavRow::Kind::ThisPc, L"This PC", core::kThisPcPath, L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", -1);
         for (const auto& d : drives_)
             add(NavRow::Kind::Drive, d.display_name, d.root, d.root, -1);
@@ -1377,6 +1373,17 @@ void ExplorerApp::position_menus()
                 if (!it.shortcut.empty())
                     extra = static_cast<int>(text_measure(fonts_.menu, it.shortcut).cx) + S(24);
                 w = std::max(w, S(st.text_x) + tw + extra + right + S(2));
+            }
+        } else if (m.kind == MenuKind::EditContext) {
+            // Fit label + right-aligned shortcut hint so the edit menu never clips/ellipsizes.
+            for (const auto& it : m.items) {
+                if (it.kind != MenuItem::Kind::Item)
+                    continue;
+                const int tw = static_cast<int>(text_measure(fonts_.menu, it.label).cx);
+                int extra = 0;
+                if (!it.shortcut.empty())
+                    extra = static_cast<int>(text_measure(fonts_.menu, it.shortcut).cx) + S(16);
+                w = std::max(w, S(st.text_x) + tw + extra + S(12) + S(2));
             }
         }
         w = std::min(w, avail_w);

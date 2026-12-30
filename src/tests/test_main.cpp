@@ -112,6 +112,51 @@ void test_identity_and_dev()
     check(core::taskbar_pin_uses_explicit_aumid(other_apps_blob, true) &&
               core::taskbar_pin_uses_explicit_aumid(other_apps_blob, false),
           "taskbar_pin.fresh_explicit_mode");
+    check(core::taskbar_favorites_has_explorer_pin(other_apps_blob) &&
+              core::taskbar_favorites_contains(other_apps_blob, L"file explorer.lnk") &&
+              core::taskbar_favorites_contains(other_apps_blob, L"microsoft.windows.explorer"),
+          "taskbar_pin.explorer_cache");
+    // Clean Win11 profile: File Explorer.lnk pin exists -> hijack it in place (no pin API needed).
+    core::TaskbarPinSnapshot fresh_pin;
+    fresh_pin.explorer_pin_file = true;
+    fresh_pin.explorer_in_favorites = true;
+    check(core::plan_taskbar_pin(fresh_pin) == core::TaskbarPinMode::HijackExplorer,
+          "taskbar_pin.plan_clean_hijack");
+    // Upgrade from v0.1.38: pin file was deleted by the old installer, cache still has it.
+    core::TaskbarPinSnapshot missing_file;
+    missing_file.explorer_in_favorites = true;
+    missing_file.own_pin_file = true;
+    check(core::plan_taskbar_pin(missing_file) == core::TaskbarPinMode::RepairExplorer,
+          "taskbar_pin.plan_repair_missing_pin");
+    core::TaskbarPinSnapshot own_pin;
+    own_pin.own_pin_file = true;
+    check(core::plan_taskbar_pin(own_pin) == core::TaskbarPinMode::RefreshOwn,
+          "taskbar_pin.plan_own_refresh");
+    core::TaskbarPinSnapshot no_pin;
+    check(core::plan_taskbar_pin(no_pin) == core::TaskbarPinMode::CreateOwn,
+          "taskbar_pin.plan_create_own");
+    // Restore safety: original backup wins; synthesized pin restores stock Explorer; only our
+    // own pin is unpinned on default-manager disable; uninstall removes even a legacy pin.
+    core::TaskbarRestoreSnapshot r1;
+    r1.backup_file = true;
+    r1.synthesized_explorer = true;
+    const auto p1 = core::plan_taskbar_restore(r1);
+    check(p1.restore_explorer_from_backup && !p1.recreate_explorer_pin && p1.delete_backup &&
+              !p1.remove_own_pin,
+          "taskbar_restore.backup_wins");
+    core::TaskbarRestoreSnapshot r2;
+    r2.synthesized_explorer = true;
+    const auto p2 = core::plan_taskbar_restore(r2);
+    check(!p2.restore_explorer_from_backup && p2.recreate_explorer_pin && p2.delete_backup,
+          "taskbar_restore.synthesized_recreate");
+    core::TaskbarRestoreSnapshot r3;
+    r3.own_pin_file = true;
+    const auto p3 = core::plan_taskbar_restore(r3);
+    check(!p3.remove_own_pin, "taskbar_restore.keep_user_pin_on_disable");
+    r3.uninstall = true;
+    r3.own_owned = true;
+    const auto p4 = core::plan_taskbar_restore(r3);
+    check(p4.remove_own_pin && p4.delete_backup, "taskbar_restore.uninstall_removes_own_pin");
 }
 
 void test_paths_and_types()
@@ -147,6 +192,45 @@ void test_paths_and_types()
     check(core::format_drive_name(L"", L"USB Drive", L'E') == L"USB Drive (E:)", "type.drive_fallback");
     const auto parts = core::path_components(L"C:\\Users\\Alex\\Pictures");
     check(parts.size() == 3 && parts[0] == L"Users" && parts[2] == L"Pictures", "path.components");
+
+    // OneDrive folder resolution: env vars (legacy/consumer/commercial) -> registry UserFolder ->
+    // home\OneDrive fallback, only accepting existing absolute directories.
+    auto exists_in = [](const std::vector<std::wstring>& list) {
+        return [list](const std::wstring& p) {
+            for (const auto& d : list)
+                if (core::iequals(d, p))
+                    return true;
+            return false;
+        };
+    };
+    check(core::resolve_onedrive_folder(L"C:\\OD\\Env", L"D:\\Consumer", L"E:\\Business",
+                                        { L"F:\\Registry" }, L"C:\\Users\\Alex",
+                                        exists_in({ L"C:\\OD\\Env", L"D:\\Consumer", L"F:\\Registry" })) ==
+              L"C:\\OD\\Env",
+          "onedrive.env_first");
+    check(core::resolve_onedrive_folder(L"C:\\Missing", L"D:\\Consumer", L"E:\\Business",
+                                        { L"F:\\Registry" }, L"C:\\Users\\Alex",
+                                        exists_in({ L"D:\\Consumer", L"F:\\Registry" })) == L"D:\\Consumer",
+          "onedrive.env_missing_falls_through");
+    check(core::resolve_onedrive_folder(L"", L"", L"E:\\Business", {},
+                                        L"C:\\Users\\Alex",
+                                        exists_in({ L"E:\\Business" })) == L"E:\\Business",
+          "onedrive.commercial_env");
+    check(core::resolve_onedrive_folder(L"", L"", L"",
+                                        { L"F:\\Missing", L"G:\\OneDrive - Contoso" },
+                                        L"C:\\Users\\Alex",
+                                        exists_in({ L"G:\\OneDrive - Contoso" })) ==
+              L"G:\\OneDrive - Contoso",
+          "onedrive.registry_userfolder");
+    check(core::resolve_onedrive_folder(L"", L"", L"", {}, L"C:\\Users\\Alex",
+                                        exists_in({ L"C:\\Users\\Alex\\OneDrive" })) ==
+              L"C:\\Users\\Alex\\OneDrive",
+          "onedrive.home_fallback_existing");
+    check(core::resolve_onedrive_folder(L"relative\\OneDrive", L"", L"", { L"C:\\Missing" },
+                                        L"C:\\Users\\Alex",
+                                        exists_in({ L"relative\\OneDrive" }))
+              .empty(),
+          "onedrive.none_valid_omitted");
 }
 
 void test_formatting()
@@ -441,6 +525,20 @@ void test_names_selection_settings()
         check(capped.size() == 24 && capped[0] == L"C:\\E0" && capped[19] == L"C:\\E19" &&
                   capped[20] == L"C:\\I0" && capped[23] == L"C:\\I3",
               "pins.merge_cap");
+        // OneDrive/cloud pin candidates survive missing/non-hydrated paths; missing local paths
+        // and plain files are rejected; path containment is separator-boundary aware.
+        const std::vector<std::wstring> cloud_roots = { L"C:\\Users\\Alex\\OneDrive" };
+        check(core::path_under_folder(L"C:\\Users\\Alex\\OneDrive\\Docs", L"C:\\Users\\Alex\\OneDrive") &&
+                  !core::path_under_folder(L"C:\\Users\\Alex\\OneDrive2\\Docs",
+                                           L"C:\\Users\\Alex\\OneDrive"),
+              "pins.path_under_folder");
+        check(core::keep_pinned_folder_path(L"C:\\Users\\Alex\\OneDrive\\CloudDocs", 0xFFFFFFFFu,
+                                            cloud_roots) &&
+                  core::keep_pinned_folder_path(L"C:\\Other\\PlainDir", 0x10u, cloud_roots) &&
+                  core::keep_pinned_folder_path(L"C:\\Other\\OnlineOnly", 0x400000u, cloud_roots) &&
+                  !core::keep_pinned_folder_path(L"C:\\Missing\\Gone", 0xFFFFFFFFu, cloud_roots) &&
+                  !core::keep_pinned_folder_path(L"C:\\Other\\file.txt", 0x20u, cloud_roots),
+              "pins.keep_cloud_and_existing_folders");
     }
     {
         // Launch decision: taskbar middle-click executes the pinned shortcut (--new-window), a
@@ -614,6 +712,70 @@ void test_names_selection_settings()
         }
         check(rt_ok, "settings.columns_roundtrip");
     }
+    {
+        // Optional Folder size column: off by default, own default width/label, sortable, and
+        // sorting places known folder sizes before unknown/pending ones (unknown last).
+        const std::vector<core::ColumnPref> defs = core::default_column_prefs();
+        const core::ColumnPref* fsz = nullptr;
+        for (const auto& c : defs)
+            if (c.id == static_cast<int>(core::ColumnId::FolderSize))
+                fsz = &c;
+        check(fsz && !fsz->visible && fsz->width == 120 &&
+                  std::wstring(core::column_label(core::ColumnId::FolderSize)) == L"Folder size" &&
+                  core::column_is_sortable(core::ColumnId::FolderSize) &&
+                  core::column_sort_field(core::ColumnId::FolderSize) == core::SortField::FolderSize &&
+                  std::wstring(core::sort_field_label(core::SortField::FolderSize)) == L"Folder size",
+              "folder_size.column_defaults_off");
+        core::Settings fs;
+        fs.columns = core::default_column_prefs();
+        for (auto& c : fs.columns) {
+            if (c.id == static_cast<int>(core::ColumnId::FolderSize)) {
+                c.visible = true;
+                c.width = 145;
+            }
+        }
+        std::swap(fs.columns[0], fs.columns[1]);
+        const core::Settings fs2 = core::settings_parse(core::settings_serialize(fs));
+        bool fs_rt = fs2.columns.size() == fs.columns.size();
+        for (size_t i = 0; fs_rt && i < fs2.columns.size(); ++i)
+            fs_rt = fs2.columns[i].id == fs.columns[i].id && fs2.columns[i].width == fs.columns[i].width &&
+                    fs2.columns[i].visible == fs.columns[i].visible;
+        const bool fs_vis = std::any_of(fs2.columns.begin(), fs2.columns.end(), [](const core::ColumnPref& c) {
+            return c.id == static_cast<int>(core::ColumnId::FolderSize) && c.visible && c.width == 145;
+        });
+        check(fs_rt && fs_vis, "folder_size.persist");
+        core::FileEntry a, b, c, file;
+        a.name = L"Alpha"; a.is_dir = true;
+        b.name = L"Beta"; b.is_dir = true;
+        c.name = L"Gamma"; c.is_dir = true;
+        file.name = L"File.txt"; file.is_dir = false;
+        const std::vector<core::FileEntry> list = { a, b, c, file };
+        const auto resolve = [](const core::FileEntry& e, uint64_t& bytes) {
+            if (e.name == L"Beta") { bytes = 200; return true; }
+            if (e.name == L"Gamma") { bytes = 50; return true; }
+            return false;
+        };
+        const auto asc = core::arrange_entries(list, core::SortField::FolderSize,
+                                               core::SortDirection::Ascending, core::GroupField::None,
+                                               false, 0, resolve);
+        const auto desc = core::arrange_entries(list, core::SortField::FolderSize,
+                                                core::SortDirection::Descending, core::GroupField::None,
+                                                false, 0, resolve);
+        auto names_of = [&](const core::Arrangement& ar) {
+            std::vector<std::wstring> out;
+            for (const auto& it : ar.items)
+                out.push_back(list[static_cast<size_t>(it.index)].name);
+            return out;
+        };
+        const auto an = names_of(asc);
+        const auto dn = names_of(desc);
+        check(an.size() == 4 && an[0] == L"Gamma" && an[1] == L"Beta" && an[2] == L"Alpha" &&
+                  an[3] == L"File.txt",
+              "folder_size.sort_asc_unknown_last");
+        check(dn.size() == 4 && dn[0] == L"Beta" && dn[1] == L"Gamma" && dn[2] == L"Alpha" &&
+                  dn[3] == L"File.txt",
+              "folder_size.sort_desc_unknown_last");
+    }
 }
 
 void test_fake_platform()
@@ -748,6 +910,31 @@ void test_fake_platform()
         check(fake.get_clipboard_text(pasted) && pasted == L"D:\\Reports" &&
                   !fake.get_clipboard_files(no_files, no_cut),
               "fake.clipboard_text_replaces_files");
+        // FakePlatform folder-size seam: pending request, value completion and cancel.
+        fake.set_folder_size(L"C:\\Users\\Alex\\Pictures", 123456);
+        std::wstring last_path;
+        uint64_t last_bytes = 0;
+        bool last_ok = false;
+        int completed = 0;
+        auto tok = fake.request_folder_size(L"C:\\Users\\Alex\\Pictures",
+                                            [&](core::FolderSizeResult r) {
+                                                last_path = r.path;
+                                                last_bytes = r.bytes;
+                                                last_ok = r.ok;
+                                                ++completed;
+                                            });
+        check(tok && fake.pending_folder_size_count() == 1 && fake.folder_size_requests == 1,
+              "fake.folder_size_pending");
+        fake.complete_pending_folder_sizes();
+        check(completed == 1 && last_ok && last_bytes == 123456 &&
+                  last_path == L"C:\\Users\\Alex\\Pictures",
+              "fake.folder_size_complete");
+        bool cancelled = false;
+        auto tok2 = fake.request_folder_size(L"C:\\Users\\Alex\\Documents",
+                                             [&](core::FolderSizeResult r) { cancelled = r.cancelled; });
+        fake.cancel_folder_size(tok2);
+        fake.complete_pending_folder_sizes();
+        check(fake.folder_size_cancels == 1 && cancelled, "fake.folder_size_cancel");
         fake.explorer_pinned_folders = { L"C:\\Users\\Alex\\Documents" };
         check(fake.read_explorer_pinned_folders().size() == 1, "fake.explorer_pinned_folders");
         fake.explorer_pinned_folders.clear();
@@ -849,28 +1036,47 @@ void test_explorer_integration_cli()
     check(core::parse_explorer_cli_flag(L"--explorer-on", flags) && flags.on && !flags.off, "cli.on_flag");
     check(core::parse_explorer_cli_flag(L"--explorer-off", flags) && flags.off && flags.on, "cli.off_flag");
     check(core::parse_explorer_cli_flag(L"--silent", flags) && flags.silent, "cli.silent_flag");
+    check(core::parse_explorer_cli_flag(L"--no-taskbar-pin", flags) && flags.no_taskbar,
+          "cli.no_taskbar_flag");
     check(!core::parse_explorer_cli_flag(L"--path", flags), "cli.unknown_flag");
 
     tests::FakePlatform fake;
     fake.seed_standard();
     const auto on = core::run_explorer_integration(fake, true);
     check(on.exit_code == core::kExplorerCliOk && !on.error && fake.shell_folder_verb_registered() &&
-              fake.shell_default_manager(),
+              fake.shell_default_manager() && fake.taskbar_integration &&
+              !fake.ops_log.empty() && fake.ops_log.back() == L"taskbar_integration:1",
           "cli.on_enables");
     check(on.message.find(L"default file manager") != std::wstring::npos, "cli.on_message");
     const auto on2 = core::run_explorer_integration(fake, true);
     check(on2.exit_code == core::kExplorerCliOk && fake.shell_folder_verb_registered() &&
-              fake.shell_default_manager(),
+              fake.shell_default_manager() && fake.taskbar_integration,
           "cli.on_idempotent");
     const auto off = core::run_explorer_integration(fake, false);
     check(off.exit_code == core::kExplorerCliOk && !off.error && !fake.shell_folder_verb_registered() &&
-              !fake.shell_default_manager(),
+              !fake.shell_default_manager() && !fake.taskbar_integration &&
+              !fake.ops_log.empty() && fake.ops_log.back() == L"taskbar_integration:0",
           "cli.off_disables");
     check(off.message.find(L"Windows Explorer") != std::wstring::npos, "cli.off_message");
     const auto off2 = core::run_explorer_integration(fake, false);
     check(off2.exit_code == core::kExplorerCliOk && !fake.shell_folder_verb_registered() &&
-              !fake.shell_default_manager(),
+              !fake.shell_default_manager() && !fake.taskbar_integration,
           "cli.off_idempotent");
+    // Windows 11 refuses new programmatic pins: folder default succeeds, exit 0, message carries
+    // the exact manual pin fallback instead of silently pretending the taskbar changed.
+    fake.fail_taskbar = true;
+    const auto manual = core::run_explorer_integration(fake, true);
+    check(manual.exit_code == core::kExplorerCliOk && !manual.error && fake.shell_default_manager() &&
+              !fake.taskbar_integration && manual.message.find(L"Pin to taskbar") != std::wstring::npos,
+          "cli.taskbar_manual_fallback");
+    fake.fail_taskbar = false;
+    core::run_explorer_integration(fake, false);
+    // --no-taskbar-pin (setup --no-taskbar): only the folder default changes.
+    const auto no_tb = core::run_explorer_integration(fake, true, false);
+    check(no_tb.exit_code == core::kExplorerCliOk && fake.shell_default_manager() &&
+              !fake.taskbar_integration,
+          "cli.no_taskbar_pin");
+    core::run_explorer_integration(fake, false, false);
 
     fake.dev_flag = true;
     const auto dev = core::run_explorer_integration(fake, true);
@@ -957,6 +1163,8 @@ void test_ui_scale()
     check(core::resolve_ui_dpi(96, 2560, 1400, 1220, 780) == 129, "uiscale.1440p");
     check(core::resolve_ui_dpi(96, 3840, 2120, 1220, 780) == 196, "uiscale.4k_100pct");
     check(core::resolve_ui_dpi(144, 3840, 2120, 1220, 780) == 196, "uiscale.4k_monitor_dpi");
+    check(core::resolve_ui_dpi(120, 1920, 1032, 1220, 780) == 115, "uiscale.1080p_125pct_fit");
+    check(core::resolve_ui_dpi(144, 2560, 1380, 1220, 780) == 144, "uiscale.1440p_150pct");
     check(core::resolve_ui_dpi(240, 2560, 1400, 1220, 780) == 151, "uiscale.1440p_250pct_fit");
     check(core::resolve_ui_dpi(96, 1366, 728, 1220, 780) == 80, "uiscale.768p_notebook");
     check(core::resolve_ui_dpi(0, 1920, 1040, 1220, 780) == 96, "uiscale.zero_dpi_fallback");

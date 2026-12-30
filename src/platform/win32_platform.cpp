@@ -33,6 +33,7 @@
 #include "search_index.h"
 #include "shell_image.h"
 #include "shell_menu_host.h"
+#include "taskbar_pin.h"
 #include "update.h"
 #include "work_pool.h"
 
@@ -762,6 +763,11 @@ const wchar_t* kAppPathsExplorerKey =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\explorer.exe";
 const wchar_t* kWinEHomeClsidKey =
     L"Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
+// Dedicated default-manager verb selected as Directory\shell / Drive\shell default. Keeping it
+// separate from the optional context-menu verb ("LightExplorer") means toggling the folder menu
+// entry never disables the default manager, and selecting a real verb avoids shadowing the
+// inherited HKLM `open` delegate (empty DelegateExecute hacks are ignored on some Win11 builds).
+const wchar_t* kDefaultManagerVerb = L"LightExplorer.Open";
 
 }  // namespace
 
@@ -805,6 +811,65 @@ std::wstring Win32Platform::known_folder(core::KnownFolder folder) const
     if (i < 0 || i >= static_cast<int>(core::KnownFolder::Count))
         return home_;
     return known_[i];
+}
+
+std::wstring Win32Platform::onedrive_folder() const
+{
+    auto env = [](const wchar_t* name) -> std::wstring {
+        wchar_t buf[MAX_PATH * 2]{};
+        const DWORD len = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
+        return (len > 0 && len < std::size(buf)) ? std::wstring(buf, len) : std::wstring();
+    };
+    std::vector<std::wstring> registry_folders;
+    HKEY accounts = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\OneDrive\\Accounts", 0, KEY_READ,
+                      &accounts) == ERROR_SUCCESS) {
+        std::vector<std::wstring> names;
+        for (DWORD index = 0;; ++index) {
+            wchar_t name[256]{};
+            DWORD len = static_cast<DWORD>(std::size(name) - 1);
+            if (RegEnumKeyExW(accounts, index, name, &len, nullptr, nullptr, nullptr, nullptr) !=
+                ERROR_SUCCESS)
+                break;
+            names.emplace_back(name);
+        }
+        std::sort(names.begin(), names.end());
+        for (const auto& name : names) {
+            HKEY account = nullptr;
+            if (RegOpenKeyExW(accounts, name.c_str(), 0, KEY_READ, &account) != ERROR_SUCCESS)
+                continue;
+            DWORD type = 0;
+            DWORD bytes = 0;
+            if (RegQueryValueExW(account, L"UserFolder", nullptr, &type, nullptr, &bytes) ==
+                    ERROR_SUCCESS &&
+                (type == REG_SZ || type == REG_EXPAND_SZ) && bytes >= sizeof(wchar_t) &&
+                bytes <= 64 * 1024) {
+                std::wstring raw(bytes / sizeof(wchar_t), L'\0');
+                if (RegQueryValueExW(account, L"UserFolder", nullptr, &type,
+                                     reinterpret_cast<BYTE*>(raw.data()), &bytes) == ERROR_SUCCESS) {
+                    while (!raw.empty() && raw.back() == L'\0')
+                        raw.pop_back();
+                    if (type == REG_EXPAND_SZ) {
+                        wchar_t expanded[MAX_PATH * 2]{};
+                        const DWORD n = ExpandEnvironmentStringsW(
+                            raw.c_str(), expanded, static_cast<DWORD>(std::size(expanded)));
+                        if (n > 0 && n < std::size(expanded))
+                            raw = std::wstring(expanded, n > 0 ? n - 1 : 0);
+                    }
+                    registry_folders.push_back(std::move(raw));
+                }
+            }
+            RegCloseKey(account);
+        }
+        RegCloseKey(accounts);
+    }
+    auto is_existing_dir = [](const std::wstring& path) {
+        const DWORD attrs = GetFileAttributesW(path.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    };
+    return core::resolve_onedrive_folder(env(L"OneDrive"), env(L"OneDriveConsumer"),
+                                         env(L"OneDriveCommercial"), registry_folders, home_,
+                                         is_existing_dir);
 }
 
 std::wstring Win32Platform::settings_path() const
@@ -1099,6 +1164,116 @@ std::shared_ptr<core::CancelToken> Win32Platform::request_preview(const std::wst
 }
 
 void Win32Platform::cancel_preview(const std::shared_ptr<core::CancelToken>& token)
+{
+    if (token)
+        token->cancelled.store(true);
+}
+
+namespace {
+
+// Recursive directory size: iterative stack walk, skips reparse points (junctions/symlinks
+// cannot cycle), ignores unreadable subdirectories, and caps total scanned entries so a huge
+// or hostile tree cannot run unbounded. Cancellation is checked throughout.
+core::FolderSizeResult compute_folder_size(const std::wstring& root,
+                                           const core::CancelToken* token)
+{
+    core::FolderSizeResult result;
+    result.path = root;
+    constexpr uint64_t kMaxEntries = 2000000;
+    constexpr size_t kMaxDepth = 128;
+    if (root.empty()) {
+        result.ok = false;
+        return result;
+    }
+    struct Level {
+        std::wstring dir;
+        size_t depth = 0;
+    };
+    std::vector<Level> stack;
+    stack.push_back({ root, 0 });
+    uint64_t total = 0;
+    uint64_t entries = 0;
+    bool root_ok = false;
+    while (!stack.empty()) {
+        if (token && token->cancelled.load()) {
+            result.cancelled = true;
+            result.ok = false;
+            return result;
+        }
+        Level cur = std::move(stack.back());
+        stack.pop_back();
+        const std::wstring pattern = cur.dir + L"\\*";
+        WIN32_FIND_DATAW fd{};
+        HANDLE find = FindFirstFileW(pattern.c_str(), &fd);
+        if (find == INVALID_HANDLE_VALUE) {
+            if (cur.depth == 0)
+                return result;  // root unavailable/access denied
+            continue;  // ignore unreadable subdirectories
+        }
+        root_ok = true;
+        do {
+            if (token && token->cancelled.load()) {
+                FindClose(find);
+                result.cancelled = true;
+                result.ok = false;
+                return result;
+            }
+            if (fd.cFileName[0] == L'.' &&
+                (fd.cFileName[1] == L'\0' ||
+                 (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0')))
+                continue;
+            if (++entries > kMaxEntries) {
+                FindClose(find);
+                result.ok = false;
+                return result;
+            }
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                continue;  // never follow junctions/symlinks
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                if (cur.depth + 1 < kMaxDepth)
+                    stack.push_back({ cur.dir + L"\\" + fd.cFileName, cur.depth + 1 });
+            } else {
+                const uint64_t size = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) |
+                                      static_cast<uint64_t>(fd.nFileSizeLow);
+                if (UINT64_MAX - total < size)
+                    total = UINT64_MAX;
+                else
+                    total += size;
+            }
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+    result.ok = root_ok;
+    result.bytes = total;
+    return result;
+}
+
+}  // namespace
+
+std::shared_ptr<core::CancelToken> Win32Platform::request_folder_size(
+    const std::wstring& path, std::function<void(core::FolderSizeResult)> done)
+{
+    auto token = std::make_shared<core::CancelToken>();
+    auto shared = shared_;
+    shared_work_pool().post([token, shared, path, done = std::move(done)]() {
+        core::FolderSizeResult result;
+        if (!token->cancelled.load())
+            result = compute_folder_size(path, token.get());
+        if (token->cancelled.load()) {
+            result.cancelled = true;
+            result.ok = false;
+        }
+        auto deliver = [done = std::move(done), result = std::move(result)]() mutable {
+            if (done)
+                done(std::move(result));
+        };
+        if (shared && shared->dispatch)
+            shared->dispatch(std::move(deliver));
+    });
+    return token;
+}
+
+void Win32Platform::cancel_folder_size(const std::shared_ptr<core::CancelToken>& token)
 {
     if (token)
         token->cancelled.store(true);
@@ -1746,12 +1921,71 @@ uint32_t Win32Platform::clipboard_sequence() const
 
 std::vector<std::wstring> Win32Platform::read_explorer_pinned_folders()
 {
-    // Structural read of the shell Quick Access namespace ({679f85cb-...}): each item that is
-    // genuinely pinned carries System.Home.IsPinned = true; frequent/recent-only entries do not.
-    // Resolve filesystem paths, keep existing folders only, dedupe case-insensitively. If the
-    // property system is unavailable on an older shell, fall back to all folder items. Read-only.
+    // Structural read of the shell Quick Access namespace ({679f85cb-...}). Pinned items carry
+    // System.Home.IsPinned = true; frequent/recent-only items do not. OneDrive/cloud pins may
+    // not expose that property (or may be placeholders not hydrated on disk), so:
+    //  - a missing/empty property result is treated as "unknown" and kept as a pin candidate
+    //    instead of dropping the item when some other items were queried;
+    //  - candidates under any OneDrive root (env/registry, even if offline/missing) or with
+    //    cloud/offline attributes are kept even when GetFileAttributes fails;
+    //  - only truly missing non-cloud paths and non-folder files are skipped.
+    // Dedupes case-insensitively. Read-only.
     std::vector<std::wstring> pinned;
     std::vector<std::wstring> fallback;
+    std::vector<std::wstring> cloud_roots;
+    auto add_cloud_root = [&](const std::wstring& root) {
+        const std::wstring norm = core::normalize_path_lexical(core::trim(root));
+        if (norm.empty())
+            return;
+        if (std::any_of(cloud_roots.begin(), cloud_roots.end(),
+                        [&](const std::wstring& r) { return core::iequals(r, norm); }))
+            return;
+        cloud_roots.push_back(norm);
+    };
+    add_cloud_root(onedrive_folder());
+    for (const wchar_t* name : { L"OneDrive", L"OneDriveConsumer", L"OneDriveCommercial" }) {
+        wchar_t buf[MAX_PATH * 2]{};
+        const DWORD len = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
+        if (len > 0 && len < std::size(buf))
+            add_cloud_root(std::wstring(buf, len));
+    }
+    HKEY accounts = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\OneDrive\\Accounts", 0, KEY_READ,
+                      &accounts) == ERROR_SUCCESS) {
+        for (DWORD index = 0;; ++index) {
+            wchar_t name[256]{};
+            DWORD len = static_cast<DWORD>(std::size(name) - 1);
+            if (RegEnumKeyExW(accounts, index, name, &len, nullptr, nullptr, nullptr, nullptr) !=
+                ERROR_SUCCESS)
+                break;
+            HKEY account = nullptr;
+            if (RegOpenKeyExW(accounts, name, 0, KEY_READ, &account) != ERROR_SUCCESS)
+                continue;
+            DWORD type = 0;
+            DWORD bytes = 0;
+            if (RegQueryValueExW(account, L"UserFolder", nullptr, &type, nullptr, &bytes) ==
+                    ERROR_SUCCESS &&
+                (type == REG_SZ || type == REG_EXPAND_SZ) && bytes >= sizeof(wchar_t) &&
+                bytes <= 64 * 1024) {
+                std::wstring raw(bytes / sizeof(wchar_t), L'\0');
+                if (RegQueryValueExW(account, L"UserFolder", nullptr, &type,
+                                     reinterpret_cast<BYTE*>(raw.data()), &bytes) == ERROR_SUCCESS) {
+                    while (!raw.empty() && raw.back() == L'\0')
+                        raw.pop_back();
+                    if (type == REG_EXPAND_SZ) {
+                        wchar_t expanded[MAX_PATH * 2]{};
+                        const DWORD n = ExpandEnvironmentStringsW(
+                            raw.c_str(), expanded, static_cast<DWORD>(std::size(expanded)));
+                        if (n > 0 && n < std::size(expanded))
+                            raw = std::wstring(expanded, n > 0 ? n - 1 : 0);
+                    }
+                    add_cloud_root(raw);
+                }
+            }
+            RegCloseKey(account);
+        }
+        RegCloseKey(accounts);
+    }
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     auto finish_com = [&]() {
         if (SUCCEEDED(com))
@@ -1773,9 +2007,65 @@ std::vector<std::wstring> Win32Platform::read_explorer_pinned_folders()
     }
     PROPERTYKEY pkey{};
     const bool have_pkey = SUCCEEDED(PSGetPropertyKeyFromName(L"System.Home.IsPinned", &pkey));
-    bool any_queried = false;
+    auto push_unique = [](std::vector<std::wstring>& list, const std::wstring& p) {
+        if (std::any_of(list.begin(), list.end(),
+                        [&](const std::wstring& q) { return core::iequals(q, p); }))
+            return;
+        list.push_back(p);
+    };
+    // Returns true only when the property has an authoritative boolean/integer value; an empty
+    // or failed value (common for OneDrive/cloud items) returns false so the item stays a pin
+    // candidate instead of being discarded.
+    auto query_pinned = [&](PIDLIST_ABSOLUTE abs, const std::wstring& path, bool& is_pinned) {
+        is_pinned = false;
+        if (!have_pkey)
+            return false;
+        auto read_store = [&](IPropertyStore* store) {
+            if (!store)
+                return false;
+            bool ok = false;
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            if (SUCCEEDED(store->GetValue(pkey, &pv))) {
+                if (pv.vt == VT_BOOL) {
+                    is_pinned = pv.boolVal != VARIANT_FALSE;
+                    ok = true;
+                } else if (pv.vt == VT_UI4) {
+                    is_pinned = pv.ulVal != 0;
+                    ok = true;
+                } else if (pv.vt == VT_I4) {
+                    is_pinned = pv.lVal != 0;
+                    ok = true;
+                }
+            }
+            PropVariantClear(&pv);
+            return ok;
+        };
+        IPropertyStore* store = nullptr;
+        if (SUCCEEDED(SHGetPropertyStoreFromIDList(abs, GPS_DEFAULT, IID_IPropertyStore,
+                                                   reinterpret_cast<void**>(&store))) &&
+            store) {
+            const bool ok = read_store(store);
+            store->Release();
+            if (ok)
+                return true;
+        }
+        if (!path.empty() &&
+            SUCCEEDED(SHGetPropertyStoreFromParsingName(path.c_str(), nullptr, GPS_DEFAULT,
+                                                        IID_IPropertyStore,
+                                                        reinterpret_cast<void**>(&store))) &&
+            store) {
+            const bool ok = read_store(store);
+            store->Release();
+            if (ok)
+                return true;
+        }
+        return false;
+    };
     IEnumIDList* en = nullptr;
-    if (SUCCEEDED(folder->EnumObjects(nullptr, SHCONTF_FOLDERS | SHCONTF_INCLUDEHIDDEN, &en)) && en) {
+    if (SUCCEEDED(folder->EnumObjects(nullptr, SHCONTF_FOLDERS | SHCONTF_INCLUDEHIDDEN | SHCONTF_STORAGE,
+                                      &en)) &&
+        en) {
         LPITEMIDLIST child = nullptr;
         while (en->Next(1, &child, nullptr) == S_OK && child) {
             PIDLIST_ABSOLUTE abs = ILCombine(qa, child);
@@ -1786,37 +2076,12 @@ std::vector<std::wstring> Win32Platform::read_explorer_pinned_folders()
                     path.assign(raw);
                     CoTaskMemFree(raw);
                 }
+                path = core::normalize_path_lexical(core::trim(path));
                 const DWORD attrs =
                     path.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(path.c_str());
-                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                    bool queried = false;
+                if (!path.empty() && core::keep_pinned_folder_path(path, attrs, cloud_roots)) {
                     bool is_pinned = false;
-                    if (have_pkey) {
-                        IPropertyStore* store = nullptr;
-                        if (SUCCEEDED(SHGetPropertyStoreFromIDList(
-                                abs, GPS_DEFAULT, IID_IPropertyStore, reinterpret_cast<void**>(&store))) &&
-                            store) {
-                            PROPVARIANT pv;
-                            PropVariantInit(&pv);
-                            if (SUCCEEDED(store->GetValue(pkey, &pv))) {
-                                queried = true;
-                                if (pv.vt == VT_BOOL)
-                                    is_pinned = pv.boolVal != VARIANT_FALSE;
-                                else if (pv.vt == VT_UI4)
-                                    is_pinned = pv.ulVal != 0;
-                            }
-                            PropVariantClear(&pv);
-                            store->Release();
-                        }
-                    }
-                    auto push_unique = [](std::vector<std::wstring>& list, const std::wstring& p) {
-                        if (std::any_of(list.begin(), list.end(),
-                                        [&](const std::wstring& q) { return core::iequals(q, p); }))
-                            return;
-                        list.push_back(p);
-                    };
-                    if (queried) {
-                        any_queried = true;
+                    if (query_pinned(abs, path, is_pinned)) {
                         if (is_pinned)
                             push_unique(pinned, path);
                     } else {
@@ -1833,8 +2098,9 @@ std::vector<std::wstring> Win32Platform::read_explorer_pinned_folders()
     folder->Release();
     CoTaskMemFree(qa);
     finish_com();
-    if (!any_queried)
-        return fallback;
+    // Keep every unqueried cloud fallback even when other items were authoritatively queried.
+    for (const auto& p : fallback)
+        push_unique(pinned, p);
     return pinned;
 }
 
@@ -2178,18 +2444,18 @@ bool Win32Platform::shell_default_manager() const
                reg_value_exists(HKEY_CURRENT_USER, cmd.c_str(), L"DelegateExecute") &&
                reg_get_string(HKEY_CURRENT_USER, cmd.c_str(), L"DelegateExecute").empty();
     };
-    const std::wstring dir_open = std::wstring(kClassesDirShellKey) + L"\\open";
-    const std::wstring drive_open = std::wstring(kClassesDriveShellKey) + L"\\open";
+    const std::wstring dir_verb = std::wstring(kClassesDirShellKey) + L"\\" + kDefaultManagerVerb;
+    const std::wstring drive_verb = std::wstring(kClassesDriveShellKey) + L"\\" + kDefaultManagerVerb;
     const std::wstring wine_open =
         std::wstring(kWinEHomeClsidKey) + L"\\shell\\opennewwindow";
     const std::wstring thispc = kThisPcClsidKey;
     const std::wstring user = kUserFilesClsidKey;
     const std::wstring thispc_open = thispc + L"\\shell\\open";
     const std::wstring user_open = user + L"\\shell\\open";
-    return reg_get_string(HKEY_CURRENT_USER, kClassesDirShellKey, nullptr) == L"open" &&
-           verb_ok(dir_open, open_cmd) &&
-           reg_get_string(HKEY_CURRENT_USER, kClassesDriveShellKey, nullptr) == L"open" &&
-           verb_ok(drive_open, open_cmd) &&
+    return reg_get_string(HKEY_CURRENT_USER, kClassesDirShellKey, nullptr) == kDefaultManagerVerb &&
+           reg_get_string(HKEY_CURRENT_USER, (dir_verb + L"\\command").c_str(), nullptr) == open_cmd &&
+           reg_get_string(HKEY_CURRENT_USER, kClassesDriveShellKey, nullptr) == kDefaultManagerVerb &&
+           reg_get_string(HKEY_CURRENT_USER, (drive_verb + L"\\command").c_str(), nullptr) == open_cmd &&
            verb_ok(wine_open, quoted) &&
            reg_get_string(HKEY_CURRENT_USER, (thispc + L"\\shell").c_str(), nullptr) == L"open" &&
            verb_ok(thispc_open, thispc_cmd) &&
@@ -2217,6 +2483,10 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
     const std::wstring dir_cmd = dir_open + L"\\command";
     const std::wstring drive_open = std::wstring(kClassesDriveShellKey) + L"\\open";
     const std::wstring drive_cmd = drive_open + L"\\command";
+    const std::wstring dir_def_verb = std::wstring(kClassesDirShellKey) + L"\\" + kDefaultManagerVerb;
+    const std::wstring dir_def_cmd = dir_def_verb + L"\\command";
+    const std::wstring drive_def_verb = std::wstring(kClassesDriveShellKey) + L"\\" + kDefaultManagerVerb;
+    const std::wstring drive_def_cmd = drive_def_verb + L"\\command";
     const std::wstring wine_open =
         std::wstring(kWinEHomeClsidKey) + L"\\shell\\opennewwindow";
     const std::wstring wine_cmd = wine_open + L"\\command";
@@ -2344,14 +2614,8 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         for (const wchar_t* key : open_in)
             if (reg_key_exists(HKEY_CURRENT_USER, key))
                 RegDeleteTreeW(HKEY_CURRENT_USER, key);
-        const wchar_t* const legacy[] = {
-            L"Software\\Classes\\Directory\\shell\\LightExplorer.Open",
-            L"Software\\Classes\\Drive\\shell\\LightExplorer.Open",
-            L"Software\\Classes\\LightExplorer.Open",
-        };
-        for (const wchar_t* key : legacy)
-            if (reg_key_exists(HKEY_CURRENT_USER, key))
-                RegDeleteTreeW(HKEY_CURRENT_USER, key);
+        if (reg_key_exists(HKEY_CURRENT_USER, L"Software\\Classes\\LightExplorer.Open"))
+            RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\LightExplorer.Open");
     };
 
     bool ok = true;
@@ -2377,12 +2641,30 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
     }
 
     if (default_manager) {
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, kClassesDirShellKey, nullptr, L"open");
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_cmd.c_str(), nullptr, open_cmd.c_str());
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_cmd.c_str(), L"DelegateExecute", L"");
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, kClassesDriveShellKey, nullptr, L"open");
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_cmd.c_str(), nullptr, open_cmd.c_str());
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_cmd.c_str(), L"DelegateExecute", L"");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, kClassesDirShellKey, nullptr, kDefaultManagerVerb);
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_def_verb.c_str(), nullptr,
+                                  L"Open in LightExplorer");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_def_verb.c_str(), L"Icon",
+                                  (quoted + L",0").c_str());
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_def_cmd.c_str(), nullptr, open_cmd.c_str());
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, kClassesDriveShellKey, nullptr, kDefaultManagerVerb);
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_def_verb.c_str(), nullptr,
+                                  L"Open in LightExplorer");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_def_verb.c_str(), L"Icon",
+                                  (quoted + L",0").c_str());
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_def_cmd.c_str(), nullptr, open_cmd.c_str());
+        // Remove the v0.1.x `open` command shadowing hack once our default verb is selected, but
+        // only when the saved original values were absent (never disturb a user override).
+        if (ok && backup_absent(L"dir_open_cmd") && backup_absent(L"dir_open_de")) {
+            const std::wstring v = reg_get_string(HKEY_CURRENT_USER, dir_cmd.c_str(), nullptr);
+            if (v.find(L"LightExplorer") != std::wstring::npos)
+                RegDeleteTreeW(HKEY_CURRENT_USER, dir_open.c_str());
+        }
+        if (ok && backup_absent(L"drive_open_cmd") && backup_absent(L"drive_open_de")) {
+            const std::wstring v = reg_get_string(HKEY_CURRENT_USER, drive_cmd.c_str(), nullptr);
+            if (v.find(L"LightExplorer") != std::wstring::npos)
+                RegDeleteTreeW(HKEY_CURRENT_USER, drive_open.c_str());
+        }
         ok = ok && reg_set_string(HKEY_CURRENT_USER, wine_cmd.c_str(), nullptr, quoted.c_str());
         ok = ok && reg_set_string(HKEY_CURRENT_USER, wine_cmd.c_str(), L"DelegateExecute", L"");
         ok = ok && reg_set_string(HKEY_CURRENT_USER, thispc_shell.c_str(), nullptr, L"open");
@@ -2396,8 +2678,12 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
             ok = ok && reg_set_string(HKEY_CURRENT_USER, kAppPathsExplorerKey, L"Path", exe_dir.c_str());
     } else {
         ok = ok && backup_restore();
+        remove_ours_verb(dir_def_verb.c_str());
+        remove_ours_verb(drive_def_verb.c_str());
     }
     cleanup_old_layout();
+    if (ok && default_manager && !shell_default_manager())
+        ok = false;
     if (!ok) {
         if (default_manager)
             backup_restore();
@@ -2421,6 +2707,30 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
     }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     r.ok = true;
+    return r;
+}
+
+core::OpResult Win32Platform::set_taskbar_integration(bool enable)
+{
+    core::OpResult r;
+    if (dev_) {
+        r.error = L"Blocked in DEV sandbox.";
+        return r;
+    }
+    if (enable) {
+        const platform::TaskbarPinResult pin = platform::apply_explorer_taskbar_pin(exe_path());
+        if (!pin.ok) {
+            r.ok = false;
+            r.error = pin.message.empty() ? L"Could not update the taskbar shortcut." : pin.message;
+            return r;
+        }
+        r.ok = true;
+        r.info = pin.message;
+        return r;
+    }
+    platform::restore_explorer_taskbar_pin(exe_path(), false);
+    r.ok = true;
+    r.info = L"Restored the Windows Explorer taskbar shortcut.";
     return r;
 }
 

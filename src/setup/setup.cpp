@@ -192,6 +192,14 @@ std::wstring default_install_dir()
     return join(join(local, L"Programs"), kAppName);
 }
 
+std::wstring pinned_taskbar_dir()
+{
+    const std::wstring appdata = env_path(L"APPDATA");
+    if (appdata.empty())
+        return std::wstring();
+    return join(appdata, L"Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
+}
+
 // Remove stale files left by the removed v0.1.15 file-dialog hook experiment (hook DLLs/host)
 // from the install directory so upgrades never leave loadable hook binaries behind.
 void clean_legacy_hook_files(const std::wstring& dir)
@@ -436,11 +444,14 @@ Options parse_args()
     return o;
 }
 
-bool run_installed_explorer_flag(const std::wstring& exe, const wchar_t* flag)
+bool run_installed_explorer_flag(const std::wstring& exe, const wchar_t* flag,
+                                 const wchar_t* extra = nullptr)
 {
     if (!file_exists(exe))
         return false;
     std::wstring cmd = L"\"" + exe + L"\" " + flag + L" --silent";
+    if (extra && *extra)
+        cmd += std::wstring(L" ") + extra;
     std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
     mutable_cmd.push_back(L'\0');
     STARTUPINFOW si{};
@@ -491,89 +502,10 @@ InstallChoices resolve_choices(const Options& o, const DetectedState& d)
     return c;
 }
 
-// Best-effort Windows taskbar pin/unpin via the shell verbs. Windows 11 can refuse these
-// programmatically; callers report a manual fallback instead of failing installation.
-bool invoke_taskbar_verb(const std::wstring& path, const wchar_t* verb)
-{
-    if (path.empty() || !file_exists(path))
-        return false;
-    SHELLEXECUTEINFOW sei{};
-    sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_FLAG_NO_UI;
-    sei.lpVerb = verb;
-    sei.lpFile = path.c_str();
-    sei.nShow = SW_HIDE;
-    return ShellExecuteExW(&sei) != FALSE;
-}
-
-std::wstring pinned_taskbar_dir()
-{
-    const std::wstring appdata = env_path(L"APPDATA");
-    if (appdata.empty())
-        return std::wstring();
-    return join(appdata, L"Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
-}
-
-// Replaces Explorer's pinned taskbar shortcut with LightExplorer's. Windows 11's taskbarpin
-// shell verb is a silent no-op (and taskbarunpin support varies), so the shell verbs are only
-// tried first for a live taskbar update; the pinned .lnk files themselves are the source of
-// truth and are written/removed directly as a deterministic fallback. Returns true only when
-// LightExplorer's pinned shortcut exists and Explorer's is gone.
-bool replace_explorer_taskbar_shortcut(const std::wstring& app_exe, const std::wstring& shortcut_hint,
-                                       bool explicit_aumid)
-{
-    const std::wstring dir = pinned_taskbar_dir();
-    if (dir.empty())
-        return false;
-    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-    const std::wstring windir = env_path(L"WINDIR");
-    const std::wstring explorer_exe = windir.empty() ? L"C:\\Windows\\explorer.exe" : join(windir, L"explorer.exe");
-    const std::wstring explorer_pin = join(dir, L"File Explorer.lnk");
-    invoke_taskbar_verb(explorer_exe, L"taskbarunpin");
-    if (file_exists(explorer_pin))
-        invoke_taskbar_verb(explorer_pin, L"taskbarunpin");
-    if (file_exists(explorer_pin))
-        DeleteFileW(explorer_pin.c_str());
-
-    // Try the shell verb first (works on classic taskbars / gives a live update), then
-    // guarantee the pinned shortcut with the exact target, --new-window args and AUMID mode.
-    if (!shortcut_hint.empty())
-        invoke_taskbar_verb(shortcut_hint, L"taskbarpin");
-    else
-        invoke_taskbar_verb(app_exe, L"taskbarpin");
-    const std::wstring pin = join(dir, L"LightExplorer.lnk");
-    for (int i = 0; i < 8 && !file_exists(pin); ++i)
-        Sleep(50);
-    const bool written = create_shortcut(pin, app_exe, L"--new-window", L"LightExplorer", explicit_aumid);
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, nullptr, nullptr);
-    return written && file_exists(pin) && !file_exists(explorer_pin);
-}
-
-void restore_explorer_taskbar_shortcut(const std::wstring& app_exe)
-{
-    invoke_taskbar_verb(app_exe, L"taskbarunpin");
-    const std::wstring dir = pinned_taskbar_dir();
-    const std::wstring windir = env_path(L"WINDIR");
-    const std::wstring explorer_exe = windir.empty() ? L"C:\\Windows\\explorer.exe" : join(windir, L"explorer.exe");
-    if (!dir.empty()) {
-        const std::wstring pin = join(dir, L"LightExplorer.lnk");
-        if (file_exists(pin)) {
-            invoke_taskbar_verb(pin, L"taskbarunpin");
-            if (file_exists(pin))
-                DeleteFileW(pin.c_str());
-        }
-    }
-    invoke_taskbar_verb(explorer_exe, L"taskbarpin");
-    if (!dir.empty()) {
-        const std::wstring explorer_pin = join(dir, L"File Explorer.lnk");
-        if (!file_exists(explorer_pin) && file_exists(explorer_exe)) {
-            SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-            create_shortcut(explorer_pin, explorer_exe, L"", L"File Explorer", true,
-                            L"Microsoft.Windows.Explorer");
-        }
-    }
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, nullptr, nullptr);
-}
+// Taskbar Explorer pin takeover/restore lives in platform/taskbar_pin.cpp (shared with the app's
+// Options toggle): Windows 11 blocks new programmatic pins, so clean profiles rewrite the
+// existing File Explorer.lnk pin in place with a backup and the app groups under that pin's
+// AppUserModelID (Microsoft.Windows.Explorer).
 
 // Fallback restore of Windows' original folder/drive handlers if the installed exe cannot be
 // run (missing or locked). Mirrors the backup layout written by Win32Platform.
@@ -671,6 +603,12 @@ void clean_stale_integration_keys()
     };
     for (const wchar_t* key : ours)
         RegDeleteTreeW(HKEY_CURRENT_USER, key);
+    // If the selected default verb was ours and no backup restored the original, drop the value
+    // so Windows' own HKLM default applies again.
+    if (reg_get_sz(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", nullptr) == kDefaultClass)
+        reg_delete_value(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", nullptr);
+    if (reg_get_sz(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell", nullptr) == kDefaultClass)
+        reg_delete_value(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell", nullptr);
 }
 
 std::wstring resolve_uninstall_dir(const Options& o)
@@ -729,14 +667,21 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     bool default_manager_ok = false;
     if (file_exists(exe)) {
         if (c.default_manager) {
-            default_manager_ok = run_installed_explorer_flag(exe, L"--explorer-on");
+            // Taskbar takeover is handled explicitly below (or skipped with --no-taskbar).
+            default_manager_ok = run_installed_explorer_flag(
+                exe, L"--explorer-on", c.taskbar ? nullptr : L"--no-taskbar-pin");
             if (!default_manager_ok) {
                 add_warning(L"Could not set LightExplorer as the default file manager; Windows Explorer remains the default.");
                 console_line(L"SETUP_WARN explorer_on");
             }
-        } else if (!run_installed_explorer_flag(exe, L"--explorer-off")) {
-            add_warning(L"Could not reset a previous LightExplorer default file manager setting.");
-            console_line(L"SETUP_WARN explorer_off");
+        } else {
+            // Keep the taskbar pin untouched when taskbar handling is enabled separately.
+            const bool ok = run_installed_explorer_flag(
+                exe, L"--explorer-off", c.taskbar ? L"--no-taskbar-pin" : nullptr);
+            if (!ok) {
+                add_warning(L"Could not reset a previous LightExplorer default file manager setting.");
+                console_line(L"SETUP_WARN explorer_off");
+            }
         }
     }
 
@@ -808,6 +753,7 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     }
 
     bool taskbar_done = false;
+    std::wstring taskbar_message;
     if (c.taskbar) {
         std::wstring shortcut_hint;
         const std::wstring programs = start_menu_programs_dir();
@@ -824,10 +770,16 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
                     shortcut_hint = lnk;
             }
         }
-        taskbar_done = replace_explorer_taskbar_shortcut(exe, shortcut_hint, explicit_aumid);
+        const platform::TaskbarPinResult pin =
+            platform::apply_explorer_taskbar_pin(exe, shortcut_hint);
+        taskbar_done = pin.ok;
+        taskbar_message = pin.message;
         if (!taskbar_done) {
-            add_warning(L"Could not replace the Explorer taskbar shortcut automatically. Right-click "
-                        L"LightExplorer in Start and choose Pin to taskbar, then unpin File Explorer manually.");
+            add_warning(pin.message.empty()
+                            ? L"Could not replace the Explorer taskbar shortcut automatically. "
+                              L"Right-click LightExplorer in Start and choose Pin to taskbar, then "
+                              L"unpin File Explorer manually."
+                            : pin.message);
             console_line(L"SETUP_WARN taskbar_replace");
         }
     }
@@ -862,8 +814,10 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     summary += c.default_manager ? (default_manager_ok ? L"LightExplorer" : L"unchanged (Windows Explorer remains)")
                                  : L"Windows Explorer";
     summary += L"\nTaskbar shortcut: ";
-    summary += c.taskbar ? (taskbar_done ? L"LightExplorer pinned, Explorer unpinned"
-                                          : L"manual pin/unpin needed (see note)")
+    summary += c.taskbar ? (taskbar_done ? (taskbar_message.empty()
+                                                ? L"Explorer taskbar icon opens LightExplorer"
+                                                : taskbar_message)
+                                          : L"manual step needed (see note)")
                          : L"unchanged";
     std::wstring sc;
     if (c.desktop)
@@ -906,7 +860,7 @@ int do_uninstall_core(const Options& o, std::wstring& status, bool& error)
     // Restore Windows Explorer as the default file manager before the exe is removed (and
     // restore from the integration backup if the exe is already missing/locked).
     const std::wstring installed_exe = join(dir, L"LightExplorer.exe");
-    restore_explorer_taskbar_shortcut(installed_exe);
+    platform::restore_explorer_taskbar_pin(installed_exe, true);
     run_installed_explorer_flag(installed_exe, L"--explorer-off");
     clean_stale_integration_keys();
 
@@ -916,12 +870,6 @@ int do_uninstall_core(const Options& o, std::wstring& status, bool& error)
     RegDeleteTreeW(HKEY_CURRENT_USER, kVerbDrive);
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\LightExplorer.Open");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\LightExplorer.Open");
-    const std::wstring dir_default = reg_get_sz(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", nullptr);
-    if (dir_default == kDefaultClass)
-        reg_set_sz(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", nullptr, L"none");
-    const std::wstring drive_default = reg_get_sz(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell", nullptr);
-    if (drive_default == kDefaultClass)
-        reg_set_sz(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell", nullptr, L"none");
     RegDeleteTreeW(HKEY_CURRENT_USER, (std::wstring(L"Software\\Classes\\") + kDefaultClass).c_str());
     RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallKey);
     RegDeleteTreeW(HKEY_CURRENT_USER, kSetupKey);

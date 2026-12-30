@@ -19,6 +19,7 @@
 #include "app_version.h"
 #include "core/explorer_integration.h"
 #include "core/model.h"
+#include "core/taskbar_pin.h"
 #include "platform/shell_menu_host.h"
 #include "platform/taskbar_pin.h"
 #include "platform/win32_platform.h"
@@ -272,6 +273,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     bool dev_mode = exe_name_is_dev();
     bool version_flag = false;
     bool new_window = false;
+    bool explorer_pin_identity = false;
     bool import_pins_flag = false;
     bool shell_menu_host = false;
     uintptr_t shell_menu_in = 0;
@@ -303,6 +305,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 version_flag = true;
             } else if (arg == L"--new-window") {
                 new_window = true;
+            } else if (arg == core::kExplorerPinFlag && !dev_mode) {
+                // Launched from the hijacked built-in File Explorer taskbar pin: group under
+                // that pin's taskbar identity. Ignored in DEV (isolated identity always).
+                explorer_pin_identity = true;
             } else if (arg == L"--import-explorer-pins") {
                 import_pins_flag = true;
             } else if (arg == L"--navigate" && i + 1 < argc) {
@@ -418,7 +424,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         core::IntegrationResult result;
         {
             platform::Win32Platform integration_platform(dev_mode, {});
-            result = core::run_explorer_integration(integration_platform, integration_flags.on);
+            result = core::run_explorer_integration(integration_platform, integration_flags.on,
+                                                    !integration_flags.no_taskbar);
         }
         if (SUCCEEDED(cli_com))
             CoUninitialize();
@@ -469,9 +476,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     // A legacy pinned taskbar shortcut cached without an explicit AUMID only groups with a
     // process using the system implicit identity (stable exe path), so skip our explicit ID in
     // that case; DEV always keeps its isolated DEV ID.
-    const bool explicit_aumid = dev_mode || platform::use_explicit_taskbar_aumid();
+    const bool explicit_aumid =
+        dev_mode || explorer_pin_identity || platform::use_explicit_taskbar_aumid();
     if (explicit_aumid)
-        SetCurrentProcessExplicitAppUserModelID(identity.aumid);
+        SetCurrentProcessExplicitAppUserModelID(
+            explorer_pin_identity && !dev_mode ? core::kExplorerPinAumid : identity.aumid);
 
     HANDLE mutex = CreateMutexW(nullptr, FALSE, identity.mutex_name);
     bool already_running = mutex && GetLastError() == ERROR_ALREADY_EXISTS;
@@ -556,7 +565,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         RegisterApplicationRestart(nullptr, 0);
 
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (!dev_mode && !picker_launch && SUCCEEDED(com)) {
+    if (!dev_mode && !picker_launch && !explorer_pin_identity && SUCCEEDED(com)) {
         wchar_t self[MAX_PATH * 2]{};
         if (GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self))) > 0)
             register_jump_list_tasks(self, explicit_aumid ? identity.aumid : nullptr);

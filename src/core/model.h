@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,7 @@ enum class SortField {
     Type,
     Size,
     DateCreated,
+    FolderSize,
     Count,
 };
 
@@ -70,6 +72,7 @@ enum class ColumnId {
     FolderPath,
     FileExtension,
     Attributes,
+    FolderSize,
     Count,
 };
 
@@ -174,6 +177,15 @@ bool iequals(const std::wstring& a, const std::wstring& b);
 std::wstring trim(const std::wstring& value);
 std::wstring join_path(const std::wstring& dir, const std::wstring& name);
 std::wstring parent_path(const std::wstring& path);
+// Resolves the OneDrive sync folder structurally: non-empty absolute candidates in order
+// (env OneDrive, OneDriveConsumer, OneDriveCommercial, registry Accounts\*\UserFolder, then
+// home\OneDrive), returning the first one that exists as a directory; empty when none exists.
+std::wstring resolve_onedrive_folder(const std::wstring& env_onedrive,
+                                     const std::wstring& env_consumer,
+                                     const std::wstring& env_commercial,
+                                     const std::vector<std::wstring>& registry_user_folders,
+                                     const std::wstring& home_dir,
+                                     const std::function<bool(const std::wstring&)>& dir_exists);
 std::wstring file_name(const std::wstring& path);
 std::wstring normalize_path_lexical(const std::wstring& path);
 bool is_drive_root(const std::wstring& path);
@@ -227,9 +239,12 @@ struct Arrangement {
     std::vector<OrderedItem> items;
 };
 
+// Optional folder-size resolver (path -> known byte total) used only when sorting by
+// SortField::FolderSize: known sizes sort first, unknown/pending entries sort last by name.
 Arrangement arrange_entries(const std::vector<FileEntry>& entries, SortField sort,
                             SortDirection dir, GroupField group, bool show_extensions,
-                            uint64_t now_filetime = 0);
+                            uint64_t now_filetime = 0,
+                            const std::function<bool(const FileEntry&, uint64_t&)>& folder_size = {});
 std::wstring group_label_for(const FileEntry& entry, GroupField group, uint64_t now_filetime,
                              bool show_extensions);
 
@@ -290,6 +305,13 @@ bool folder_options_equal(const FolderOptions& a, const FolderOptions& b);
 std::vector<std::wstring> merge_pinned_folders(const std::vector<std::wstring>& existing,
                                                const std::vector<std::wstring>& incoming,
                                                size_t limit = 24);
+// True when `path` is `root` itself or a descendant (case-insensitive, separator boundary aware).
+bool path_under_folder(const std::wstring& path, const std::wstring& root);
+// Keeps a Quick access pinned-folder candidate: existing directories, or cloud/OneDrive paths
+// (under any cloud root or carrying offline/recall/sparse attributes) even when not hydrated.
+// Missing non-cloud paths and plain files are rejected. `invalid_attrs` = 0xFFFFFFFF.
+bool keep_pinned_folder_path(const std::wstring& path, uint32_t file_attributes,
+                             const std::vector<std::wstring>& cloud_roots);
 
 // ---- launch / activation decision ----
 // Windows middle-clicking a taskbar button launches the app's pinned/Start Menu shortcut in a

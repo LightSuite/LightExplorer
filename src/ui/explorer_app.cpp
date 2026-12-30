@@ -14,6 +14,26 @@ namespace ui {
 
 using namespace metrics;
 
+namespace {
+
+// Single-line clipboard cleanup shared by paste and edit-menu enablement (newlines/tabs
+// become spaces, control characters dropped, outer whitespace trimmed).
+std::wstring clean_single_line_text(const std::wstring& clip)
+{
+    std::wstring clean;
+    clean.reserve(clip.size());
+    for (wchar_t ch : clip) {
+        if (ch == L'\r' || ch == L'\n' || ch == L'\t')
+            ch = L' ';
+        if (ch < 32 || ch == 127)
+            continue;
+        clean.push_back(ch);
+    }
+    return core::trim(clean);
+}
+
+}  // namespace
+
 ExplorerApp::ExplorerApp(core::Platform& platform, core::IconProvider* icons)
     : platform_(platform), icons_(icons)
 {
@@ -313,6 +333,7 @@ void ExplorerApp::shutdown()
         t.search_preserve.clear();
     }
     cancel_pending_thumbs();
+    cancel_pending_folder_sizes(true);
     clear_thumb_cache();
     disable_preview_state();
     platform_.invalidate_search_cache(std::wstring());
@@ -356,10 +377,29 @@ void ExplorerApp::reset_pointer_state()
     column_resize_active_ = false;
     hscroll_drag_active_ = false;
     scroll_drag_active_ = false;
+    item_drag_pending_ = false;
+    item_drag_active_ = false;
+    item_drag_over_sidebar_ = false;
+    item_drag_item_ = -1;
+    item_drag_deferred_collapse_ = false;
+    item_drag_paths_.clear();
     if (!tabs_.empty()) {
         for (auto& t : tabs_)
             t.hover_item = -1;
     }
+}
+
+void ExplorerApp::cancel_item_drag()
+{
+    if (!item_drag_pending_ && !item_drag_active_)
+        return;
+    item_drag_pending_ = false;
+    item_drag_active_ = false;
+    item_drag_over_sidebar_ = false;
+    item_drag_item_ = -1;
+    item_drag_deferred_collapse_ = false;
+    item_drag_paths_.clear();
+    invalidate();
 }
 
 void ExplorerApp::window_deactivated()
@@ -478,6 +518,7 @@ void ExplorerApp::load_tab(int tab_index)
         t.enum_token.reset();
     }
     cancel_pending_thumbs();
+    cancel_pending_folder_sizes(false);  // navigation cancels in-flight folder-size scans
     cancel_tab_search(t);
     // Drop the recursive search index for the folder we are leaving so large trees are not
     // retained after navigating away; result/cache buffers release their capacity too.
@@ -645,7 +686,11 @@ void ExplorerApp::rebuild_items(int tab_index, bool keep_selection, bool partial
         for (size_t i = 0; i < t.entries.size(); ++i)
             t.arrangement.items.push_back(core::OrderedItem{ static_cast<int>(i), -1 });
     } else {
-        t.arrangement = core::arrange_entries(t.entries, t.sort, t.dir, t.group, show_extensions_);
+        const auto folder_size_resolver = [this](const core::FileEntry& e, uint64_t& bytes) {
+            return folder_size_ready(e.path, bytes);
+        };
+        t.arrangement = core::arrange_entries(t.entries, t.sort, t.dir, t.group, show_extensions_, 0,
+                                              folder_size_resolver);
     }
     const int count = static_cast<int>(t.arrangement.items.size());
     t.selected.assign(static_cast<size_t>(count), 0);
@@ -700,6 +745,7 @@ void ExplorerApp::rebuild_items(int tab_index, bool keep_selection, bool partial
     if (tab_index == active_ && !partial) {
         update_preview_text();
         relayout();
+        update_folder_size_requests();
     }
     if (!partial)
         invalidate();
@@ -1056,7 +1102,9 @@ void ExplorerApp::prepare_navigation()
     close_menus();
     cancel_rename();
     path_edit_active_ = false;
+    path_edit_replace_ = false;
     search_focus_ = false;
+    search_replace_ = false;
 }
 
 void ExplorerApp::refresh_with_selection()
@@ -1363,6 +1411,7 @@ void ExplorerApp::refresh()
     if (folder_options_active_)
         close_folder_options();
     prepare_navigation();
+    cancel_pending_folder_sizes(true);  // Refresh invalidates the session folder-size cache
     // Files may have changed on disk: drop cached search indexes for this folder/ancestors.
     platform_.invalidate_search_cache(tab().path);
     platform_.request_drives([this](std::vector<core::DriveInfo> d) {
@@ -1446,6 +1495,7 @@ void ExplorerApp::activate_tab(int index)
     active_ = index;
     preview_focus_ = false;
     reset_pointer_state();
+    cancel_pending_folder_sizes(false);  // old tab's pending folder-size scans
     TabState& t = tab();
     if (t.needs_reload) {
         t.needs_reload = false;
@@ -1457,6 +1507,7 @@ void ExplorerApp::activate_tab(int index)
         load_tab(active_);
     }
     update_preview_text();
+    update_folder_size_requests();
     relayout();
     invalidate();
 }
@@ -1514,6 +1565,7 @@ void ExplorerApp::begin_path_edit()
     close_menus();
     cancel_rename();
     search_focus_ = false;
+    search_replace_ = false;
     path_edit_active_ = true;
     reset_caret_clock();
     path_edit_text_ = core::is_this_pc(tab().path) ? L"This PC" : tab().path;
@@ -1740,6 +1792,8 @@ void ExplorerApp::begin_search()
     close_menus();
     cancel_rename();
     path_edit_active_ = false;
+    path_edit_replace_ = false;
+    search_replace_ = false;
     search_focus_ = true;
     reset_caret_clock();
     relayout();
@@ -1757,6 +1811,7 @@ void ExplorerApp::end_search_focus(bool clear_query)
         apply_search_change();
     }
     search_focus_ = false;
+    search_replace_ = false;
     relayout();
     invalidate();
 }
@@ -1786,7 +1841,9 @@ void ExplorerApp::begin_rename()
     rename_replace_ = true;
     reset_caret_clock();
     search_focus_ = false;
+    search_replace_ = false;
     path_edit_active_ = false;
+    path_edit_replace_ = false;
     relayout();
     invalidate();
 }
@@ -1900,21 +1957,100 @@ void ExplorerApp::copy_selection(bool cut)
     relayout();
 }
 
+std::wstring* ExplorerApp::active_edit_text_ptr()
+{
+    if (rename_active_)
+        return &rename_text_;
+    if (path_edit_active_)
+        return &path_edit_text_;
+    if (picker_mode_ != 0 && picker_field_focus_)
+        return &picker_field_text_;
+    if (search_focus_ && !tabs_.empty())
+        return &tab().search;
+    return nullptr;
+}
+
+bool* ExplorerApp::active_edit_replace_ptr()
+{
+    if (rename_active_)
+        return &rename_replace_;
+    if (path_edit_active_)
+        return &path_edit_replace_;
+    if (picker_mode_ != 0 && picker_field_focus_)
+        return &picker_field_replace_;
+    if (search_focus_ && !tabs_.empty())
+        return &search_replace_;
+    return nullptr;
+}
+
+bool ExplorerApp::active_edit_has_text() const
+{
+    if (rename_active_)
+        return !rename_text_.empty();
+    if (path_edit_active_)
+        return !path_edit_text_.empty();
+    if (picker_mode_ != 0 && picker_field_focus_)
+        return !picker_field_text_.empty();
+    if (search_focus_ && !tabs_.empty())
+        return !tab().search.empty();
+    return false;
+}
+
+bool ExplorerApp::active_edit_selection_active() const
+{
+    if (rename_active_)
+        return rename_replace_ && !rename_text_.empty();
+    if (path_edit_active_)
+        return path_edit_replace_ && !path_edit_text_.empty();
+    if (picker_mode_ != 0 && picker_field_focus_)
+        return picker_field_replace_ && !picker_field_text_.empty();
+    if (search_focus_ && !tabs_.empty())
+        return search_replace_ && !tab().search.empty();
+    return false;
+}
+
+bool ExplorerApp::edit_select_all()
+{
+    std::wstring* text = active_edit_text_ptr();
+    bool* selected = active_edit_replace_ptr();
+    if (!text || !selected || text->empty())
+        return false;
+    *selected = true;
+    reset_caret_clock();
+    relayout();
+    invalidate();
+    return true;
+}
+
+bool ExplorerApp::edit_copy_or_cut(bool cut)
+{
+    std::wstring* text = active_edit_text_ptr();
+    bool* selected = active_edit_replace_ptr();
+    if (!text || !selected || !*selected || text->empty())
+        return false;
+    const std::wstring payload = *text;
+    if (!platform_.set_clipboard_text(payload))
+        return false;
+    if (cut) {
+        const bool was_search = search_focus_ && !rename_active_ && !path_edit_active_ &&
+                                !(picker_mode_ != 0 && picker_field_focus_);
+        text->clear();
+        *selected = false;
+        if (was_search && !tabs_.empty())
+            apply_search_change();
+        reset_caret_clock();
+        relayout();
+        invalidate();
+    }
+    return true;
+}
+
 bool ExplorerApp::paste_text_field(std::wstring& target, bool& replace_flag)
 {
     std::wstring clip;
     if (!platform_.get_clipboard_text(clip))
         return false;
-    std::wstring clean;
-    clean.reserve(clip.size());
-    for (wchar_t ch : clip) {
-        if (ch == L'\r' || ch == L'\n' || ch == L'\t')
-            ch = L' ';
-        if (ch < 32 || ch == 127)
-            continue;
-        clean.push_back(ch);
-    }
-    clean = core::trim(clean);
+    const std::wstring clean = clean_single_line_text(clip);
     if (clean.empty())
         return false;
     if (replace_flag) {
@@ -1948,21 +2084,8 @@ bool ExplorerApp::paste_text_into_active_edit()
         return pasted;
     }
     if (search_focus_ && !tabs_.empty()) {
-        std::wstring clip;
-        if (!platform_.get_clipboard_text(clip))
+        if (!paste_text_field(tab().search, search_replace_))
             return false;
-        std::wstring clean;
-        for (wchar_t ch : clip) {
-            if (ch == L'\r' || ch == L'\n' || ch == L'\t')
-                ch = L' ';
-            if (ch < 32 || ch == 127)
-                continue;
-            clean.push_back(ch);
-        }
-        clean = core::trim(clean);
-        if (clean.empty())
-            return false;
-        tab().search += clean;
         tab().scroll_y = 0;
         reset_caret_clock();
         invalidate();
@@ -2343,6 +2466,108 @@ void ExplorerApp::add_pinned_path(const std::wstring& path)
     invalidate();
 }
 
+void ExplorerApp::unpin_path(const std::wstring& path)
+{
+    if (path.empty())
+        return;
+    const size_t before = pinned_.size();
+    pinned_.erase(std::remove_if(pinned_.begin(), pinned_.end(),
+                                 [&](const std::wstring& p) { return core::iequals(p, path); }),
+                  pinned_.end());
+    if (pinned_.size() == before)
+        return;
+    platform_.save_settings(current_settings());
+    relayout();
+    invalidate();
+    set_notice(L"Unpinned from Quick access.");
+}
+
+int ExplorerApp::pin_paths(const std::vector<std::wstring>& paths)
+{
+    const std::wstring onedrive = platform_.onedrive_folder();
+    auto is_known = [&](const std::wstring& p) {
+        for (int i = 0; i < static_cast<int>(core::KnownFolder::Count); ++i) {
+            if (core::iequals(platform_.known_folder(static_cast<core::KnownFolder>(i)), p))
+                return true;
+        }
+        return false;
+    };
+    auto available = [&](const std::wstring& p) {
+        if (is_known(p))
+            return true;
+        if (platform_.dir_exists(p) || platform_.file_exists(p))
+            return true;
+        // Keep a cloud pin under the user's OneDrive root even while not hydrated/offline.
+        return !onedrive.empty() && core::path_under_folder(p, onedrive);
+    };
+    std::vector<std::wstring> next;
+    bool changed = false;
+    // Prune pins whose local path disappeared (known folders and cloud roots are preserved).
+    for (const auto& p : pinned_) {
+        const std::wstring norm = core::normalize_path_lexical(core::trim(p));
+        if (norm.empty() || core::is_this_pc(norm)) {
+            changed = true;
+            continue;
+        }
+        if (!available(norm)) {
+            changed = true;
+            continue;
+        }
+        if (std::any_of(next.begin(), next.end(), [&](const std::wstring& q) { return core::iequals(q, norm); })) {
+            changed = true;
+            continue;
+        }
+        next.push_back(norm);
+        if (norm != p)
+            changed = true;
+    }
+    std::vector<std::wstring> added;
+    for (const auto& raw : paths) {
+        std::wstring p = core::normalize_path_lexical(core::trim(raw));
+        if (p.empty() || core::is_this_pc(p))
+            continue;
+        if (std::any_of(next.begin(), next.end(),
+                        [&](const std::wstring& q) { return core::iequals(q, p); }))
+            continue;
+        if (std::any_of(added.begin(), added.end(),
+                        [&](const std::wstring& q) { return core::iequals(q, p); }))
+            continue;
+        added.push_back(std::move(p));
+    }
+    // New pins go to the top, keeping the dragged selection order.
+    for (auto it = added.rbegin(); it != added.rend(); ++it) {
+        next.insert(next.begin(), *it);
+        changed = true;
+    }
+    if (next.size() > 24) {
+        next.resize(24);
+        changed = true;
+    }
+    const int added_count = static_cast<int>(added.size());
+    if (changed) {
+        pinned_ = std::move(next);
+        platform_.save_settings(current_settings());
+        relayout();
+        invalidate();
+    }
+    if (added_count > 0) {
+        set_notice(added_count == 1
+                       ? std::wstring(L"Pinned to Quick access.")
+                       : L"Pinned " + std::to_wstring(added_count) + L" items to Quick access.");
+    } else if (!paths.empty()) {
+        set_notice(L"Already pinned to Quick access.");
+    }
+    return added_count;
+}
+
+bool ExplorerApp::drop_external_paths_at(const std::vector<std::wstring>& paths, int x, int y)
+{
+    const RECT nav = layout_.nav_pane;
+    if (!show_nav_pane_ || x < nav.left || x >= nav.right || y < nav.top || y >= nav.bottom)
+        return false;
+    return pin_paths(paths) > 0;
+}
+
 int ExplorerApp::import_explorer_pins(std::wstring* status)
 {
     const std::vector<std::wstring> incoming = platform_.read_explorer_pinned_folders();
@@ -2547,6 +2772,10 @@ void ExplorerApp::set_view(core::ViewMode mode)
         t.scroll_y = 0;
         t.hover_item = -1;
     }
+    if (t.view == core::ViewMode::Details)
+        update_folder_size_requests();
+    else if (!folder_size_tokens_.empty())
+        cancel_pending_folder_sizes(false);
     const int first = core::first_selected(t.selected);
     relayout();
     if (first >= 0)
@@ -3473,9 +3702,22 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         break;
     }
     case MenuKind::EditContext: {
+        // Windows 11-style text edit menu: Cut / Copy / Paste / Select All with right-aligned
+        // shortcut hints and honest enablement (Cut/Copy need a text selection, Paste needs
+        // clipboard text, Select All needs a non-empty field).
         std::wstring clip;
-        const bool can_paste = platform_.get_clipboard_text(clip) && !clip.empty();
+        const bool has_selection = active_edit_selection_active();
+        const bool can_paste = platform_.get_clipboard_text(clip) && !clean_single_line_text(clip).empty();
+        add(L"Cut", Command::EditCut, IconId::None, false, false, has_selection);
+        items.back().shortcut = L"Ctrl+X";
+        add(L"Copy", Command::EditCopy, IconId::None, false, false, has_selection);
+        items.back().shortcut = L"Ctrl+C";
+        add_sep();
         add(L"Paste", Command::EditPaste, IconId::None, false, false, can_paste);
+        items.back().shortcut = L"Ctrl+V";
+        add_sep();
+        add(L"Select All", Command::EditSelectAll, IconId::None, false, false, active_edit_has_text());
+        items.back().shortcut = L"Ctrl+A";
         break;
     }
     case MenuKind::Context: {
@@ -3708,6 +3950,9 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         add(L"Properties", Command::CtxProperties, IconId::None, false, false, single);
         break;
     }
+    case MenuKind::NavContext:
+        add(L"Unpin from Quick access", Command::CtxUnpinQuickAccess);
+        break;
     case MenuKind::OpenWithSub:
         add(L"Choose another app", Command::CtxOpenWith);
         add(L"Notepad", Command::CtxEditNotepad);
@@ -3728,7 +3973,8 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind) const
         add_sep();
         const int main_last = static_cast<int>(core::ColumnId::Title);
         for (const core::ColumnPref& pref : columns_) {
-            if (pref.id < 0 || pref.id > main_last)
+            if (pref.id < 0 ||
+                (pref.id > main_last && pref.id != static_cast<int>(core::ColumnId::FolderSize)))
                 continue;
             const core::ColumnId id = static_cast<core::ColumnId>(pref.id);
             const bool is_name = id == core::ColumnId::Name;
@@ -3814,13 +4060,30 @@ void ExplorerApp::execute_command(Command command, int data)
     }
     case Command::MoreDefaultManager: {
         const bool want = !platform_.shell_default_manager();
-        const core::OpResult r = platform_.set_shell_integration(platform_.shell_folder_verb_registered(), want);
-        if (r.ok)
-            set_notice(want ? L"LightExplorer is now the default file manager."
-                            : L"Restored Windows Explorer as the default file manager.");
-        else
+        core::OpResult r = platform_.set_shell_integration(platform_.shell_folder_verb_registered(), want);
+        if (r.ok && platform_.shell_default_manager() != want) {
+            r.ok = false;
+            r.error = L"Windows did not keep the default file manager change.";
+        }
+        if (!r.ok) {
             report_operation_error(L"Explorer integration failed",
                                    r.error.empty() ? L"Could not update the default file manager." : r.error);
+            break;
+        }
+        const core::OpResult pin = platform_.set_taskbar_integration(want);
+        if (!pin.ok) {
+            // Folder/drive defaults were applied, but Windows blocked the taskbar shortcut change.
+            report_operation_error(
+                L"Taskbar shortcut needs one manual step",
+                std::wstring(want ? L"LightExplorer is now the default file manager. "
+                                  : L"Windows Explorer is the default file manager. ") +
+                    (pin.error.empty()
+                         ? L"Right-click LightExplorer in Start and choose Pin to taskbar."
+                         : pin.error));
+        } else {
+            set_notice(want ? L"LightExplorer is now the default file manager."
+                            : L"Restored Windows Explorer as the default file manager.");
+        }
         break;
     }
     case Command::MoreShowInTaskbar:
@@ -3838,6 +4101,10 @@ void ExplorerApp::execute_command(Command command, int data)
     case Command::CtxOpen:
     case Command::CtxOpenNewTab:
     case Command::CtxOpenNewWindow:
+    case Command::CtxUnpinQuickAccess:
+        if (!nav_context_path_.empty())
+            unpin_path(nav_context_path_);
+        break;
     case Command::CtxPinFavorite:
     case Command::CtxRunAsAdmin:
     case Command::CtxShare:
@@ -3857,7 +4124,10 @@ void ExplorerApp::execute_command(Command command, int data)
         else if (command == Command::CtxCreateShortcut) cmd_create_shortcut_selected();
         break;
     }
+    case Command::EditCut: edit_copy_or_cut(true); break;
+    case Command::EditCopy: edit_copy_or_cut(false); break;
     case Command::EditPaste: paste_text_into_active_edit(); break;
+    case Command::EditSelectAll: edit_select_all(); break;
     case Command::CtxCopy: copy_selection(false); break;
     case Command::CtxCut: copy_selection(true); break;
     case Command::CtxPaste: paste_clipboard(); break;
@@ -3964,6 +4234,8 @@ std::wstring ExplorerApp::column_value(const core::FileEntry& entry, core::Colum
         const std::wstring ext = core::extension_lower(entry.name);
         return ext.empty() ? std::wstring(L"\u2014") : ext;
     }
+    case core::ColumnId::FolderSize:
+        return folder_size_display(entry);
     case core::ColumnId::Attributes: {
         if (entry.attrs == 0)
             return L"\u2014";
@@ -4009,6 +4281,123 @@ bool ExplorerApp::column_visible(core::ColumnId id) const
     return p && p->visible;
 }
 
+std::wstring ExplorerApp::folder_size_key(const std::wstring& path)
+{
+    return core::to_lower(path);
+}
+
+bool ExplorerApp::folder_size_ready(const std::wstring& path, uint64_t& bytes) const
+{
+    const auto it = folder_sizes_.find(folder_size_key(path));
+    if (it == folder_sizes_.end() || !it->second.ready)
+        return false;
+    bytes = it->second.bytes;
+    return true;
+}
+
+std::wstring ExplorerApp::folder_size_display(const core::FileEntry& entry) const
+{
+    if (!entry.is_dir || entry.is_drive)
+        return std::wstring();  // label is "Folder size": files/drives stay blank
+    const auto it = folder_sizes_.find(folder_size_key(entry.path));
+    if (it == folder_sizes_.end())
+        return L"Calculating\u2026";
+    if (it->second.ready)
+        return core::format_size(it->second.bytes);
+    if (it->second.failed)
+        return L"\u2014";
+    return L"Calculating\u2026";
+}
+
+void ExplorerApp::cancel_pending_folder_sizes(bool clear_cache)
+{
+    if (!folder_size_tokens_.empty()) {
+        for (auto& kv : folder_size_tokens_) {
+            if (kv.second)
+                platform_.cancel_folder_size(kv.second);
+        }
+        folder_size_tokens_.clear();
+    }
+    ++folder_size_generation_;
+    for (auto it = folder_sizes_.begin(); it != folder_sizes_.end();) {
+        if (clear_cache) {
+            it = folder_sizes_.erase(it);
+        } else if (!it->second.ready && !it->second.failed) {
+            it = folder_sizes_.erase(it);  // pending request cancelled: will re-request later
+        } else {
+            ++it;
+        }
+    }
+}
+
+void ExplorerApp::update_folder_size_requests()
+{
+    if (tabs_.empty())
+        return;
+    TabState& t = tab();
+    if (!column_visible(core::ColumnId::FolderSize) || t.view != core::ViewMode::Details) {
+        if (!folder_size_tokens_.empty())
+            cancel_pending_folder_sizes(false);
+        return;  // column hidden (or not in Details): zero scanning work
+    }
+    if (core::is_this_pc(t.path))
+        return;  // This PC rows are drives, no folder sizes
+    const uint64_t gen = folder_size_generation_;
+    // Only currently enumerated folder rows (filtered/search view) are requested; session
+    // ready/failed values and already pending entries are reused while scrolling/repainting.
+    for (const core::FileEntry& e : t.entries) {
+        if (!e.is_dir || e.is_drive || e.path.empty())
+            continue;
+        const std::wstring key = folder_size_key(e.path);
+        if (folder_sizes_.find(key) != folder_sizes_.end())
+            continue;
+        folder_sizes_.emplace(key, FolderSizeState{});
+        const std::wstring path = e.path;
+        auto token = platform_.request_folder_size(
+            path, [this, gen, key](core::FolderSizeResult result) {
+                on_folder_size_done(gen, key, std::move(result));
+            });
+        if (!token) {
+            auto it = folder_sizes_.find(key);
+            if (it != folder_sizes_.end() && !it->second.ready && !it->second.failed)
+                it->second.failed = true;
+            continue;
+        }
+        const auto state = folder_sizes_.find(key);
+        if (state != folder_sizes_.end() && !state->second.ready && !state->second.failed)
+            folder_size_tokens_[key] = token;
+    }
+}
+
+void ExplorerApp::on_folder_size_done(uint64_t generation, const std::wstring& key,
+                                      core::FolderSizeResult result)
+{
+    if (generation != folder_size_generation_)
+        return;  // stale generation (navigation/refresh/cancel)
+    folder_size_tokens_.erase(key);
+    if (result.cancelled) {
+        auto it = folder_sizes_.find(key);
+        if (it != folder_sizes_.end() && !it->second.ready && !it->second.failed)
+            folder_sizes_.erase(it);
+        return;
+    }
+    FolderSizeState state;
+    if (result.ok) {
+        state.ready = true;
+        state.bytes = result.bytes;
+    } else {
+        state.failed = true;
+    }
+    folder_sizes_[key] = state;
+    if (!tabs_.empty() && tab().sort == core::SortField::FolderSize) {
+        // Re-sort as folder sizes arrive (known values first, pending/unknown last).
+        rebuild_items(active_, true);
+        invalidate();
+    } else {
+        invalidate_async();  // coalesced row repaint
+    }
+}
+
 int ExplorerApp::column_width(core::ColumnId id) const
 {
     const core::ColumnPref* p = column_pref(id);
@@ -4023,7 +4412,8 @@ int ExplorerApp::detail_col_fit_width(core::ColumnId id) const
     const bool sorted = t.view == core::ViewMode::Details && t.sort == core::column_sort_field(id) &&
                         core::column_is_sortable(id);
     const int pad_l = S(kColPadLeft);
-    const int pad_r = S(id == core::ColumnId::Size ? kColPadRightAlign : kColPadRight);
+    const int pad_r =
+        S((id == core::ColumnId::Size || id == core::ColumnId::FolderSize) ? kColPadRightAlign : kColPadRight);
     const int sort_w = sorted ? S(kColSortIndicator) : 0;
     int header = pad_l + static_cast<int>(text_measure(fonts_.sub, core::column_label(id)).cx) + sort_w + pad_r;
     int best = 0;
@@ -4083,6 +4473,7 @@ void ExplorerApp::auto_fit_all_columns()
 void ExplorerApp::reset_default_columns()
 {
     columns_ = core::default_column_prefs();
+    cancel_pending_folder_sizes(false);  // Folder size is hidden by default
     detail_h_scroll_ = 0;
     auto_fit_all_columns();  // fits every visible column including the last; saves + relayout
 }
@@ -4095,6 +4486,12 @@ void ExplorerApp::toggle_column(core::ColumnId id)
     if (!p)
         return;
     p->visible = !p->visible;
+    if (id == core::ColumnId::FolderSize) {
+        if (p->visible)
+            update_folder_size_requests();
+        else
+            cancel_pending_folder_sizes(false);  // column hidden: stop all scanning
+    }
     relayout();
     platform_.save_settings(current_settings());
     invalidate();
@@ -4216,6 +4613,10 @@ void ExplorerApp::apply_columns_dialog()
     columns_dialog_active_ = false;
     columns_pending_.clear();
     clear_hover_state();
+    if (column_visible(core::ColumnId::FolderSize))
+        update_folder_size_requests();
+    else
+        cancel_pending_folder_sizes(false);
     relayout();
     platform_.save_settings(current_settings());
     invalidate();

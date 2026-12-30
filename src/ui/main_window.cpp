@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include <oleacc.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <windowsx.h>
 
@@ -362,6 +363,8 @@ bool MainWindow::create()
     if (!hwnd_)
         return false;
     channel_->store(hwnd_);
+    if (picker_mode_ == 0)
+        DragAcceptFiles(hwnd_, TRUE);  // external shell drops onto the Quick access sidebar
     // Worker threads only touch the shared channel (never MainWindow), so a late completion
     // after shutdown is simply dropped.
     std::shared_ptr<std::atomic<HWND>> channel = channel_;
@@ -1150,6 +1153,32 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             return TRUE;
         }
         return FALSE;
+    }
+    case WM_DROPFILES: {
+        HDROP drop = reinterpret_cast<HDROP>(wparam);
+        if (drop && app_) {
+            POINT pt{ 0, 0 };
+            DragQueryPoint(drop, &pt);
+            std::vector<std::wstring> paths;
+            const UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+            for (UINT i = 0; i < count && i < 64; ++i) {
+                const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                if (len == 0)
+                    continue;
+                std::wstring buf(len + 1, L'\0');
+                if (DragQueryFileW(drop, i, buf.data(), len + 1) == 0)
+                    continue;
+                buf.resize(len);
+                paths.push_back(std::move(buf));
+            }
+            DragFinish(drop);
+            if (!paths.empty())
+                app_->drop_external_paths_at(paths, pt.x, pt.y);
+            return 0;
+        }
+        if (drop)
+            DragFinish(drop);
+        return 0;
     }
     case kWmTask: {
         auto* task = reinterpret_cast<std::function<void()>*>(lparam);

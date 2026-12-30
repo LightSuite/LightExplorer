@@ -18,6 +18,10 @@ bool parse_explorer_cli_flag(const std::wstring& arg, ExplorerCliFlags& flags)
         flags.silent = true;
         return true;
     }
+    if (arg == L"--no-taskbar-pin") {
+        flags.no_taskbar = true;
+        return true;
+    }
     return false;
 }
 
@@ -42,7 +46,7 @@ const wchar_t* explorer_desktop_shortcut_name()
     return L"LightExplorer.lnk";
 }
 
-IntegrationResult run_explorer_integration(Platform& platform, bool enable)
+IntegrationResult run_explorer_integration(Platform& platform, bool enable, bool taskbar)
 {
     IntegrationResult result;
     if (platform.is_dev()) {
@@ -58,10 +62,19 @@ IntegrationResult run_explorer_integration(Platform& platform, bool enable)
         result.message = op.error.empty() ? L"Could not update the Explorer integration." : op.error;
         return result;
     }
+    std::wstring extra;
+    if (taskbar) {
+        const OpResult pin = platform.set_taskbar_integration(enable);
+        if (!pin.ok && !pin.error.empty())
+            extra = L"\n" + pin.error;
+        else if (pin.ok && !pin.info.empty())
+            extra = L"\n" + pin.info;
+    }
     result.exit_code = kExplorerCliOk;
     result.error = false;
-    result.message = enable ? L"LightExplorer is now your default file manager."
-                            : L"Windows Explorer is restored as the default file manager.";
+    result.message = (enable ? L"LightExplorer is now your default file manager."
+                             : L"Windows Explorer is restored as the default file manager.") +
+                     extra;
     return result;
 }
 

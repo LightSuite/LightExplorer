@@ -670,6 +670,94 @@ void FakePlatform::cancel_preview(const std::shared_ptr<core::CancelToken>& toke
         token->cancelled.store(true);
 }
 
+std::shared_ptr<core::CancelToken> FakePlatform::request_folder_size(
+    const std::wstring& path, std::function<void(core::FolderSizeResult)> done)
+{
+    auto token = std::make_shared<core::CancelToken>();
+    ++folder_size_requests;
+    if (defer_folder_sizes) {
+        pending_folder_sizes_.push_back(PendingFolderSize{ path, token, std::move(done) });
+        return token;
+    }
+    core::FolderSizeResult result;
+    result.path = path;
+    const std::wstring k = key(path);
+    if (std::find(folder_size_failures.begin(), folder_size_failures.end(), k) !=
+        folder_size_failures.end()) {
+        result.ok = false;
+    } else {
+        result.bytes = folder_size_values.count(k) ? folder_size_values[k] : 0;
+        result.ok = true;
+    }
+    if (token->cancelled.load()) {
+        result.cancelled = true;
+        result.ok = false;
+    }
+    if (done)
+        done(std::move(result));
+    return token;
+}
+
+void FakePlatform::cancel_folder_size(const std::shared_ptr<core::CancelToken>& token)
+{
+    ++folder_size_cancels;
+    if (token)
+        token->cancelled.store(true);
+}
+
+bool FakePlatform::complete_folder_size(const std::wstring& path)
+{
+    const std::wstring k = key(path);
+    for (auto it = pending_folder_sizes_.begin(); it != pending_folder_sizes_.end(); ++it) {
+        if (key(it->path) != k)
+            continue;
+        PendingFolderSize p = std::move(*it);
+        pending_folder_sizes_.erase(it);
+        core::FolderSizeResult result;
+        result.path = p.path;
+        if (std::find(folder_size_failures.begin(), folder_size_failures.end(), k) !=
+            folder_size_failures.end()) {
+            result.ok = false;
+        } else {
+            result.bytes = folder_size_values.count(k) ? folder_size_values[k] : 0;
+            result.ok = true;
+        }
+        if (p.token && p.token->cancelled.load()) {
+            result.cancelled = true;
+            result.ok = false;
+        }
+        if (p.done)
+            p.done(std::move(result));
+        return true;
+    }
+    return false;
+}
+
+int FakePlatform::complete_pending_folder_sizes()
+{
+    std::vector<PendingFolderSize> pending;
+    pending.swap(pending_folder_sizes_);
+    for (auto& p : pending) {
+        core::FolderSizeResult result;
+        result.path = p.path;
+        const std::wstring k = key(p.path);
+        if (std::find(folder_size_failures.begin(), folder_size_failures.end(), k) !=
+            folder_size_failures.end()) {
+            result.ok = false;
+        } else {
+            result.bytes = folder_size_values.count(k) ? folder_size_values[k] : 0;
+            result.ok = true;
+        }
+        if (p.token && p.token->cancelled.load()) {
+            result.cancelled = true;
+            result.ok = false;
+        }
+        if (p.done)
+            p.done(std::move(result));
+    }
+    return static_cast<int>(pending.size());
+}
+
 void FakePlatform::complete_pending_previews()
 {
     std::vector<PendingPreview> pending;
@@ -1301,6 +1389,29 @@ core::OpResult FakePlatform::set_shell_integration(bool folder_verb, bool defaul
     this->folder_verb = folder_verb;
     this->default_manager = default_manager;
     result.ok = true;
+    return result;
+}
+
+core::OpResult FakePlatform::set_taskbar_integration(bool enable)
+{
+    ops_log.push_back(std::wstring(L"taskbar_integration:") + (enable ? L"1" : L"0"));
+    core::OpResult result;
+    if (dev_flag) {
+        result.error = L"Blocked in DEV sandbox";
+        return result;
+    }
+    if (fail_integration || (enable && fail_taskbar)) {
+        result.ok = false;
+        result.error = taskbar_manual_message;
+        return result;
+    }
+    this->taskbar_integration = enable;
+    if (enable) {
+        this->taskbar_manual_needed = false;
+        result.ok = true;
+    } else {
+        result.ok = true;
+    }
     return result;
 }
 

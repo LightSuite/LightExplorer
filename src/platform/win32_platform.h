@@ -35,6 +35,7 @@ public:
     core::AppIdentity identity() const override { return id_; }
     std::wstring home_dir() const override { return home_; }
     std::wstring known_folder(core::KnownFolder folder) const override;
+    std::wstring onedrive_folder() const override;
     std::wstring local_app_data() const override { return local_app_; }
     std::vector<core::DriveInfo> list_drives() const override;
 
@@ -57,6 +58,9 @@ public:
     std::shared_ptr<core::CancelToken> request_preview(const std::wstring& path, int max_w, int max_h,
                                                        std::function<void(core::PreviewResult)> done) override;
     void cancel_preview(const std::shared_ptr<core::CancelToken>& token) override;
+    std::shared_ptr<core::CancelToken> request_folder_size(
+        const std::wstring& path, std::function<void(core::FolderSizeResult)> done) override;
+    void cancel_folder_size(const std::shared_ptr<core::CancelToken>& token) override;
 
     std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) override;
     bool dir_exists(const std::wstring& path) const override;
@@ -121,6 +125,7 @@ public:
     bool shell_folder_verb_registered() const override;
     bool shell_default_manager() const override;
     core::OpResult set_shell_integration(bool folder_verb, bool default_manager) override;
+    core::OpResult set_taskbar_integration(bool enable) override;
 
     core::Settings load_settings() override;
     void save_settings(const core::Settings& settings) override;

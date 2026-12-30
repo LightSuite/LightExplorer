@@ -247,6 +247,7 @@ void ExplorerApp::paint(Canvas& c)
         paint_status(c);
     else
         paint_picker_footer(c);
+    paint_drag_overlay(c);
     paint_rename_overlay(c);
     paint_menus(c);
     if (picker_mode_ == 0) {
@@ -526,6 +527,13 @@ void ExplorerApp::paint_nav_row(Canvas& c)
                DT_LEFT | DT_END_ELLIPSIS, theme_.search_placeholder);
         if (search_focus_ && caret_visible())
             c.fill_rect(text_l, sr.top + S(7), text_l + std::max(1, S(1)), sr.bottom - S(9), theme_.text);
+    } else if (search_focus_ && search_replace_) {
+        const int tw = static_cast<int>(text_measure(fonts_.breadcrumb, t.search).cx);
+        const int avail = text_r - text_l;
+        const int sel_w = std::max(S(4), std::min(tw, avail));
+        c.fill_rect(text_l - S(2), sr.top + S(4), text_l + sel_w + S(2), sr.bottom - S(4), theme_.edit_selection);
+        c.text(fonts_.breadcrumb, t.search, RECT{ text_l, sr.top, text_r, sr.bottom },
+               DT_LEFT | DT_END_ELLIPSIS, theme_.edit_selection_text);
     } else {
         c.text(fonts_.breadcrumb, t.search, RECT{ text_l, sr.top, text_r, sr.bottom },
                DT_LEFT | DT_END_ELLIPSIS, theme_.text);
@@ -898,6 +906,38 @@ void ExplorerApp::paint_picker_overlays(Canvas& c)
             ow_button(layout_.picker_overwrite_no, L"No", false, Hit::Kind::PickerOverwriteNo);
         }
     }
+}
+
+void ExplorerApp::paint_drag_overlay(Canvas& c)
+{
+    if (!item_drag_active_)
+        return;
+    const bool over = item_drag_over_sidebar_ && show_nav_pane_;
+    if (over) {
+        const RECT n = layout_.nav_pane;
+        const int l = static_cast<int>(n.left) + S(1);
+        const int r = static_cast<int>(n.right) - S(1);
+        c.fill_rect_alpha(l, n.top, r, n.bottom, theme_.accent, 28);
+        const int th = std::max(1, S(2));
+        c.fill_rect(l, n.top, r, n.top + th, theme_.accent);
+        c.fill_rect(l, n.bottom - th, r, n.bottom, theme_.accent);
+        c.fill_rect(l, n.top, l + th, n.bottom, theme_.accent);
+        c.fill_rect(r - th, n.top, r, n.bottom, theme_.accent);
+    }
+    const int count = static_cast<int>(item_drag_paths_.size());
+    std::wstring label = count == 1 ? std::wstring(L"Pin to Quick access")
+                                    : L"Pin " + std::to_wstring(count) + L" items to Quick access";
+    const int tw = static_cast<int>(text_measure(fonts_.body, label).cx);
+    const int bw = tw + S(24);
+    const int bh = S(30);
+    int x = item_drag_pos_.x + S(14);
+    int y = item_drag_pos_.y + S(14);
+    x = std::clamp(x, S(4), std::max(S(4), client_w_ - bw - S(4)));
+    y = std::clamp(y, S(4), std::max(S(4), client_h_ - bh - S(4)));
+    c.boxed(x, y, x + bw, y + bh, S(6), theme_.menu_bg,
+            over ? theme_.accent : theme_.dialog_border);
+    c.text(fonts_.body, label, RECT{ x, y, x + bw, y + bh },
+           DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.menu_text);
 }
 
 void ExplorerApp::paint_nav_pane(Canvas& c)
@@ -1318,7 +1358,7 @@ void ExplorerApp::paint_details_header(Canvas& c)
                                RECT{ cx, col.rect.top, cx + S(14), col.rect.bottom }, text_color);
             }
         }
-        if (i + 1 < layout_.detail_cols.size() && col.rect.right < hdr.right && col.rect.right > hdr.left) {
+        if (col.rect.right <= hdr.right && col.rect.right > hdr.left) {
             const bool hot = (hover_.kind == Hit::Kind::DetailDivider && hover_.index == static_cast<int>(i)) ||
                              (column_resize_active_ && column_resize_id_ == col.id);
             const int edge = col.rect.right;
@@ -1408,14 +1448,11 @@ void ExplorerApp::paint_content(Canvas& c)
     }
     c.clear_clip();
 
-    // "Devices and drives" group header (steel blue, 15 px regular) with chevron.
+    // "Devices and drives" group header (steel blue, 15 px regular), left-aligned like the
+    // other group headers; no stray disclosure glyph in This PC.
     if (this_pc && t.search.empty()) {
-        const int cs = S(12);
-        draw_glyph(c, fonts_.glyph_small, glyph::ChevronDown,
-                   RECT{ vp.left - S(10), vp.top + S(2), vp.left - S(10) + cs, vp.top + S(2) + cs },
-                   theme_.text_secondary);
         c.text(fonts_.group, L"Devices and drives",
-               RECT{ vp.left + S(16), vp.top, vp.right - S(8), vp.top + S(24) },
+               RECT{ vp.left + S(8), vp.top, vp.right - S(8), vp.top + S(24) },
                DT_LEFT | DT_END_ELLIPSIS, theme_.group_header);
     }
     if (details)
@@ -1986,12 +2023,19 @@ void ExplorerApp::paint_rename_overlay(Canvas& c)
         return;
     c.boxed(edit.left, edit.top, edit.right, edit.bottom, S(2), theme_.edit_bg, theme_.accent);
     const RECT tr{ edit.left + S(6), edit.top, edit.right - S(6), edit.bottom };
-    c.text(fonts_.item, rename_text_, tr, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
     const int tw = static_cast<int>(text_measure(fonts_.item, rename_text_).cx);
     const int avail = rect_w(tr);
-    const int caret_x = tr.left + std::min(std::max(0, tw + S(1)), std::max(0, avail - S(1)));
-    if ((rename_text_.empty() || tw <= avail) && caret_visible())
-        c.fill_rect(caret_x, edit.top + S(5), caret_x + std::max(1, S(1)), edit.bottom - S(5), theme_.text);
+    if (rename_replace_ && !rename_text_.empty()) {
+        const int sel_w = std::max(S(4), std::min(tw, avail));
+        c.fill_rect(tr.left - S(2), edit.top + S(3), tr.left + sel_w + S(2), edit.bottom - S(3),
+                    theme_.edit_selection);
+        c.text(fonts_.item, rename_text_, tr, DT_LEFT | DT_END_ELLIPSIS, theme_.edit_selection_text);
+    } else {
+        c.text(fonts_.item, rename_text_, tr, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+        const int caret_x = tr.left + std::min(std::max(0, tw + S(1)), std::max(0, avail - S(1)));
+        if ((rename_text_.empty() || tw <= avail) && caret_visible())
+            c.fill_rect(caret_x, edit.top + S(5), caret_x + std::max(1, S(1)), edit.bottom - S(5), theme_.text);
+    }
 }
 
 void ExplorerApp::draw_menu(Canvas& c, const Menu& menu, int level)
@@ -2133,7 +2177,8 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, int level)
         if (!it.shortcut.empty()) {
             const int sw = static_cast<int>(text_measure(menu_font, it.shortcut).cx);
             c.text(menu_font, it.shortcut, RECT{ label_l, it.rect.top, short_r, it.rect.bottom },
-                   DT_RIGHT | DT_END_ELLIPSIS, theme_.menu_shortcut);
+                   DT_RIGHT | DT_END_ELLIPSIS,
+                   it.enabled ? theme_.menu_shortcut : theme_.menu_disabled);
             label_r = std::max(label_l, short_r - sw - S(16));
         }
         UiFont f = menu_font;

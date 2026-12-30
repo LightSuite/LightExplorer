@@ -36,6 +36,15 @@ struct ThumbResult {
     bool cancelled = false;
 };
 
+// Recursive directory size for the optional Details "Folder size" column (off by default;
+// only requested while that column is enabled and visible in Details view).
+struct FolderSizeResult {
+    std::wstring path;
+    uint64_t bytes = 0;
+    bool ok = false;
+    bool cancelled = false;
+};
+
 // Preview pane decode result (images/documents/audio art), decoded to fit the pane box.
 enum class PreviewKind {
     None = 0,
@@ -111,6 +120,7 @@ struct OpResult {
     bool cancelled = false;  // user dismissed a native shell confirmation/operation
     std::wstring path;
     std::wstring error;
+    std::wstring info;  // optional extra status/warning shown on success
 };
 
 // In-app update results (GitHub Releases; network/download/install blocked in DEV).
@@ -161,6 +171,9 @@ public:
     virtual AppIdentity identity() const = 0;
     virtual std::wstring home_dir() const = 0;
     virtual std::wstring known_folder(KnownFolder folder) const = 0;
+    // Resolved existing OneDrive sync folder (env vars, registry Accounts\UserFolder, fallback
+    // home\OneDrive); empty when the user has no valid OneDrive folder.
+    virtual std::wstring onedrive_folder() const = 0;
     virtual std::wstring local_app_data() const = 0;
     virtual std::vector<DriveInfo> list_drives() const = 0;
 
@@ -192,6 +205,12 @@ public:
                                                          int max_h,
                                                          std::function<void(PreviewResult)> done) = 0;
     virtual void cancel_preview(const std::shared_ptr<CancelToken>& token) = 0;
+    // Optional Details "Folder size" column: recursive directory size computed off the UI
+    // thread (skips reparse points/access errors, bounded). Zero requests while the column is
+    // hidden. Stale completions are ignored by the caller's generation token.
+    virtual std::shared_ptr<CancelToken> request_folder_size(
+        const std::wstring& path, std::function<void(FolderSizeResult)> done) = 0;
+    virtual void cancel_folder_size(const std::shared_ptr<CancelToken>& token) = 0;
 
     virtual std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) = 0;
     virtual bool dir_exists(const std::wstring& path) const = 0;
@@ -284,6 +303,7 @@ public:
     virtual bool shell_folder_verb_registered() const = 0;
     virtual bool shell_default_manager() const = 0;
     virtual OpResult set_shell_integration(bool folder_verb, bool default_manager) = 0;
+    virtual OpResult set_taskbar_integration(bool enable) = 0;
 
     virtual Settings load_settings() = 0;
     virtual void save_settings(const Settings& settings) = 0;
@@ -292,7 +312,7 @@ public:
 // Applies the CLI/menu Explorer integration toggle through the Platform seam. Enable registers
 // our verbs and selects LightExplorer as the default file manager; disable restores Windows
 // Explorer defaults and removes our verbs/default selection. DEV always returns exit code 3.
-IntegrationResult run_explorer_integration(Platform& platform, bool enable);
+IntegrationResult run_explorer_integration(Platform& platform, bool enable, bool taskbar = true);
 
 // Real shell icon provider contract (implemented in src/platform/shell_icons.cpp; tests use
 // nullptr to fall back to vector icons).

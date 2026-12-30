@@ -2,7 +2,19 @@
 
 Reference map of automated checks. `PASS` means the check ran and passed in
 `build\LightExplorer-tests.exe`, `build\LightExplorerRender.exe` or the real-fixture
-`build\LightExplorerPreview.exe` harness (2026-12-29, v0.1.32: preview-off zero preview
+`build\LightExplorerPreview.exe` harness (2026-12-30, v0.1.42: Details header closing separator after last visible column, This PC "Devices and drives" stray chevron removed, Quick access Explorer pin import keeps OneDrive/cloud pins even when non-hydrated/unqueried and mixed local+OneDrive pins (dedupe/existing preserved/re-import idempotent/setup same path), drag-to-pin file/folder onto sidebar with threshold/floating hint/sidebar highlight/Esc+capture-loss cancel/multi-selection/persisted reload/duplicate ignored/missing-path prune/known+cloud pins preserved/external drop/sidebar Unpin context menu; 2026-12-30, v0.1.40: text edit context menu
+Cut/Copy/Paste/Select All with Ctrl+X/C/V/A/Shift+Insert in address/search/rename/picker,
+shortcut-fit width, enablement, file-list shortcuts unaffected, folder-size FakePlatform
+seam; optional Details "Folder size" column default off with async requests/cancel/cache/
+refresh invalidation/sort known-first unknown-last/alignment/persistence; 2026-12-30, v0.1.39: `taskbar_pin` clean-profile
+hijack/repair/own/create + restore plans (backup wins, synthesized recreate, user pin kept,
+uninstall removes own pin) and `taskbar_restore.*`, `taskbar_pin.explorer_cache`,
+`taskbar_favorites_contains`; CLI `--no-taskbar-pin`, `set_taskbar_integration` on/off,
+manual-pin fallback message and Options error-dialog flow (`fileops.integration_default_*`),
+toggle verification; OneDrive `resolve_onedrive_folder` env order/missing-fallthrough/
+commercial/registry UserFolder/home fallback/omit invalid (6 checks); DPI single-scale at
+100/125/150/200% (`columns.*_dpi_fonts_metrics_scale_once`, `uiscale.1080p_125pct_fit`,
+`uiscale.1440p_150pct`, render variants `light-120`/`dark-120`; 2026-12-29, v0.1.32: preview-off zero preview
 work/cache/tokens/settle/timers + lazy on, source-only preview cache key path+mtime+size,
 raster master 1280 decode once + paint-time bilinear fit (no re-decode on divider drag/window
 resize), debounced 180ms vector PDF/AI/Office re-render (host timer, cancel superseded),
@@ -43,7 +55,9 @@ v0.1.10 native IFileOperation delete dialog, Explorer `- Copy` collision names, 
 context menu metrics, submenu flip/clamp/scroll/keyboard anchoring, shell type names, native
 error task dialog, Fluent toolbar glyphs).
 
-## Pure core + FakePlatform (`build\LightExplorer-tests.exe`, marker `TEST_OK 312 checks`)
+## Pure core + FakePlatform (`build\LightExplorer-tests.exe`, marker `TEST_OK 348 checks`)
+- v0.1.42: `pins.path_under_folder` (case-insensitive separator-boundary OneDrive containment), `pins.keep_cloud_and_existing_folders` (missing OneDrive/cloud paths and cloud-attribute folders kept; missing local paths/plain files rejected); flow `pin_drag` 15/0 and Folder Options import checks cover mixed local+OneDrive pins, existing pins preserved, dedupe/idempotence, drag threshold/drop/multi-select/folder/duplicate/reload/cancel/external drop/sidebar unpin/missing prune.
+- v0.1.40: `folder_size.column_defaults_off` (hidden/off default, label "Folder size", width 120, sortable), `folder_size.persist` (visible+width+order roundtrip), `folder_size.sort_asc_unknown_last` / `folder_size.sort_desc_unknown_last`, `fake.folder_size_pending/complete/cancel`.
 - v0.1.36: `settings.secondary_shared_merge`, `settings.primary_stale_shared_merge`, `settings.primary_session_save_preserves_shared` (`merge_settings_on_save` shared-key read-modify-write against a baseline), `settings.unique_temp_path` (pid/tid/seq atomic-write temp sibling).
 - Folder Options + launch policy v0.1.35: `launch.quote_plain/quote_spaces/quote_drive_root/quote_trailing_backslash`, `launch.new_window_args_root/args_space`, `launch.secondary_preserves_session` + `launch.secondary_keeps_preferences` (`merge_secondary_settings`), `hover_select.gate` (single-click settled-view fresh-move gate).
 - Folder Options + launch policy (0.1.34): `folder_options.defaults` (matches prior behavior),
@@ -121,7 +135,9 @@ error task dialog, Fluent toolbar glyphs).
   on/off, sync enum, 4:3 thumbnails, archive logs (compress/extract, new window, folder
   options, add network location).
 
-## Windowless harness flows (`--flows build\qa\flows`, 19 flows incl. `folder_options` + `state_machine`; v0.1.37 `FLOWS_DONE flows=19 checks=602 failures=0` on the full matrix)
+## Windowless harness flows (`--flows build\qa\flows`, 22 flows incl. `folder_options` + `state_machine` + `folder_size` + `pin_drag`; targeted v0.1.42 `folder_options` 54/0, `pin_drag` 15/0; full all-flow run has 6 pre-existing failures outside this scope: `fileops.context_open`, `state_machine.search_focus_owns_editing_keys`, and `columns.*_hide_show` x4 expecting the stale 15-item header menu instead of 16 with Folder size)
+- v0.1.42: `pin_drag` 15/0 (drag threshold + sidebar highlight, drop pins file path/name persisted, known pins preserved, reload restore, duplicate ignored, multi-selection drag, folder drag, Esc/capture-loss cancel, external drop outside ignored/inside pins, sidebar right-click Unpin from Quick access, missing path pruned while known/OneDrive cloud pins survive, mixed local+OneDrive Explorer import + idempotence); render `pin_drag_light-96.png` inspected (sidebar accent highlight + "Pin to Quick access" hint; Details header closing separator), `thispc_light-96.png` inspected (no stray chevron; left-aligned "Devices and drives"), `details_columns_light-96.png` inspected (last Size column right separator).
+- v0.1.40: `edit_context` 16/0 (`address_open_selected`, menu items/shortcuts/separators, empty-clipboard enablement, width-fits-shortcuts, paste replaces selection, cut/copy disabled without selection, address keyboard Ctrl+A/C/X + Shift+Insert + selection typing, search menu/keyboard/Select All/Cut, file-list Ctrl+C unaffected, rename right-click menu + keyboard, picker field menu + keyboard); `folder_size` 14/0 (hidden default zero requests, Details still zero, enable requests 7 folders + persists, pending `Calculating…`, ready `format_size`, repaint/scroll no re-request, failed `—`, single-source alignment, sort known first/unknown last + auto re-sort on arrival, navigation cancels pending and reuses ready cache, refresh clears cache, hide cancels pending and persists off). Renders `edit_menu_light-96.png` + `folder_size_light-96.png` inspected clean.
 - v0.1.38 (source-added; build/flows/renders NOT RUN, unverified): `fileops` address-bar paste
   (`address_paste_ctrl_v`, `address_paste_shift_insert`,
   `address_paste_not_shadowed_by_file_clipboard`, `address_paste_context_menu`,
@@ -351,7 +367,7 @@ error task dialog, Fluent toolbar glyphs).
   (readable document/table/slide, ZIP summary/tree rows/ellipsis/encrypted/empty/+N more,
   large 144 DPI crisp).
 - `all` matrix: 24 PNGs (light/dark x 96/144) — `RENDER_OK images=24`.
-- Extras: `details`, `details_group`, `group_grid`, `context` (richer Win11 file menu),
+- Extras: `pin_drag` (Details Documents, dragging Welcome.txt over sidebar: accent drop highlight + floating "Pin to Quick access" hint; light-96 inspected), `details`, `details_group`, `group_grid`, `context` (richer Win11 file menu),
   `context_bg` (empty-background Win11 context menu), `more_menu`,
   `show_sub`, `tiles`, `list`, `content`, `medium`, `small`, `xl`, `search`, `rename`,
   `home`, `marquee`, `caption_hover` (close), `caption_hover_min`, `caption_hover_max`,
@@ -449,10 +465,14 @@ error task dialog, Fluent toolbar glyphs).
   - Caption buttons verified in render at 96 and 144 DPI + real DEV captures.
 
 ## Not covered automatically / pending
-- Real HKCU `--explorer-on/off` and setup install/uninstall runtime were not executed in this
-  pass (DEV walls; never touch real HKCU in tests). CLI parsing/conflict/DEV/error paths and
-  idempotent FakePlatform flows are covered by `test_main`; production registry write is code
-  reviewed only. Setup shortcut creation/cleanup uses the tested shared spec list.
+- Real HKCU `--explorer-on/off` and setup install runtime: v0.1.39 delivery installed on this
+  PC and verified `HKCU\Software\Classes\Directory\shell`/`Drive\shell`=`LightExplorer.Open`
+  with commands pointing at the installed exe and folder ShellExecute opening LightExplorer
+  (no Explorer window). Uninstall runtime and the fresh-profile `File Explorer.lnk` hijack
+  branch (backup, rewrite, AUMID grouping) remain live-unverified on a clean Win11 PC; plan,
+  backup/restore and FakePlatform seams are covered by `test_main`/flows. Restart/upgrade
+  restore of a pre-existing taskbar Explorer pin is code-reviewed only. Setup shortcut
+  creation/cleanup uses the tested shared spec list.
 - Real-disk file operations, zip compress/extract (tar.exe), rotation and setup runtime need
   manual production verification; flows use FakePlatform.
 - Real Recycle Bin restore (`Win32Platform::undo_delete` via IFileOperation on the Recycle
@@ -482,8 +502,12 @@ error task dialog, Fluent toolbar glyphs).
   and `show_window` command consumption were not executed against a live LightSuite hub;
   FakePlatform covers publishing fields, dirty skip + heartbeat, command drain, DEV no-op
   and clear-on-exit. `shutdown` removes `explorer.state`; Suite also treats dead PIDs stale.
-- Recursive search, Share flyout, drag & drop, zip browsing, Office New templates, marquee
-  auto-scroll remain pending (`docs/pending.md`).
+- Recursive search, Share flyout, general drag-and-drop file move/copy (v0.1.42 covers drag-to-pin
+  only), zip browsing, Office New templates, marquee auto-scroll remain pending (`docs/pending.md`).
+  OneDrive Quick access pin import is covered by core/FakePlatform seams and a read-only local
+  shell probe (this PC currently has no linked OneDrive folder); non-hydrated OneDrive pins were
+  not live-verified on a synced account. External WM_DROPFILES wiring is build/code-verified and
+  `drop_external_paths_at` is flow-tested; real shell drag from Explorer was not live-driven.
 - `expref/02_fixture_default.png` was not present in this environment; caption metrics were
   matched to the transcribed Win11 reference (46x32 hit rect, ~10 px glyphs, 1 px stroke).
 - Dark-144 and several extra renders were generated in the matrix but not individually

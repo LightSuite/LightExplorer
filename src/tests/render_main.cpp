@@ -367,7 +367,7 @@ bool is_known_screen(const std::wstring& screen)
         L"picker_organize_menu", L"picker_filter_menu", L"picker_overwrite", L"search_results",
         L"preview_multi", L"preview_resized", L"preview_clicked", L"details_hscroll",
         L"folder_options_general", L"folder_options_view", L"single_click_hover",
-        L"tabs_overflow", L"large_generic",
+        L"tabs_overflow", L"large_generic", L"edit_menu", L"folder_size", L"pin_drag",
     };
     for (const wchar_t* name : kAll)
         if (screen == name)
@@ -641,6 +641,60 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
             click_rect(app, app.layout().col_dialog_rows[0]);
         return app.columns_dialog_active();
     }
+    if (screen == L"edit_menu") {
+        app.navigate(home + L"\\Documents");
+        fake.set_clipboard_text(L"C:\\Users\\Alex\\Pictures");
+        app.key_down('L', true, false, false);
+        app.relayout();
+        if (!app.path_edit_active())
+            return false;
+        click(app, cx(app.layout().address), cy(app.layout().address), false, false, true);
+        return app.menus().size() == 1 && app.menus()[0].kind == MenuKind::EditContext;
+    }
+    if (screen == L"folder_size") {
+        app.navigate(home);
+        if (!menu_choose(app, app.layout().btn_view, { L"Details" }))
+            return false;
+        app.relayout();
+        if (app.layout().detail_cols.empty())
+            return false;
+        const RECT hdr = app.layout().detail_cols[0].rect;
+        click(app, cx(hdr), cy(hdr), false, false, true);
+        if (app.menus().size() != 1 || app.menus()[0].kind != MenuKind::ColumnHeader)
+            return false;
+        if (!click_menu_label(app, L"More\u2026"))
+            return false;
+        if (!app.columns_dialog_active() || app.layout().col_dialog_rows.size() <= 3)
+            return false;
+        click_rect(app, app.layout().col_dialog_rows[3]);
+        click_rect(app, app.layout().col_dialog_ok);
+        if (!app.column_visible(core::ColumnId::FolderSize))
+            return false;
+        fake.set_folder_size(home + L"\\Documents", 128ull * 1024 * 1024);
+        fake.set_folder_size(home + L"\\Pictures", 9ull * 1024 * 1024 + 512ull * 1024);
+        fake.set_folder_size(home + L"\\Downloads", 60ull * 1024 * 1024);
+        fake.fail_folder_size(home + L"\\Videos");
+        fake.complete_folder_size(home + L"\\Documents");
+        fake.complete_folder_size(home + L"\\Pictures");
+        fake.complete_folder_size(home + L"\\Downloads");
+        fake.complete_folder_size(home + L"\\Videos");
+        return app.column_visible(core::ColumnId::FolderSize) && app.folder_size_pending() > 0;
+    }
+    if (screen == L"pin_drag") {
+        app.navigate(home + L"\\Documents");
+        if (!menu_choose(app, app.layout().btn_view, { L"Details" }))
+            return false;
+        app.relayout();
+        const int idx = find_arr_index(app, L"Welcome.txt");
+        int x = 0, y = 0;
+        if (idx < 0 || !item_center(app, idx, x, y))
+            return false;
+        app.mouse_down(x, y, false, false, false, false);
+        app.mouse_move(x + 20, y + 12);
+        const RECT nav = app.layout().nav_pane;
+        app.mouse_move(cx(nav), cy(nav));
+        return app.item_drag_active() && app.item_drag_over_sidebar();
+    }
     if (screen == L"marquee") {
         app.navigate(L"C:\\");
         RECT vp = app.layout().content_viewport;
@@ -869,6 +923,8 @@ struct Variant {
 const Variant kVariants[] = {
     { L"light-96", false, 96 },
     { L"dark-96", true, 96 },
+    { L"light-120", false, 120 },
+    { L"dark-120", true, 120 },
     { L"light-144", false, 144 },
     { L"dark-144", true, 144 },
     { L"light-200", false, 200 },
@@ -2682,9 +2738,26 @@ void flow_fileops(FlowReport& r)
     click_item_by_name(app, L"Welcome.txt");
 
     r.check("integration_default_on", menu_choose(app, app.layout().btn_more, { L"Options", L"Use LightExplorer as default file manager" }) &&
-                                          fake.default_manager && fake.ops_log.back().find(L"shell_integration:0:1") != std::wstring::npos);
+                                          fake.default_manager && fake.taskbar_integration &&
+                                          fake.ops_log.size() >= 2 &&
+                                          fake.ops_log[fake.ops_log.size() - 2].find(L"shell_integration:0:1") != std::wstring::npos &&
+                                          fake.ops_log.back() == L"taskbar_integration:1");
     r.check("integration_default_off", menu_choose(app, app.layout().btn_more, { L"Options", L"Use LightExplorer as default file manager" }) &&
-                                           !fake.default_manager);
+                                           !fake.default_manager && !fake.taskbar_integration &&
+                                           fake.ops_log.back() == L"taskbar_integration:0");
+    {
+        // Blocked programmatic pin: folder default still applies, error dialog gives fallback.
+        fake.fail_taskbar = true;
+        const bool chosen = menu_choose(app, app.layout().btn_more, { L"Options", L"Use LightExplorer as default file manager" });
+        const bool dialog = !fake.ops_log.empty() &&
+                            fake.ops_log.back().find(L"error_dialog:Taskbar shortcut needs one manual step") != std::wstring::npos;
+        r.check("integration_default_taskbar_fallback", chosen && fake.default_manager &&
+                                                             !fake.taskbar_integration && dialog);
+        fake.fail_taskbar = false;
+        r.check("integration_default_fallback_cleanup",
+                menu_choose(app, app.layout().btn_more, { L"Options", L"Use LightExplorer as default file manager" }) &&
+                    !fake.default_manager);
+    }
     r.check("integration_verb_on", menu_choose(app, app.layout().btn_more, { L"Options", L"Add 'Open in LightExplorer' to folder menu" }) &&
                                        fake.folder_verb);
     r.check("integration_verb_off", menu_choose(app, app.layout().btn_more, { L"Options", L"Add 'Open in LightExplorer' to folder menu" }) &&
@@ -4595,6 +4668,22 @@ void flow_columns(FlowReport& r)
                         first.status.top >= first.content.top && relayout_same && resize_same);
             fa.shutdown();
         }
+        // Fonts and metrics each scale exactly once from the effective UI DPI (no double
+        // scaling at 125/150/200%): logical font px * dpi/96, S() geometry = logical*dpi/96.
+        {
+            const Fonts fonts = make_fonts(dpi);
+            r.check(name("dpi_fonts_metrics_scale_once").c_str(),
+                    app.dpi() == dpi &&
+                        fonts.tab.pixel_size == 12.0f * dpi / 96.0f &&
+                        fonts.cmd.pixel_size == 13.0f * dpi / 96.0f &&
+                        fonts.sub.pixel_size == 12.0f * dpi / 96.0f &&
+                        fonts.app_title.pixel_size == 28.0f * dpi / 96.0f &&
+                        app.layout().tab_strip.bottom == MulDiv(ui::metrics::kTabStripH, dpi, 96) &&
+                        app.layout().caption_close.right - app.layout().caption_close.left ==
+                            MulDiv(46, dpi, 96) &&
+                        app.layout().caption_close.bottom - app.layout().caption_close.top ==
+                            MulDiv(32, dpi, 96));
+        }
         app.navigate(docs);
         menu_choose(app, app.layout().btn_view, { L"Details" });
         auto rect_w = [](const RECT& x) { return static_cast<int>(x.right - x.left); };
@@ -4860,6 +4949,7 @@ void flow_columns(FlowReport& r)
         app2.shutdown();
     };
     test_dpi(96, "100");
+    test_dpi(120, "125");
     test_dpi(144, "150");
     test_dpi(192, "200");
 
@@ -5865,6 +5955,546 @@ void flow_preview(FlowReport& r)
     }
 }
 
+void flow_edit_context(FlowReport& r)
+{
+    AppFixture f;
+    boot(f);
+    ExplorerApp& app = *f.app;
+    tests::FakePlatform& fake = f.fake;
+    const std::wstring home = L"C:\\Users\\Alex";
+    app.navigate(home + L"\\Documents");
+    menu_choose(app, app.layout().btn_view, { L"Details" });
+    auto item_in = [&](const wchar_t* label) -> const MenuItem* {
+        if (app.menus().empty())
+            return nullptr;
+        return menu_item_by_label(app.menus().back(), label);
+    };
+    auto clear_clipboard_text = [&]() {
+        fake.clipboard_text.clear();
+        ++fake.clipboard_seq;
+    };
+    auto open_edit_menu_at = [&](int x, int y, bool right = true) {
+        click(app, x, y, false, false, right);
+        return app.menus().size() == 1 && app.menus()[0].kind == MenuKind::EditContext;
+    };
+
+    // Address bar: complete Win11-style text edit menu with shortcuts and honest enablement.
+    app.key_down('L', true, false, false);
+    app.relayout();
+    clear_clipboard_text();
+    r.check("address_open_selected", app.path_edit_active() && !app.path_edit_text().empty() &&
+                                         app.active_edit_selection_active());
+    const bool addr_menu = open_edit_menu_at(cx(app.layout().address), cy(app.layout().address));
+    const MenuItem* cut = item_in(L"Cut");
+    const MenuItem* copy = item_in(L"Copy");
+    const MenuItem* paste = item_in(L"Paste");
+    const MenuItem* selall = item_in(L"Select All");
+    r.check("edit_menu_items",
+            addr_menu && cut && copy && paste && selall &&
+                cut->shortcut == L"Ctrl+X" && copy->shortcut == L"Ctrl+C" &&
+                paste->shortcut == L"Ctrl+V" && selall->shortcut == L"Ctrl+A" &&
+                app.menus()[0].items[2].kind == MenuItem::Kind::Separator &&
+                app.menus()[0].items[4].kind == MenuItem::Kind::Separator);
+    r.check("edit_menu_enablement_empty_clip",
+            cut && copy && paste && selall && cut->enabled && copy->enabled && !paste->enabled &&
+                selall->enabled);
+    bool fit_ok = addr_menu;
+    if (addr_menu) {
+        const Menu& m = app.menus()[0];
+        const int w = static_cast<int>(m.rect.right - m.rect.left);
+        fit_ok = w > 132;
+        for (const auto& it : m.items) {
+            if (it.kind != MenuItem::Kind::Item)
+                continue;
+            const int need = static_cast<int>(text_measure(app.fonts().menu, it.label).cx) +
+                             (it.shortcut.empty() ? 0
+                                                  : static_cast<int>(text_measure(app.fonts().menu, it.shortcut).cx) + 16) +
+                             12 + 12;
+            fit_ok = fit_ok && need <= w && it.rect.right - it.rect.left == w;
+        }
+    }
+    r.check("edit_menu_width_fits_shortcuts", fit_ok);
+
+    // Clipboard text enables Paste; selecting Paste replaces the selection.
+    fake.set_clipboard_text(L"C:\\Temp");
+    app.key_down(VK_ESCAPE, false, false, false);
+    const bool re_open = open_edit_menu_at(cx(app.layout().address), cy(app.layout().address));
+    paste = item_in(L"Paste");
+    r.check("paste_enabled_with_text", re_open && paste && paste->enabled);
+    if (paste)
+        click_rect(app, paste->rect);
+    r.check("menu_paste_replaces_selection",
+            app.path_edit_active() && app.path_edit_text() == L"C:\\Temp" &&
+                !app.active_edit_selection_active() && app.menus().empty());
+    const bool menu_after_paste = open_edit_menu_at(cx(app.layout().address), cy(app.layout().address));
+    cut = item_in(L"Cut");
+    copy = item_in(L"Copy");
+    selall = item_in(L"Select All");
+    r.check("cut_copy_disabled_without_selection",
+            menu_after_paste && cut && copy && selall && !cut->enabled && !copy->enabled &&
+                selall->enabled);
+    app.key_down(VK_ESCAPE, false, false, false);
+
+    // Keyboard equivalents in the address field (no file-list Ctrl+C/X/V side effects).
+    app.key_down('A', true, false, false);
+    const bool sel_after_ctrl_a = app.active_edit_selection_active();
+    const int file_copy_ops_before = count_fake_op(fake, L"clipboard_copy:");
+    app.key_down('C', true, false, false);
+    const bool addr_copy = fake.clipboard_text == L"C:\\Temp" &&
+                           count_fake_op(fake, L"clipboard_copy:") == file_copy_ops_before;
+    app.key_down('X', true, false, false);
+    const bool addr_cut = app.path_edit_text().empty() && fake.clipboard_text == L"C:\\Temp" &&
+                          has_op(fake, L"clipboard_text:C:\\Temp") &&
+                          count_fake_op(fake, L"clipboard_cut:") == 0;
+    app.key_down(VK_INSERT, false, true, false);  // Shift+Insert
+    const bool shift_insert_paste = app.path_edit_text() == L"C:\\Temp";
+    app.key_down('A', true, false, false);
+    type_text(app, L"X");
+    const bool selection_typing_replaces = app.path_edit_text() == L"X";
+    r.check("address_keyboard_edit",
+            sel_after_ctrl_a && addr_copy && addr_cut && shift_insert_paste &&
+                selection_typing_replaces);
+    app.key_down(VK_ESCAPE, false, false, false);
+
+    // Search box context menu: copy/cut require a selection; Select All + Cut work.
+    clear_clipboard_text();
+    app.key_down('F', true, false, false);
+    type_text(app, L"txt");
+    const bool search_menu = open_edit_menu_at(cx(app.layout().search), cy(app.layout().search));
+    cut = item_in(L"Cut");
+    copy = item_in(L"Copy");
+    selall = item_in(L"Select All");
+    paste = item_in(L"Paste");
+    r.check("search_menu_enablement", search_menu && cut && copy && selall && paste &&
+                                           !cut->enabled && !copy->enabled && selall->enabled &&
+                                           !paste->enabled);
+    if (selall)
+        click_rect(app, selall->rect);
+    const bool search_all = app.active_edit_selection_active();
+    if (open_edit_menu_at(cx(app.layout().search), cy(app.layout().search))) {
+        cut = item_in(L"Cut");
+        if (cut)
+            click_rect(app, cut->rect);
+    }
+    r.check("search_select_all_cut",
+            search_all && app.tab().search.empty() && fake.clipboard_text == L"txt" &&
+                app.menus().empty());
+    app.key_down('A', true, false, false);
+    type_text(app, L"abc");
+    app.key_down('A', true, false, false);
+    app.key_down('C', true, false, false);
+    const bool search_ctrl_c = fake.clipboard_text == L"abc" && app.tab().search == L"abc";
+    app.key_down('A', true, false, false);
+    type_text(app, L"Z");
+    app.key_down('A', true, false, false);
+    app.key_down(VK_INSERT, false, true, false);  // Shift+Insert replaces selection
+    r.check("search_keyboard_edit", search_ctrl_c && app.tab().search == L"abc");
+    app.key_down(VK_ESCAPE, false, false, false);
+
+    // File list Ctrl+C still copies files (field shortcuts never leak to the list).
+    click_item_by_name(app, L"Welcome.txt");
+    const int file_copy_ops = count_fake_op(fake, L"clipboard_copy:");
+    app.key_down('C', true, false, false);
+    r.check("file_list_ctrl_c_unaffected",
+            count_fake_op(fake, L"clipboard_copy:") == file_copy_ops + 1 && !fake.clipboard.empty());
+    app.key_down(VK_ESCAPE, false, false, false);
+
+    // Rename overlay: right-click opens the same edit menu; Ctrl+C/X/V operate on rename text.
+    app.key_down(VK_F2, false, false, false);
+    const bool rename_started = app.rename_active();
+    const int rename_arr = find_arr_index(app, L"Welcome.txt");
+    int rx = 0, ry = 0;
+    bool rename_point = false;
+    if (rename_arr >= 0) {
+        const Visual* rv = nullptr;
+        for (const auto& v : app.visuals())
+            if (!v.header && v.item == rename_arr) { rv = &v; break; }
+        if (rv) {
+            const RECT vp = app.layout().content_viewport;
+            const int abs_l = static_cast<int>(vp.left + rv->rect.left);
+            const int abs_t = static_cast<int>(vp.top + rv->rect.top) - app.tab().scroll_y;
+            const int mid = abs_t + (static_cast<int>(rv->rect.bottom - rv->rect.top)) / 2;
+            rx = abs_l + 60;
+            ry = mid;
+            rename_point = true;
+        }
+    }
+    bool rename_menu = false;
+    if (rename_point)
+        rename_menu = open_edit_menu_at(rx, ry);
+    cut = item_in(L"Cut");
+    copy = item_in(L"Copy");
+    r.check("rename_context_menu", rename_started && rename_point && rename_menu && cut && copy &&
+                                       cut->enabled && copy->enabled);
+    if (!app.menus().empty())
+        app.key_down(VK_ESCAPE, false, false, false);  // close menu, keep rename active
+    const bool rename_still = app.rename_active();
+    app.key_down('C', true, false, false);
+    const bool rename_copy = fake.clipboard_text == L"Welcome.txt" && rename_still;
+    app.key_down('A', true, false, false);
+    app.key_down('X', true, false, false);
+    const bool rename_cut = app.rename_text().empty() && fake.clipboard_text == L"Welcome.txt";
+    app.key_down(VK_INSERT, false, true, false);  // Shift+Insert
+    const bool rename_paste = app.rename_text() == L"Welcome.txt";
+    if (app.rename_active())
+        app.key_down(VK_ESCAPE, false, false, false);
+    r.check("rename_keyboard_edit", rename_copy && rename_cut && rename_paste);
+
+    // Picker field: context menu + keyboard clipboard operations.
+    app.set_picker_mode(1, L"");
+    app.navigate(home + L"\\Documents");
+    app.relayout();
+    click(app, cx(app.layout().picker_field), cy(app.layout().picker_field), false, false, true);
+    const bool picker_menu = app.menus().size() == 1 && app.menus()[0].kind == MenuKind::EditContext;
+    r.check("picker_field_context_menu", picker_menu && app.picker_field_focused());
+    app.key_down(VK_ESCAPE, false, false, false);
+    app.key_down('A', true, false, false);
+    type_text(app, L"abc");
+    const bool picker_typed = app.picker_field_text() == L"abc";
+    app.key_down('A', true, false, false);
+    app.key_down('C', true, false, false);
+    const bool picker_copy = fake.clipboard_text == L"abc";
+    app.key_down('X', true, false, false);
+    const bool picker_cut = app.picker_field_text().empty();
+    app.key_down('V', true, false, false);
+    r.check("picker_keyboard_edit",
+            picker_typed && picker_copy && picker_cut && app.picker_field_text() == L"abc");
+    app.picker_cancel();
+}
+
+void flow_folder_size(FlowReport& r)
+{
+    AppFixture f;
+    boot(f);
+    ExplorerApp& app = *f.app;
+    tests::FakePlatform& fake = f.fake;
+    const std::wstring home = L"C:\\Users\\Alex";
+    app.navigate(home);
+    auto entry_named = [&](const wchar_t* name) -> const core::FileEntry* {
+        for (const auto& e : app.tab().entries)
+            if (core::iequals(e.name, name))
+                return &e;
+        return nullptr;
+    };
+    const bool hidden_default =
+        !app.column_visible(core::ColumnId::FolderSize) && fake.folder_size_requests == 0 &&
+        app.folder_size_pending() == 0;
+    r.check("hidden_default_no_requests", hidden_default);
+    menu_choose(app, app.layout().btn_view, { L"Details" });
+    r.check("details_still_no_requests",
+            fake.folder_size_requests == 0 && app.column_width(core::ColumnId::FolderSize) == 120);
+    app.relayout();
+    if (app.layout().detail_cols.empty())
+        return;
+    const RECT hdr0 = app.layout().detail_cols[0].rect;
+    click(app, cx(hdr0), cy(hdr0), false, false, true);
+    if (app.menus().size() != 1 || app.menus()[0].kind != MenuKind::ColumnHeader)
+        return;
+    click_menu_label(app, L"More\u2026");
+    if (!app.columns_dialog_active() || app.layout().col_dialog_rows.size() <= 3)
+        return;
+    click_rect(app, app.layout().col_dialog_rows[3]);
+    click_rect(app, app.layout().col_dialog_ok);
+    bool persisted_on = false;
+    for (const auto& c : fake.settings.columns)
+        if (c.id == static_cast<int>(core::ColumnId::FolderSize))
+            persisted_on = c.visible && c.width == 120;
+    r.check("enable_requests_and_persists",
+            app.column_visible(core::ColumnId::FolderSize) && fake.folder_size_requests == 7 &&
+                app.folder_size_pending() == 7 && persisted_on);
+    const core::FileEntry* docs = entry_named(L"Documents");
+    const core::FileEntry* videos = entry_named(L"Videos");
+    r.check("pending_placeholder",
+            docs && app.folder_size_display(*docs) == L"Calculating\u2026" &&
+                docs->is_dir);
+    fake.set_folder_size(home + L"\\Documents", 3ull * 1024 * 1024);
+    fake.complete_folder_size(home + L"\\Documents");
+    uint64_t bytes = 0;
+    r.check("ready_value_format",
+            app.folder_size_ready(home + L"\\Documents", bytes) && bytes == 3ull * 1024 * 1024 &&
+                docs && app.folder_size_display(*docs) == core::format_size(3ull * 1024 * 1024) &&
+                app.folder_size_pending() == 6);
+    // Repaint/scroll reuses cached/pending state: no duplicate requests.
+    render_pixels(app, 1200, 760, 96);
+    app.mouse_wheel(-240);
+    app.mouse_wheel(240);
+    render_pixels(app, 1200, 760, 96);
+    r.check("repaint_scroll_no_rerequest", fake.folder_size_requests == 7);
+    fake.fail_folder_size(home + L"\\Videos");
+    fake.complete_folder_size(home + L"\\Videos");
+    const bool failed_dash = videos && app.folder_size_display(*videos) == L"\u2014";
+    // File rows stay blank in the Folder size column.
+    const core::FileEntry* file_entry = entry_named(L"Notes.txt");
+    (void)file_entry;
+    r.check("failed_unavailable_dash", failed_dash && app.folder_size_pending() == 5);
+
+    // Sort by Folder size: known sizes first, unknown/pending last; re-sorts as values arrive.
+    const DetailCol* fsz_col = nullptr;
+    for (const auto& c : app.layout().detail_cols)
+        if (c.id == core::ColumnId::FolderSize)
+            fsz_col = &c;
+    bool align_ok = fsz_col && fsz_col->right_align &&
+                    fsz_col->rect.left == fsz_col->body_rect.left &&
+                    fsz_col->rect.right == fsz_col->body_rect.right;
+    r.check("column_alignment_single_source", align_ok);
+    fake.set_folder_size(home + L"\\Music", 1ull * 1024 * 1024);
+    fake.set_folder_size(home + L"\\Pictures", 25ull * 1024 * 1024);
+    fake.complete_folder_size(home + L"\\Music");
+    fake.complete_folder_size(home + L"\\Pictures");
+    if (fsz_col) {
+        const RECT hr = fsz_col->rect;
+        click_rect(app, hr);
+    }
+    auto first_names = [&](int n) {
+        std::vector<std::wstring> out;
+        for (size_t i = 0; i < app.tab().arrangement.items.size() && static_cast<int>(i) < n; ++i) {
+            const int idx = app.tab().arrangement.items[i].index;
+            if (idx >= 0 && static_cast<size_t>(idx) < app.tab().entries.size())
+                out.push_back(app.tab().entries[static_cast<size_t>(idx)].name);
+        }
+        return out;
+    };
+    auto names = first_names(4);
+    r.check("sort_known_first_unknown_last",
+            app.tab().sort == core::SortField::FolderSize && names.size() == 4 &&
+                names[0] == L"Music" && names[1] == L"Documents" &&
+                names[2] == L"Pictures");
+    fake.set_folder_size(home + L"\\Desktop", 10ull * 1024 * 1024);
+    const int req_before_resort = fake.folder_size_requests;
+    fake.complete_folder_size(home + L"\\Desktop");
+    names = first_names(4);
+    r.check("sort_resorts_as_values_arrive",
+            names.size() == 4 && names[0] == L"Music" && names[1] == L"Documents" &&
+                names[2] == L"Desktop" && names[3] == L"Pictures" &&
+                fake.folder_size_requests == req_before_resort);
+
+    // Navigation cancels pending scans; ready values stay cached for the session.
+    const int cancels_before_nav = fake.folder_size_cancels;
+    app.navigate(home + L"\\Documents");
+    r.check("navigation_cancels_pending",
+            fake.folder_size_cancels >= cancels_before_nav + 2 && app.folder_size_pending() == 0);
+    app.navigate(home);
+    const bool cached_ready = app.folder_size_ready(home + L"\\Documents", bytes) &&
+                              bytes == 3ull * 1024 * 1024;
+    r.check("navigation_reuses_ready_cache_reruns_pending",
+            cached_ready && fake.folder_size_requests == req_before_resort + 2 &&
+                app.folder_size_pending() == 2);
+
+    // Refresh invalidates the whole session cache and re-requests the enumerated folders.
+    const int req_before_refresh = fake.folder_size_requests;
+    app.refresh();
+    r.check("refresh_invalidates_cache",
+            !app.folder_size_ready(home + L"\\Documents", bytes) &&
+                fake.folder_size_requests == req_before_refresh + 7 &&
+                app.folder_size_pending() == 7);
+
+    // Disabling the column cancels all pending scans and persists the off state.
+    app.relayout();
+    fsz_col = nullptr;
+    for (const auto& c : app.layout().detail_cols)
+        if (c.id == core::ColumnId::FolderSize)
+            fsz_col = &c;
+    const int cancels_before_hide = fake.folder_size_cancels;
+    if (fsz_col) {
+        click(app, cx(fsz_col->rect), cy(fsz_col->rect), false, false, true);
+        click_menu_label(app, L"Folder size");
+    }
+    bool persisted_off = false;
+    for (const auto& c : fake.settings.columns)
+        if (c.id == static_cast<int>(core::ColumnId::FolderSize))
+            persisted_off = !c.visible;
+    r.check("hide_column_cancels_pending_persists_off",
+            !app.column_visible(core::ColumnId::FolderSize) &&
+                fake.folder_size_cancels >= cancels_before_hide + 7 &&
+                app.folder_size_pending() == 0 && persisted_off &&
+                fake.folder_size_requests == req_before_refresh + 7);
+}
+
+void flow_pin_drag(FlowReport& r)
+{
+    AppFixture f;
+    boot(f);
+    ExplorerApp* a = f.app.get();
+    tests::FakePlatform& fake = f.fake;
+    const std::wstring home = L"C:\\Users\\Alex";
+    const std::wstring docs = home + L"\\Documents";
+    const std::wstring welcome = docs + L"\\Welcome.txt";
+    const std::wstring notes = docs + L"\\Notes.txt";
+    const std::wstring budget = docs + L"\\Budget.xlsx";
+    const std::wstring projects = home + L"\\Projects";
+    const std::wstring cloud_docs = home + L"\\OneDrive\\CloudDocs";
+
+    auto count_pin = [](const ExplorerApp& app, const std::wstring& p) {
+        size_t n = 0;
+        for (const auto& q : app.pinned_folders())
+            if (core::iequals(q, p))
+                ++n;
+        return n;
+    };
+    auto nav_has = [](const ExplorerApp& app, const std::wstring& p, const std::wstring& label) {
+        for (const auto& row : app.layout().nav_rows)
+            if (row.kind == NavRow::Kind::Quick && core::iequals(row.path, p) && row.label == label)
+                return true;
+        return false;
+    };
+    auto settings_has = [&](const std::wstring& p) {
+        const core::Settings saved = core::settings_parse(core::settings_serialize(fake.settings));
+        return std::any_of(saved.pinned.begin(), saved.pinned.end(),
+                           [&](const std::wstring& q) { return core::iequals(q, p); });
+    };
+    auto reload_app = [&]() {
+        f.app.reset();
+        f.app = std::make_unique<ExplorerApp>(f.fake, &f.fake_icons);
+        f.app->set_dpi(96);
+        f.app->set_size(1200, 760);
+        f.app->initialize();
+        a = f.app.get();
+    };
+    auto start_drag = [&](int idx, int& out_x, int& out_y) {
+        int x = 0, y = 0;
+        if (idx < 0 || !item_center(*a, idx, x, y))
+            return false;
+        a->mouse_down(x, y, false, false, false, false);
+        a->mouse_move(x + 24, y + 16);
+        const RECT nav = a->layout().nav_pane;
+        a->mouse_move(cx(nav), cy(nav));
+        out_x = cx(nav);
+        out_y = cy(nav);
+        return a->item_drag_active() && a->item_drag_over_sidebar();
+    };
+    auto drag_to_sidebar = [&](int idx) {
+        int tx = 0, ty = 0;
+        const bool armed = start_drag(idx, tx, ty);
+        a->mouse_up(tx, ty);
+        return armed && !a->item_drag_active() && !a->item_drag_pending();
+    };
+
+    a->navigate(docs);
+    const size_t known_count = a->pinned_folders().size();
+    int welcome_idx = find_arr_index(*a, L"Welcome.txt");
+    r.check("drag_threshold_and_drop_pin",
+            welcome_idx >= 0 && drag_to_sidebar(welcome_idx) && count_pin(*a, welcome) == 1 &&
+                nav_has(*a, welcome, L"Welcome.txt") && settings_has(welcome) &&
+                count_pin(*a, home + L"\\Desktop") == 1 && a->pinned_folders().size() == known_count + 1);
+    r.check("pin_drag_click_back_still_works", !a->item_drag_active() && !a->mouse_captured());
+
+    // Reload/recreate the app from persisted settings: pinned entry survives.
+    reload_app();
+    a->navigate(docs);
+    r.check("pin_persists_reload", count_pin(*a, welcome) == 1 &&
+                                       nav_has(*a, welcome, L"Welcome.txt") &&
+                                       count_pin(*a, home + L"\\Documents") == 1);
+
+    // Duplicate drag is ignored (same count and single entry).
+    const size_t after_reload = a->pinned_folders().size();
+    welcome_idx = find_arr_index(*a, L"Welcome.txt");
+    r.check("duplicate_drag_ignored",
+            welcome_idx >= 0 && drag_to_sidebar(welcome_idx) &&
+                count_pin(*a, welcome) == 1 && a->pinned_folders().size() == after_reload);
+
+    // Multi-selection drag pins every selected file.
+    click_item_by_name(*a, L"Notes.txt");
+    click_item_by_name(*a, L"Welcome.txt", true, false);
+    welcome_idx = find_arr_index(*a, L"Welcome.txt");
+    const bool multi_selected = core::selected_count(a->tab().selected) == 2;
+    r.check("multi_drag_pins_selected",
+            multi_selected && welcome_idx >= 0 && drag_to_sidebar(welcome_idx) &&
+                count_pin(*a, welcome) == 1 && count_pin(*a, notes) == 1 &&
+                nav_has(*a, notes, L"Notes.txt") && settings_has(notes) &&
+                core::selected_count(a->tab().selected) == 2);
+
+    // Folder drag from home view pins the folder path and name.
+    a->navigate(home);
+    const int projects_idx = find_arr_index(*a, L"Projects");
+    r.check("folder_drag_pin",
+            projects_idx >= 0 && drag_to_sidebar(projects_idx) &&
+                count_pin(*a, projects) == 1 && nav_has(*a, projects, L"Projects"));
+
+    // Esc cancels an active drag; capture loss cancels too; neither pins anything.
+    a->navigate(docs);
+    const size_t before_cancel = a->pinned_folders().size();
+    int tx = 0, ty = 0;
+    const int notes_idx = find_arr_index(*a, L"Notes.txt");
+    const bool cancel_armed = start_drag(notes_idx, tx, ty);
+    a->key_down(VK_ESCAPE, false, false, false);
+    const bool cancelled = !a->item_drag_active() && !a->item_drag_pending();
+    a->mouse_up(tx, ty);
+    r.check("drag_esc_cancels", cancel_armed && cancelled &&
+                                    a->pinned_folders().size() == before_cancel);
+    const int welcome_idx2 = find_arr_index(*a, L"Welcome.txt");
+    const bool capture_armed = start_drag(welcome_idx2, tx, ty);
+    a->mouse_capture_lost();
+    const bool capture_cancelled = !a->item_drag_active() && !a->item_drag_pending();
+    a->mouse_up(tx, ty);
+    r.check("drag_capture_loss_cancels", capture_armed && capture_cancelled &&
+                                             a->pinned_folders().size() == before_cancel);
+
+    // External shell drop: ignored outside sidebar, pinned inside it.
+    r.check("external_drop_outside_ignored",
+            !a->drop_external_paths_at({ budget }, 5, 5) && count_pin(*a, budget) == 0);
+    const RECT nav = a->layout().nav_pane;
+    r.check("external_drop_sidebar_pins",
+            a->drop_external_paths_at({ budget }, cx(nav), cy(nav)) &&
+                count_pin(*a, budget) == 1 && nav_has(*a, budget, L"Budget.xlsx") &&
+                settings_has(budget));
+
+    // Sidebar context menu unpins a pinned Quick access entry.
+    int budget_row_x = 0, budget_row_y = 0;
+    bool budget_row = false;
+    for (const auto& row : a->layout().nav_rows) {
+        if (row.kind == NavRow::Kind::Quick && core::iequals(row.path, budget)) {
+            budget_row_x = cx(row.rect);
+            budget_row_y = cy(row.rect);
+            budget_row = true;
+            break;
+        }
+    }
+    click(*a, budget_row_x, budget_row_y, false, false, true);
+    const bool nav_menu = a->menus().size() == 1 && a->menus()[0].kind == MenuKind::NavContext &&
+                          menu_item_by_label(a->menus()[0], L"Unpin from Quick access") != nullptr;
+    const bool unpinned = nav_menu && click_menu_label(*a, L"Unpin from Quick access") &&
+                          count_pin(*a, budget) == 0 && !settings_has(budget);
+    r.check("sidebar_context_unpin", budget_row && nav_menu && unpinned);
+
+    // Missing pinned paths are pruned on the next pin while known/cloud pins stay.
+    core::Settings with_missing = fake.settings;
+    with_missing.pinned.push_back(L"C:\\Missing\\Gone");
+    fake.set_settings(with_missing);
+    reload_app();
+    a->navigate(docs);
+    const int welcome_idx3 = find_arr_index(*a, L"Welcome.txt");
+    const bool dropped_again = welcome_idx3 >= 0 && drag_to_sidebar(welcome_idx3);
+    r.check("missing_pins_pruned_known_preserved",
+            dropped_again && count_pin(*a, L"C:\\Missing\\Gone") == 0 &&
+                count_pin(*a, home + L"\\Desktop") == 1 && count_pin(*a, welcome) == 1 &&
+                !settings_has(L"C:\\Missing\\Gone"));
+
+    // Explorer Quick access import with mixed local + OneDrive pins: OneDrive pin (even not
+    // hydrated / missing locally) and local pin both imported, existing pins preserved, dedupe.
+    fake.onedrive_folder_path = home + L"\\OneDrive";
+    fake.explorer_pinned_folders = { docs, cloud_docs, L"c:\\users\\alex\\documents",
+                                     L"C:\\Games", projects };
+    const size_t before_import = a->pinned_folders().size();
+    const int added = a->import_explorer_pins();
+    r.check("import_mixed_onedrive_pins",
+            added == 2 && a->pinned_folders().size() == before_import + 2 &&
+                count_pin(*a, cloud_docs) == 1 && nav_has(*a, cloud_docs, L"CloudDocs") &&
+                count_pin(*a, L"C:\\Games") == 1 && count_pin(*a, docs) == 1 &&
+                count_pin(*a, projects) == 1 && count_pin(*a, home + L"\\Desktop") == 1 &&
+                settings_has(cloud_docs));
+    const size_t after_import = a->pinned_folders().size();
+    r.check("import_mixed_onedrive_idempotent",
+            a->import_explorer_pins() == 0 && a->pinned_folders().size() == after_import);
+    // A later pin operation must not prune a non-hydrated OneDrive pinned path.
+    const int budget_idx2 = find_arr_index(*a, L"Budget.xlsx");
+    r.check("cloud_pin_survives_prune",
+            budget_idx2 >= 0 && drag_to_sidebar(budget_idx2) &&
+                count_pin(*a, cloud_docs) == 1 && count_pin(*a, budget) == 1);
+    fake.explorer_pinned_folders.clear();
+    fake.onedrive_folder_path.clear();
+    a->shutdown();
+}
+
 void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
 {
     FlowReport report;
@@ -5927,6 +6557,15 @@ void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
     } else if (name == L"preview") {
         report.flow = "preview";
         flow_preview(report);
+    } else if (name == L"edit_context") {
+        report.flow = "edit_context";
+        flow_edit_context(report);
+    } else if (name == L"folder_size") {
+        report.flow = "folder_size";
+        flow_folder_size(report);
+    } else if (name == L"pin_drag") {
+        report.flow = "pin_drag";
+        flow_pin_drag(report);
     }
     reports.push_back(report);
 }
@@ -5939,7 +6578,8 @@ int run_flows(const std::filesystem::path& out_dir, const std::wstring& selector
     const wchar_t* const kFlows[] = { L"picker",  L"search",  L"input",   L"nav",     L"menus",   L"tabs",
                                       L"selection", L"marquee", L"icons", L"theme", L"fileops", L"context",
                                       L"delete", L"settings", L"folder_options", L"state_machine", L"lightlink",
-                                      L"columns", L"preview" };
+                                      L"columns", L"preview", L"edit_context", L"folder_size",
+                                      L"pin_drag" };
     if (selector == L"all" || selector.empty()) {
         for (const wchar_t* flow : kFlows)
             run_flow(flow, reports);

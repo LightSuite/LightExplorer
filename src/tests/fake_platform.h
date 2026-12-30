@@ -22,6 +22,7 @@ public:
     core::AppIdentity identity() const override { return core::app_identity(dev_flag); }
     std::wstring home_dir() const override { return L"C:\\Users\\Alex"; }
     std::wstring known_folder(core::KnownFolder folder) const override;
+    std::wstring onedrive_folder() const override { return onedrive_folder_path; }
     std::wstring local_app_data() const override { return L"C:\\Users\\Alex\\AppData\\Local"; }
     std::vector<core::DriveInfo> list_drives() const override { return drives_; }
     std::vector<core::FileEntry> enumerate_dir(const std::wstring& path, bool show_hidden,
@@ -42,6 +43,9 @@ public:
     std::shared_ptr<core::CancelToken> request_preview(const std::wstring& path, int max_w, int max_h,
                                                        std::function<void(core::PreviewResult)> done) override;
     void cancel_preview(const std::shared_ptr<core::CancelToken>& token) override;
+    std::shared_ptr<core::CancelToken> request_folder_size(
+        const std::wstring& path, std::function<void(core::FolderSizeResult)> done) override;
+    void cancel_folder_size(const std::shared_ptr<core::CancelToken>& token) override;
     std::wstring load_text_preview(const std::wstring& path, size_t max_bytes) override;
     bool dir_exists(const std::wstring& path) const override;
     bool file_exists(const std::wstring& path) const override;
@@ -105,6 +109,7 @@ public:
     bool shell_folder_verb_registered() const override { return folder_verb; }
     bool shell_default_manager() const override { return default_manager; }
     core::OpResult set_shell_integration(bool folder_verb, bool default_manager) override;
+    core::OpResult set_taskbar_integration(bool enable) override;
 
     core::Settings load_settings() override { return settings; }
     void save_settings(const core::Settings& value) override;
@@ -161,9 +166,15 @@ public:
 
     bool dev_flag = false;
     bool light_compressor = false;
+    std::wstring onedrive_folder_path = L"C:\\Users\\Alex\\OneDrive";
     bool folder_verb = false;
     bool default_manager = false;
+    bool taskbar_integration = false;
+    bool taskbar_manual_needed = false;
     bool fail_integration = false;
+    bool fail_taskbar = false;
+    std::wstring taskbar_manual_message =
+        L"Windows blocked programmatic taskbar pinning. Right-click LightExplorer in Start and choose Pin to taskbar.";
     int search_requests = 0;
     int search_cancels = 0;
     std::vector<std::wstring> search_queries;
@@ -212,6 +223,19 @@ public:
     int preview_cancels = 0;
     std::function<bool(const std::wstring&, int, int, core::PreviewResult&)> real_preview_decoder;
     void complete_pending_previews();
+    // Folder-size seam: deterministic pending queue (no real disk walk); values/failures are
+    // keyed case-insensitively by path. complete_pending_folder_sizes() completes all pending
+    // requests (also cancelled ones, whose callbacks carry cancelled=true).
+    bool defer_folder_sizes = true;
+    int folder_size_requests = 0;
+    int folder_size_cancels = 0;
+    std::map<std::wstring, uint64_t> folder_size_values;
+    std::vector<std::wstring> folder_size_failures;
+    void set_folder_size(const std::wstring& path, uint64_t bytes) { folder_size_values[key(path)] = bytes; }
+    void fail_folder_size(const std::wstring& path) { folder_size_failures.push_back(key(path)); }
+    int pending_folder_size_count() const { return static_cast<int>(pending_folder_sizes_.size()); }
+    bool complete_folder_size(const std::wstring& path);
+    int complete_pending_folder_sizes();
     core::Settings settings;
     int save_count = 0;
     mutable int thumb_requests = 0;
@@ -238,6 +262,12 @@ private:
         std::function<void(core::PreviewResult)> done;
     };
     std::vector<PendingPreview> pending_previews_;
+    struct PendingFolderSize {
+        std::wstring path;
+        std::shared_ptr<core::CancelToken> token;
+        std::function<void(core::FolderSizeResult)> done;
+    };
+    std::vector<PendingFolderSize> pending_folder_sizes_;
     std::map<std::wstring, std::vector<core::FileEntry>> tables_;
     std::map<std::wstring, std::wstring> text_files_;
     std::vector<UndoEntry> undo_entries_;

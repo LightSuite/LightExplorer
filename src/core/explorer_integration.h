@@ -20,6 +20,7 @@ struct ExplorerCliFlags {
     bool on = false;
     bool off = false;
     bool silent = false;
+    bool no_taskbar = false;
 };
 
 // Returns true when `arg` is one of the explorer CLI flags and records it.

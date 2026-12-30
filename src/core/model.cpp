@@ -53,6 +53,8 @@ int compare_field(const FileEntry& a, const FileEntry& b, SortField field, bool 
         if (a.size != b.size)
             return a.size < b.size ? -1 : 1;
         break;
+    case SortField::FolderSize:
+        break;  // resolved by arrange_entries (needs the external folder-size cache)
     case SortField::Name:
     default:
         break;
@@ -234,6 +236,50 @@ std::wstring join_path(const std::wstring& dir, const std::wstring& name)
     if (dir.back() == L'\\' || dir.back() == L'/')
         return dir + name;
     return dir + L"\\" + name;
+}
+
+std::wstring resolve_onedrive_folder(const std::wstring& env_onedrive,
+                                     const std::wstring& env_consumer,
+                                     const std::wstring& env_commercial,
+                                     const std::vector<std::wstring>& registry_user_folders,
+                                     const std::wstring& home_dir,
+                                     const std::function<bool(const std::wstring&)>& dir_exists)
+{
+    std::vector<std::wstring> candidates;
+    auto push = [&](const std::wstring& raw) {
+        const std::wstring value = trim(raw);
+        if (value.empty())
+            return;
+        const bool drive_abs = value.size() >= 3 &&
+                               ((value[0] >= L'A' && value[0] <= L'Z') ||
+                                (value[0] >= L'a' && value[0] <= L'z')) &&
+                               value[1] == L':' && (value[2] == L'\\' || value[2] == L'/');
+        const bool unc = value.size() >= 3 &&
+                         ((value[0] == L'\\' && value[1] == L'\\') ||
+                          (value[0] == L'/' && value[1] == L'/'));
+        if (!drive_abs && !unc)
+            return;
+        const std::wstring norm = normalize_path_lexical(value);
+        if (norm.empty())
+            return;
+        for (const auto& existing : candidates)
+            if (iequals(existing, norm))
+                return;
+        candidates.push_back(norm);
+    };
+    push(env_onedrive);
+    push(env_consumer);
+    push(env_commercial);
+    for (const auto& folder : registry_user_folders)
+        push(folder);
+    if (!home_dir.empty())
+        push(join_path(home_dir, L"OneDrive"));
+    if (!dir_exists)
+        return {};
+    for (const auto& candidate : candidates)
+        if (dir_exists(candidate))
+            return candidate;
+    return {};
 }
 
 std::wstring parent_path(const std::wstring& path)
@@ -664,7 +710,8 @@ std::wstring group_label_for(const FileEntry& entry, GroupField group, uint64_t 
 
 Arrangement arrange_entries(const std::vector<FileEntry>& entries, SortField sort,
                             SortDirection dir, GroupField group, bool show_extensions,
-                            uint64_t now_filetime)
+                            uint64_t now_filetime,
+                            const std::function<bool(const FileEntry&, uint64_t&)>& folder_size)
 {
     Arrangement out;
     if (entries.empty())
@@ -678,6 +725,18 @@ Arrangement arrange_entries(const std::vector<FileEntry>& entries, SortField sor
         const FileEntry& b = entries[static_cast<size_t>(ib)];
         if (a.is_dir != b.is_dir)
             return a.is_dir;
+        if (sort == SortField::FolderSize) {
+            uint64_t sa = 0, sb = 0;
+            const bool known_a = a.is_dir && folder_size && folder_size(a, sa);
+            const bool known_b = b.is_dir && folder_size && folder_size(b, sb);
+            if (known_a != known_b)
+                return known_a;  // known sizes before unknown/pending entries
+            if (known_a && known_b && sa != sb) {
+                const bool less = sa < sb;
+                return dir == SortDirection::Descending ? !less : less;
+            }
+            return compare_field(a, b, SortField::Name, show_extensions) < 0;
+        }
         int cmp = compare_field(a, b, sort, show_extensions);
         if (cmp == 0)
             cmp = compare_field(a, b, SortField::Name, show_extensions);
@@ -929,6 +988,7 @@ const wchar_t* sort_field_label(SortField field)
     case SortField::Type: return L"Type";
     case SortField::Size: return L"Size";
     case SortField::DateCreated: return L"Date created";
+    case SortField::FolderSize: return L"Folder size";
     default: return L"";
     }
 }
@@ -960,6 +1020,7 @@ const wchar_t* column_label(ColumnId id)
     case ColumnId::FolderPath: return L"Folder path";
     case ColumnId::FileExtension: return L"File extension";
     case ColumnId::Attributes: return L"Attributes";
+    case ColumnId::FolderSize: return L"Folder size";
     default: return L"";
     }
 }
@@ -979,6 +1040,7 @@ int column_default_width(ColumnId id)
     case ColumnId::FolderPath: return 200;
     case ColumnId::FileExtension: return 110;
     case ColumnId::Attributes: return 140;
+    case ColumnId::FolderSize: return 120;
     default: return 120;
     }
 }
@@ -1005,7 +1067,7 @@ std::vector<ColumnPref> default_column_prefs()
 bool column_is_sortable(ColumnId id)
 {
     return id == ColumnId::Name || id == ColumnId::DateModified || id == ColumnId::Type ||
-           id == ColumnId::Size || id == ColumnId::DateCreated;
+           id == ColumnId::Size || id == ColumnId::DateCreated || id == ColumnId::FolderSize;
 }
 
 SortField column_sort_field(ColumnId id)
@@ -1015,6 +1077,7 @@ SortField column_sort_field(ColumnId id)
     case ColumnId::Type: return SortField::Type;
     case ColumnId::Size: return SortField::Size;
     case ColumnId::DateCreated: return SortField::DateCreated;
+    case ColumnId::FolderSize: return SortField::FolderSize;
     default: return SortField::Name;
     }
 }
@@ -1097,6 +1160,45 @@ std::vector<std::wstring> merge_pinned_folders(const std::vector<std::wstring>& 
     for (const auto& p : incoming)
         add(p);
     return out;
+}
+
+bool path_under_folder(const std::wstring& path, const std::wstring& root)
+{
+    const std::wstring p = normalize_path_lexical(trim(path));
+    const std::wstring r = normalize_path_lexical(trim(root));
+    if (p.empty() || r.empty())
+        return false;
+    if (iequals(p, r))
+        return true;
+    if (p.size() <= r.size() || !iequals(p.substr(0, r.size()), r))
+        return false;
+    return p[r.size()] == L'\\' || r.back() == L'\\';
+}
+
+bool keep_pinned_folder_path(const std::wstring& path, uint32_t file_attributes,
+                             const std::vector<std::wstring>& cloud_roots)
+{
+    const std::wstring p = normalize_path_lexical(trim(path));
+    if (p.empty() || is_this_pc(p))
+        return false;
+    // OneDrive/cloud roots are authoritative even when the placeholder folder is not currently
+    // hydrated (or the sync root is offline/missing), so OneDrive pins are always imported.
+    for (const auto& root : cloud_roots) {
+        if (path_under_folder(p, root))
+            return true;
+    }
+    constexpr uint32_t kInvalidAttrs = 0xFFFFFFFFu;
+    constexpr uint32_t kDirectory = 0x10u;
+    constexpr uint32_t kOffline = 0x1000u;
+    constexpr uint32_t kSparse = 0x200u;
+    constexpr uint32_t kRecallOnOpen = 0x40000u;
+    constexpr uint32_t kRecallOnDataAccess = 0x400000u;
+    if (file_attributes == kInvalidAttrs)
+        return false;
+    if ((file_attributes & kDirectory) != 0)
+        return true;
+    // Cloud-placeholder/online-only folders may report as files until hydration; keep them.
+    return (file_attributes & (kOffline | kSparse | kRecallOnOpen | kRecallOnDataAccess)) != 0;
 }
 
 LaunchDecision decide_launch(bool existing_instance, bool new_window, bool has_start_path, bool picker)

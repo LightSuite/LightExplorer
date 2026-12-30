@@ -37,6 +37,7 @@ enum class MenuKind {
     PickerOrganize,
     PickerFilter,
     EditContext,
+    NavContext,
 };
 
 enum class Command {
@@ -99,6 +100,7 @@ enum class Command {
     CtxOpenNewTab,
     CtxOpenNewWindow,
     CtxPinFavorite,
+    CtxUnpinQuickAccess,
     CtxExtractAll,
     CtxCompressZip,
     CtxCopyPath,
@@ -138,7 +140,10 @@ enum class Command {
     PickerOrganizeSelectAll,
     PickerOrganizeRefresh,
     PickerFilterSelect,
+    EditCut,
+    EditCopy,
     EditPaste,
+    EditSelectAll,
 };
 
 // Settings > Updates card state machine (one adaptive primary button + progress bar).
@@ -611,6 +616,15 @@ public:
     // Inserts single-line clipboard text into the active edit field (address bar, search,
     // rename, picker field). Returns true when text was pasted.
     bool paste_text_into_active_edit();
+    // Text-edit selection/clipboard helpers shared by the edit context menu and Ctrl+C/X/A.
+    bool active_edit_has_text() const;
+    bool active_edit_selection_active() const;
+    bool edit_copy_or_cut(bool cut);
+    bool edit_select_all();
+    // Optional Details "Folder size" column state (session cache; ready values only).
+    bool folder_size_ready(const std::wstring& path, uint64_t& bytes) const;
+    std::wstring folder_size_display(const core::FileEntry& entry) const;
+    size_t folder_size_pending() const { return folder_size_tokens_.size(); }
     bool preview_pane() const { return preview_pane_; }
     bool details_pane() const { return details_pane_; }
     int preview_width() const { return preview_width_; }
@@ -639,12 +653,21 @@ public:
     bool marquee_active() const { return marquee_active_; }
     // True while the active marquee was started by holding the right mouse button.
     bool marquee_from_right() const { return marquee_active_ && marquee_right_; }
-    // True while a mouse press owns capture (rubber band, caption button press, nav resize).
+    // Internal item drag toward the Quick access sidebar (pin by drop).
+    bool item_drag_pending() const { return item_drag_pending_; }
+    bool item_drag_active() const { return item_drag_active_; }
+    bool item_drag_over_sidebar() const { return item_drag_active_ && item_drag_over_sidebar_; }
+    // Pins path-based Quick access entries (files/folders), prunes missing pins, dedupes
+    // case-insensitively, persists settings and refreshes the sidebar. Returns added count.
+    int pin_paths(const std::vector<std::wstring>& paths);
+    // External shell drop (WM_DROPFILES): pins paths only when dropped over the nav sidebar.
+    bool drop_external_paths_at(const std::vector<std::wstring>& paths, int x, int y);
+    // True while a mouse press owns capture (rubber band, caption button press, nav resize, drag).
     bool mouse_captured() const
     {
         return marquee_active_ || nav_resize_active_ || pane_resize_active_ || column_resize_active_ ||
                hscroll_drag_active_ || scroll_drag_active_ || header_press_active_ ||
-               pressed_.kind != Hit::Kind::None;
+               item_drag_pending_ || item_drag_active_ || pressed_.kind != Hit::Kind::None;
     }
     bool nav_resizing() const { return nav_resize_active_; }
     int nav_width() const { return nav_width_; }
@@ -719,6 +742,7 @@ private:
     void paint_details_pane(Canvas& c, const RECT& area);
     void paint_status(Canvas& c);
     void paint_rename_overlay(Canvas& c);
+    void paint_drag_overlay(Canvas& c);
     void paint_menus(Canvas& c);
     void paint_columns_dialog(Canvas& c);
     void paint_settings(Canvas& c);
@@ -870,8 +894,17 @@ private:
     void toggle_compact_view();
     void toggle_item_check_boxes();
     void add_pinned_path(const std::wstring& path);
+    void unpin_path(const std::wstring& path);
+    void cancel_item_drag();
     bool paste_text_field(std::wstring& target, bool& replace_flag);
+    std::wstring* active_edit_text_ptr();
+    bool* active_edit_replace_ptr();
     void open_edit_context_menu(int x, int y);
+    // Folder-size column async lifecycle (zero work while column hidden/off).
+    void cancel_pending_folder_sizes(bool clear_cache);
+    void update_folder_size_requests();
+    void on_folder_size_done(uint64_t generation, const std::wstring& key, core::FolderSizeResult result);
+    static std::wstring folder_size_key(const std::wstring& path);
     void activate_hit(const Hit& hit, bool ctrl, bool shift, bool double_click);
     void open_menu(MenuKind kind, POINT anchor, bool from_context);
     void open_anchored_menu(MenuKind kind);
@@ -1002,6 +1035,7 @@ private:
     std::wstring path_edit_text_;
     bool path_edit_replace_ = false;
     bool search_focus_ = false;
+    bool search_replace_ = false;
 
     bool rename_active_ = false;
     int rename_item_ = -1;
@@ -1020,10 +1054,27 @@ private:
     POINT marquee_end_{};
     bool marquee_additive_ = false;
     std::vector<char> marquee_base_;
+    bool item_drag_pending_ = false;  // left press on an item, threshold not reached yet
+    bool item_drag_active_ = false;   // threshold crossed: floating hint / sidebar drop armed
+    bool item_drag_over_sidebar_ = false;
+    POINT item_drag_start_{};
+    POINT item_drag_pos_{};
+    int item_drag_item_ = -1;
+    bool item_drag_deferred_collapse_ = false;
+    std::vector<std::wstring> item_drag_paths_;
+    std::wstring nav_context_path_;
     POINT context_anchor_{};  // client point where the open context menu was requested
 
     // Details-view columns: one ordered persisted list { id, width_logical, visible }.
     std::vector<core::ColumnPref> columns_;
+    struct FolderSizeState {
+        bool ready = false;
+        bool failed = false;
+        uint64_t bytes = 0;
+    };
+    std::unordered_map<std::wstring, FolderSizeState> folder_sizes_;
+    std::map<std::wstring, std::shared_ptr<core::CancelToken>> folder_size_tokens_;
+    uint64_t folder_size_generation_ = 0;
     int detail_h_scroll_ = 0;  // logical px (clamped by layout)
     bool hscroll_drag_active_ = false;
     int hscroll_drag_offset_ = 0;
