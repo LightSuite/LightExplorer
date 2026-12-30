@@ -122,6 +122,7 @@ enum class Command {
     CtxSendDocuments,
     CtxSendZip,
     MoreSettings,
+    MoreFolderOptions,
     ColumnSizeToFit,
     ColumnSizeAllToFit,
     ColumnDefaultFit,
@@ -179,6 +180,7 @@ struct TabState {
     int hover_item = -1;
     bool loading = false;
     bool loaded = false;
+    bool needs_reload = false;   // global enumeration option changed while inactive; reload on activate
     bool entries_dirty = false;  // progressive enum batches appended, arrange on next paint
     uint64_t generation = 0;
     std::wstring enum_error;
@@ -289,6 +291,30 @@ struct Layout {
     RECT settings_rect{}, settings_card{}, settings_close{}, settings_link{};
     RECT settings_tile{}, settings_name{}, settings_sub{}, settings_tagline{}, settings_status{}, settings_note{};
     RECT settings_update{}, settings_cancel{}, settings_progress{};
+
+    // Folder Options dialog (Windows Folder Options style; single source for paint + hit-test).
+    RECT fo_rect{}, fo_page{};
+    RECT fo_tab_general{}, fo_tab_view{};
+    RECT fo_group_browse{}, fo_group_click{}, fo_group_files{}, fo_group_nav{};
+    std::vector<RECT> fo_option_rects;  // indexed by FolderOption
+    RECT fo_restore{}, fo_ok{}, fo_apply{}, fo_cancel{};
+};
+
+// Folder Options controls (indexes into Layout::fo_option_rects and hit payloads).
+enum class FolderOption {
+    OpenSameWindow = 0,
+    OpenNewWindow,
+    SingleClick,
+    DoubleClick,
+    AlwaysShowIcons,
+    CompactView,
+    ShowHidden,
+    DontShowHidden,
+    HideExtensions,
+    HideOsFiles,
+    ItemCheckBoxes,
+    FullPathTitle,
+    Count,
 };
 
 struct InitialWindowPlacement {
@@ -384,6 +410,8 @@ struct Hit {
         StatusDetails, StatusPreview,
         MenuItem, SubMenuItem,
         ColumnDialogRow, ColumnDialogOk, ColumnDialogCancel,
+        FolderOptionsTab, FolderOptionsRow, FolderOptionsOk, FolderOptionsApply, FolderOptionsCancel,
+        FolderOptionsRestore,
         SettingsClose, SettingsUpdate, SettingsCancel, SettingsLink, PickerSelect, PickerCancel,
         PickerOrganize, PickerNewFolder, PickerView, PickerHelp, PickerField, PickerFilter,
         PickerHelpClose, PickerOverwriteYes, PickerOverwriteNo,
@@ -452,7 +480,12 @@ public:
 
     // ---- input ----
     Hit hit_test(int x, int y) const;
-    void mouse_move(int x, int y);
+    // True while a modal overlay owns the window so WM_NCHITTEST must stay HTCLIENT
+    // (no caption drag/double-click maximize behind menus/dialogs/picker modals).
+    bool nchittest_client_only() const;
+    // `from_wheel` = synthetic pointer sync from WM_MOUSEWHEEL: updates cursor/hover but never
+    // arms or executes single-click point-to-select.
+    void mouse_move(int x, int y, bool ctrl = false, bool shift = false, bool from_wheel = false);
     void mouse_leave();
     void mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click);
     // `right` selects the right-button release path (held right-drag marquee then menu).
@@ -496,6 +529,34 @@ public:
     // Drives the Updates card (primary adaptive action / cancel / focus activation).
     void settings_update_action();
     void settings_cancel_download();
+
+    // ---- Folder Options dialog ----
+    void open_folder_options();
+    void close_folder_options();
+    void folder_options_apply();
+    void folder_options_restore_defaults();
+    void folder_options_select_tab(int tab);
+    void folder_options_activate(int option);
+    void folder_options_click(const Hit& hit);
+    void folder_options_move_focus(int delta);
+    void folder_options_activate_focus();
+    bool folder_options_active() const { return folder_options_active_; }
+    int folder_options_tab() const { return folder_options_tab_; }
+    bool folder_options_dirty() const;
+    const core::FolderOptions& folder_options_pending() const { return folder_options_pending_; }
+    core::FolderOptions current_folder_options() const;
+    bool single_click() const { return single_click_; }
+    bool open_new_window() const { return open_new_window_; }
+    bool hide_os_files() const { return hide_os_files_; }
+    bool always_show_icons() const { return always_show_icons_; }
+    bool full_path_title() const { return full_path_title_; }
+    // Window title decision: full path when "Display the full path in the title bar" is on.
+    std::wstring window_title() const;
+    // Pointer feedback (single-click mode): hand over actionable items and underlined item titles.
+    bool wants_hand_cursor() const;
+    bool item_title_underlined(bool selected, bool hovered) const { return single_click_ && (selected || hovered); }
+    bool hover_select_armed() const { return hover_select_armed_; }
+    void window_deactivated();
 
     // LightLink ("explorer") state: call once per second from the host timer (headless-safe).
     void lightlink_tick();
@@ -618,6 +679,7 @@ private:
     void layout_visuals();
     void layout_columns_dialog();
     void layout_settings();
+    void layout_folder_options();
     void layout_picker();
     void layout_picker_overlays();
     void compute_crumbs();
@@ -648,6 +710,9 @@ private:
     void paint_menus(Canvas& c);
     void paint_columns_dialog(Canvas& c);
     void paint_settings(Canvas& c);
+    void paint_folder_options(Canvas& c);
+    void draw_item_title(Canvas& c, const UiFont& font, const std::wstring& text, const RECT& r,
+                         UINT format, COLORREF color, bool underline);
     void paint_picker_command_bar(Canvas& c);
     void paint_picker_footer(Canvas& c);
     void paint_picker_overlays(Canvas& c);
@@ -702,7 +767,14 @@ private:
     int pane_max_width_logical() const;
     void refresh_with_selection();
     std::vector<std::wstring> selected_paths() const;
+    std::vector<std::wstring> selected_paths_for(const TabState& t) const;
     std::vector<const core::FileEntry*> selected_entries() const;
+    void clear_hover_state();
+    void refresh_hover_after_scroll();
+    void open_folder_target(const std::wstring& path);
+    void prepare_navigation();
+    void invalidate_inactive_tabs_enumeration(int active_index);
+    int rename_target_index() const;
     std::vector<std::wstring> current_names() const;
     const Visual* visual_for(int arrangement_item) const;
     RECT rename_edit_rect() const;
@@ -716,6 +788,10 @@ private:
     void move_selection(int dx, int dy, bool extend);
     void update_marquee_selection();
     void clamp_scroll(TabState& t);
+    // Clears transient pointer/mouse state (hover, pressed, drags, marquee, point-to-select
+    // arming) whenever the active view/tab/navigation/selection context changes so stale
+    // mouse moves can never act on rects/items of a different view.
+    void reset_pointer_state();
 
     // actions
     void begin_path_edit();
@@ -818,6 +894,18 @@ private:
     bool this_pc_expanded_ = true;
     bool show_hidden_ = false;
     bool show_extensions_ = false;
+    bool hide_os_files_ = true;
+    bool always_show_icons_ = false;
+    bool single_click_ = false;
+    bool open_new_window_ = false;
+    bool full_path_title_ = false;
+    bool hover_select_armed_ = false;  // single-click point-to-select needs one fresh move after context change
+    bool folder_options_active_ = false;
+    int folder_options_tab_ = 0;  // 0 = General, 1 = View
+    core::FolderOptions folder_options_pending_;
+    int folder_options_focus_ = -1;  // index into folder_options_focus_
+    bool folder_options_focus_visible_ = false;
+    std::vector<Hit> folder_options_focus_order_;
     bool nav_hover_ = false;  // pointer over the nav pane: disclosure chevrons visible
     bool show_nav_pane_ = true;
     bool compact_view_ = false;
@@ -902,6 +990,7 @@ private:
 
     bool rename_active_ = false;
     int rename_item_ = -1;
+    std::wstring rename_path_;  // identity of the rename target (survives arrangement rebuilds)
     std::wstring rename_original_;
     std::wstring rename_text_;
     bool rename_replace_ = false;
@@ -947,6 +1036,7 @@ private:
     std::vector<std::wstring> clipboard_paths_;
     bool clipboard_cut_ = false;
     bool has_clipboard_ = false;
+    uint32_t clipboard_seq_ = 0;
 
     std::wstring notice_;
     bool notice_error_ = false;

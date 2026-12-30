@@ -43,7 +43,16 @@ v0.1.10 native IFileOperation delete dialog, Explorer `- Copy` collision names, 
 context menu metrics, submenu flip/clamp/scroll/keyboard anchoring, shell type names, native
 error task dialog, Fluent toolbar glyphs).
 
-## Pure core + FakePlatform (`build\LightExplorer-tests.exe`, marker `TEST_OK 290 checks`)
+## Pure core + FakePlatform (`build\LightExplorer-tests.exe`, marker `TEST_OK 312 checks`)
+- v0.1.36: `settings.secondary_shared_merge`, `settings.primary_stale_shared_merge`, `settings.primary_session_save_preserves_shared` (`merge_settings_on_save` shared-key read-modify-write against a baseline), `settings.unique_temp_path` (pid/tid/seq atomic-write temp sibling).
+- Folder Options + launch policy v0.1.35: `launch.quote_plain/quote_spaces/quote_drive_root/quote_trailing_backslash`, `launch.new_window_args_root/args_space`, `launch.secondary_preserves_session` + `launch.secondary_keeps_preferences` (`merge_secondary_settings`), `hover_select.gate` (single-click settled-view fresh-move gate).
+- Folder Options + launch policy (0.1.34): `folder_options.defaults` (matches prior behavior),
+  `folder_options.legacy_settings_defaults`, `folder_options.settings_roundtrip`
+  (`single_click`, `open_new_window`, `hide_os_files`, `always_show_icons`, `full_path_title`,
+  inverted `hide_extensions`), `folder_options.parse_flags`; launch decision
+  `launch.bare_activates_or_toggles`, `launch.first_instance`, `launch.new_window_flag`
+  (pinned/Start shortcuts carry `--new-window` for taskbar middle-click),
+  `launch.start_path_forwarded`, `launch.picker_new_window`.
 - ZIP/OOXML core (0.1.32): standalone raw DEFLATE inflate (`zip.inflate_raw_deflate` "hello"),
   central-directory listing 4 entries dir/encrypted/UTF8 name (`zip.central_listing`), stored
   extract + encrypted/missing rejected (`zip.extract_stored_encrypted_reject`), UTF8 decode
@@ -107,7 +116,24 @@ error task dialog, Fluent toolbar glyphs).
   on/off, sync enum, 4:3 thumbnails, archive logs (compress/extract, new window, folder
   options, add network location).
 
-## Windowless harness flows (`--flows build\qa\flows`, `FLOWS_DONE flows=17 checks=504 failures=0`)
+## Windowless harness flows (`--flows build\qa\flows`, 19 flows incl. `folder_options` + `state_machine`; v0.1.37 `FLOWS_DONE flows=19 checks=602 failures=0` on the full matrix)
+- 0.1.37 v0.1.37 icon crispness: `icons` + `generic_fallback_icon_aa` (large icons .bin fallback vector icon has AA gradient/soft edges, no dark halo/jagged fill, distinct colors >=24) and `generic_fallback_icon_size_keyed` (Extra large 128px renders a larger crisp bitmap than 76px cached size). Render `large_generic` (folders + .bin/.dat/.unknown/.txt/.pdf/.md/.zip generic/typed fallbacks) inspected at light-96/144/200 and dark-96/144; `xl` light-96 inspected.
+- 0.1.36 edge batch: `fileops` rename_async_pending_enum/partial_listed/rebound_same_file/target_identity (identity survives async rebuild index shift), navigate_same_path_cancels_rename, open_failure_error_dialog, paste_uses_external_clipboard, cut_cache_invalidated_by_external_clipboard; `state_machine` search_focus_owns_editing_keys, wheel_does_not_point_select, wheel_refreshes_hover, preview_focus_owns_keys, command_button_drag_off_cancels, menu_item_press_drag_off_cancels/release_activates, tab_close_press_drag_off_cancels; `tabs` tabs_overflow_fit_1200/640 + hit_mapping; `folder_options` modal_clears_ghost_hover, folder_options_nchittest_guard, settings_clears_ghost_hover, folder_options_typeahead_blocked, folder_options_navigation_closes_dialog, folder_options_hidden_reloads_inactive_tab, selection_snapshot_per_tab, inactive_rebuild_preserves_pending_select, open_own_window_consistent, apply_view_toggles/apply_compact_nav_height; `thispc_drive_card_no_stray_outline` (no-selection + blank-click C: card border pixels). New render `tabs_overflow` light-96 inspected; `thispc` light-96 inspected clean.
+- 0.1.35 `state_machine` (22 checks; targeted 22/0): sidebar rows never overlap content viewport; double-click hover never selects / no hand cursor / no image actions; image selection drives `show_image_actions`; hover on another item keeps committed selection/actions; sidebar click resets selection/hover/armed state; stale mouse move after sidebar does nothing; single-click two-step hover (arm then select); first move after sidebar only arms; mouse leave/deactivate/view switch/new tab/activate tab reset hover/armed; navigation cancels marquee; zip actions follow committed selection only.
+- 0.1.35 `folder_options` (36 checks; targeted 36/0): adds own-window folder click + Enter on selected folder via `open_new_window` seam with tab unchanged, Cancel discards pending, restart restores saved options, single-click hand cursor + arrow reset off items, title underline predicates. Renders light-96 inspected; dark-96/dark-144 Folder Options and `single_click_hover` (underlined selected item title + image actions) inspected. DEV smoke: double-click in own-window mode spawned a second cascaded window; secondary save preserves primary session via pure merge helper.
+- 0.1.34 `folder_options` (28 checks; targeted run 28/0): More > Options > Folder Options... opens
+  modal dialog (geometry/button order, clean Apply no-op, Cancel closes); tab switch General/View;
+  Apply live effects: show hidden (probe visible, protected OS file still filtered), uncheck
+  "Hide protected operating system files" (desktop.ini appears), hide extensions toggle
+  (display_name), "Always show icons, never thumbnails" (zero thumbnail requests + empty cache),
+  compact view (nav row height), item check boxes, full path title (`window_title`), settings.ini
+  serialize/parse round-trip; single-click mode (hover selects without opening, plain click opens
+  file, Ctrl+click extends, F2 rename still works); "Open each folder in its own window"
+  (`open_new_window` seam, tab unchanged); Restore Defaults pending/applied; keyboard Tab/Enter
+  tab switch, Space toggle, Esc cancels. Render screens `folder_options_general` /
+  `folder_options_view` light-96 inspected (tabs, group boxes, radio/checkbox states, disabled
+  Apply, Restore Defaults/OK/Apply/Cancel row). Real taskbar middle-click not automation-tested
+  (Windows shell behavior; shortcut args verified in code).
 - 0.1.32 `preview` additions (65 checks total): `preview_off_zero_work` (select/paint/window
   resize with Preview off -> requests 0, cache 0/bytes 0, pending 0, render count 0),
   `preview_on_lazy_request`/`preview_off_clears_state`/`preview_off_no_requests_after_toggle`/
@@ -321,7 +347,8 @@ error task dialog, Fluent toolbar glyphs).
   checked), `shell_context` (fake IContextMenu entries with icon/submenu/separator/disabled),
   and Settings/Updates states:
   `settings` (idle), `settings_checking`, `settings_uptodate`, `settings_available`,
-  `settings_downloading` (42% progress + Cancel), `settings_error`, `settings_installed`.
+  `settings_downloading` (42% progress + Cancel), `settings_error`, `settings_installed`;
+  `folder_options_general` / `folder_options_view` (Folder Options dialog tabs, light-96 + dark-96/dark-144 inspected), `single_click_hover` (single-click point-to-select with underlined title + hand cursor state, light-96/dark-144 inspected).
   Selector supports `screen@variant` (e.g. `context_bg@dark-96`, `settings@dark-96`).
 - Inspected 0.1.14 (targeted crops light/dark-96 + light-144): `caption_hover` (close red
   #C42B1C 46x32 flush top/right, outer top-right corner rounded clip, white X centered),

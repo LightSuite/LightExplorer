@@ -479,9 +479,12 @@ bool replace_explorer_taskbar_shortcut(const std::wstring& app_exe, const std::w
     const std::wstring windir = env_path(L"WINDIR");
     const std::wstring explorer_exe = windir.empty() ? L"C:\\Windows\\explorer.exe" : join(windir, L"explorer.exe");
     invoke_taskbar_verb(explorer_exe, L"taskbarunpin");
-    if (invoke_taskbar_verb(app_exe, L"taskbarpin"))
-        return true;
+    // Prefer pinning through the Start Menu shortcut: it carries --new-window so Windows'
+    // middle-click "launch a new instance" of the pinned taskbar button opens a new window. A
+    // direct exe pin would synthesize a bare shortcut (which only activates/toggles).
     if (!shortcut_hint.empty() && invoke_taskbar_verb(shortcut_hint, L"taskbarpin"))
+        return true;
+    if (invoke_taskbar_verb(app_exe, L"taskbarpin"))
         return true;
     return false;
 }
@@ -689,7 +692,12 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
             const core::ExplorerShortcutSpec* specs = core::explorer_start_menu_shortcuts(spec_count);
             bool all_ok = true;
             for (size_t i = 0; i < spec_count; ++i) {
-                if (!create_shortcut(join(programs, specs[i].file_name), exe, specs[i].args, specs[i].description,
+                // The primary Start Menu shortcut starts a new window (and is also what Windows
+                // copies/uses when pinning to the taskbar, so taskbar middle-click gets it too).
+                const wchar_t* args = specs[i].args;
+                if (args[0] == 0)
+                    args = L"--new-window";
+                if (!create_shortcut(join(programs, specs[i].file_name), exe, args, specs[i].description,
                                      explicit_aumid))
                     all_ok = false;
             }
@@ -713,14 +721,16 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, nullptr, nullptr);
 
     // Refresh an existing pinned taskbar shortcut in place (no unpin/re-pin): keep its target
-    // current and either add the AppUserModelID or strip a stale one, matching the same cached
-    // Taskband identity decision the app uses at startup (legacy pin = implicit mode).
+    // current, carry --new-window (Windows middle-click on the taskbar button launches this
+    // shortcut in a fresh process, which must always open a new window), and either add the
+    // AppUserModelID or strip a stale one, matching the same cached Taskband identity decision
+    // the app uses at startup (legacy pin = implicit mode).
     {
         const std::wstring pinned =
             join(env_path(L"APPDATA"),
                  L"Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\\LightExplorer.lnk");
         if (file_exists(pinned))
-            create_shortcut(pinned, exe, L"", L"LightExplorer", explicit_aumid);
+            create_shortcut(pinned, exe, L"--new-window", L"LightExplorer", explicit_aumid);
     }
 
     bool taskbar_done = false;

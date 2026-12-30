@@ -435,6 +435,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         SetCurrentProcessExplicitAppUserModelID(identity.aumid);
 
     HANDLE mutex = CreateMutexW(nullptr, FALSE, identity.mutex_name);
+    bool already_running = mutex && GetLastError() == ERROR_ALREADY_EXISTS;
     if (dev_mode && !mutex) {
         MessageBoxW(nullptr,
                     L"LightExplorer DEV could not create its single-instance mutex. Aborting instead of "
@@ -442,10 +443,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                     L"LightExplorer DEV", MB_ICONERROR | MB_OK);
         return 1;
     }
-    // A bare launch while we already have a window behaves like a Windows taskbar button
-    // click: inactive/minimized -> restore and foreground; already foreground -> minimize.
-    // Explicit --new-window keeps opening a fresh window.
-    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS && !new_window) {
+    // Windows taskbar middle-click launches the pinned shortcut in a fresh process (it does not
+    // send a click to the running window); the installer stamps the shortcuts with --new-window
+    // so that launch always opens a new window. A normal taskbar click activates the existing
+    // button without starting a process, and a bare second launch (no --new-window) still behaves
+    // like a Windows taskbar button click: inactive/minimized -> restore and foreground;
+    // already foreground -> minimize. --navigate is forwarded before the mutex check.
+    if (already_running && !new_window) {
         HWND existing = FindWindowW(identity.window_class, nullptr);
         bool hung = existing && IsHungAppWindow(existing);
         if (existing && !hung) {
@@ -474,12 +478,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             }
             CloseHandle(mutex);
             mutex = CreateMutexW(nullptr, FALSE, identity.mutex_name);
-            existing = (mutex && GetLastError() == ERROR_ALREADY_EXISTS)
-                           ? FindWindowW(identity.window_class, nullptr) : nullptr;
+            already_running = mutex && GetLastError() == ERROR_ALREADY_EXISTS;
+            existing = already_running ? FindWindowW(identity.window_class, nullptr) : nullptr;
         }
-        if (mutex && GetLastError() == ERROR_ALREADY_EXISTS && !new_window && !picker_launch) {
+        const core::LaunchDecision decision =
+            core::decide_launch(already_running, new_window, !start_path.empty(), picker_launch);
+        if (!decision.create_window) {
             if (existing) {
-                if (!start_path.empty() && start_path.size() < 32000) {
+                if (decision.forward_path && start_path.size() < 32000) {
                     COPYDATASTRUCT cds{};
                     cds.dwData = 0x4C454E41UL;  // 'LENA'
                     cds.cbData = static_cast<DWORD>((start_path.size() + 1) * sizeof(wchar_t));
@@ -488,7 +494,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                     SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
                                         SMTO_ABORTIFHUNG, 1500, &result);
                 }
-                if (start_path.empty()) {
+                if (decision.toggle_existing) {
                     if (IsIconic(existing)) {
                         ShowWindow(existing, SW_RESTORE);
                         SetForegroundWindow(existing);
@@ -526,7 +532,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 
     int exit_code = 0;
     {
-        MainWindow window(instance, dev_mode, start_path, picker_mode, picker_out);
+        MainWindow window(instance, dev_mode, start_path, picker_mode, picker_out, already_running,
+                          already_running || new_window || !start_path.empty());
         if (window.create())
             exit_code = window.run();
         else

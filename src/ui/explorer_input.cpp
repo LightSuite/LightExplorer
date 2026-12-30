@@ -23,11 +23,16 @@ bool rect_has_area(const RECT& r)
     return r.right > r.left && r.bottom > r.top;
 }
 
+bool same_hit(const Hit& a, const Hit& b)
+{
+    return a.kind == b.kind && a.index == b.index && a.level == b.level;
+}
+
 }  // namespace
 
 RECT ExplorerApp::rename_edit_rect() const
 {
-    const Visual* v = visual_for(rename_item_);
+    const Visual* v = visual_for(rename_target_index());
     if (!v || tabs_.empty())
         return RECT{};
     const TabState& t = tab();
@@ -80,6 +85,44 @@ Hit ExplorerApp::hit_test(int x, int y) const
     if (picker_mode_ != 0 && picker_help_active_) {
         if (pt_in(layout_.picker_help_close, x, y))
             return Hit{ Hit::Kind::PickerHelpClose, -1 };
+        return Hit{};
+    }
+    if (folder_options_active_) {
+        if (pt_in(layout_.fo_tab_general, x, y))
+            return Hit{ Hit::Kind::FolderOptionsTab, 0 };
+        if (pt_in(layout_.fo_tab_view, x, y))
+            return Hit{ Hit::Kind::FolderOptionsTab, 1 };
+        auto option_at = [&](FolderOption id) {
+            const RECT& r = layout_.fo_option_rects[static_cast<size_t>(id)];
+            return pt_in(r, x, y) ? true : false;
+        };
+        if (folder_options_tab_ == 0) {
+            if (option_at(FolderOption::OpenSameWindow))
+                return Hit{ Hit::Kind::FolderOptionsRow, static_cast<int>(FolderOption::OpenSameWindow) };
+            if (option_at(FolderOption::OpenNewWindow))
+                return Hit{ Hit::Kind::FolderOptionsRow, static_cast<int>(FolderOption::OpenNewWindow) };
+            if (option_at(FolderOption::SingleClick))
+                return Hit{ Hit::Kind::FolderOptionsRow, static_cast<int>(FolderOption::SingleClick) };
+            if (option_at(FolderOption::DoubleClick))
+                return Hit{ Hit::Kind::FolderOptionsRow, static_cast<int>(FolderOption::DoubleClick) };
+        } else {
+            static const FolderOption kViewOptions[] = {
+                FolderOption::AlwaysShowIcons, FolderOption::CompactView,  FolderOption::ShowHidden,
+                FolderOption::DontShowHidden,  FolderOption::HideExtensions, FolderOption::HideOsFiles,
+                FolderOption::ItemCheckBoxes,  FolderOption::FullPathTitle,
+            };
+            for (FolderOption id : kViewOptions)
+                if (option_at(id))
+                    return Hit{ Hit::Kind::FolderOptionsRow, static_cast<int>(id) };
+        }
+        if (pt_in(layout_.fo_restore, x, y))
+            return Hit{ Hit::Kind::FolderOptionsRestore, -1 };
+        if (pt_in(layout_.fo_ok, x, y))
+            return Hit{ Hit::Kind::FolderOptionsOk, -1 };
+        if (folder_options_dirty() && pt_in(layout_.fo_apply, x, y))
+            return Hit{ Hit::Kind::FolderOptionsApply, -1 };
+        if (pt_in(layout_.fo_cancel, x, y))
+            return Hit{ Hit::Kind::FolderOptionsCancel, -1 };
         return Hit{};
     }
     if (settings_active_) {
@@ -348,6 +391,11 @@ void ExplorerApp::mouse_capture_lost()
         pressed_ = Hit{};
         invalidate();
     }
+    hover_select_armed_ = false;
+    if (!tabs_.empty() && tab().hover_item != -1) {
+        tab().hover_item = -1;
+        invalidate();
+    }
 }
 
 void ExplorerApp::update_marquee_selection()
@@ -390,20 +438,20 @@ void ExplorerApp::update_marquee_selection()
     }
 }
 
-void ExplorerApp::mouse_move(int x, int y)
+void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_wheel)
 {
     mouse_ = { x, y };
     {
         // Disclosure chevrons in the nav pane show only while the pointer is over the pane.
         const bool nav_hot = !tabs_.empty() && show_nav_pane_ && menus_.empty() &&
-                             !settings_active_ && !columns_dialog_active_ &&
+                             !settings_active_ && !columns_dialog_active_ && !folder_options_active_ &&
                              pt_in(layout_.nav_pane, x, y);
         if (nav_hot != nav_hover_) {
             nav_hover_ = nav_hot;
             invalidate();
         }
     }
-    if (settings_active_ || columns_dialog_active_) {
+    if (settings_active_ || columns_dialog_active_ || folder_options_active_) {
         const Hit h = hit_test(x, y);
         if (h.kind != hover_.kind || h.index != hover_.index) {
             hover_ = h;
@@ -563,6 +611,39 @@ void ExplorerApp::mouse_move(int x, int y)
     if (!tabs_.empty()) {
         TabState& t = tab();
         t.hover_item = (h.kind == Hit::Kind::Item) ? h.index : -1;
+        if (from_wheel) {
+            // Synthetic cursor sync from WM_MOUSEWHEEL only updates position/hover; it never
+            // arms or runs single-click point-to-select (scrolling must not select items).
+            hover_select_armed_ = false;
+        } else {
+            // Folder Options > "Single-click to open an item (point to select)": hovering an item
+            // selects it (replacing the selection) without opening until the click. Hardened:
+            // only a settled view, no button/overlay/edit, and one fresh move must have been
+            // observed after the last navigation/view/selection-context change (so stale queued
+            // mouse moves or hover events right after a sidebar click can never select an item).
+            const bool overlay_or_edit = !menus_.empty() || rename_active_ || path_edit_active_ ||
+                                         search_focus_ || settings_active_ || columns_dialog_active_ ||
+                                         folder_options_active_ || picker_mode_ != 0;
+            const bool button_down = pressed_.kind != Hit::Kind::None;
+            const bool allowed =
+                core::hover_select_allowed(single_click_, t.loading, t.entries_dirty, t.search_loading,
+                                           marquee_active_, button_down, overlay_or_edit, true) &&
+                !ctrl;
+            if (h.kind == Hit::Kind::Item && allowed) {
+                if (!hover_select_armed_) {
+                    hover_select_armed_ = true;  // this move only arms point-to-select
+                } else if (h.index >= 0 && static_cast<size_t>(h.index) < t.selected.size()) {
+                    const bool already_only = t.selected[static_cast<size_t>(h.index)] != 0 &&
+                                              core::selected_count(t.selected) == 1;
+                    if (!already_only) {
+                        select_arrangement_item(h.index, false, shift);
+                        invalidate();
+                    }
+                }
+            } else {
+                hover_select_armed_ = false;
+            }
+        }
     }
     if (h.kind != hover_.kind || h.index != hover_.index) {
         hover_ = h;
@@ -578,6 +659,7 @@ void ExplorerApp::mouse_leave()
     Hit empty;
     bool changed = hover_.kind != empty.kind || hover_.index != empty.index;
     hover_ = empty;
+    hover_select_armed_ = false;
     if (nav_hover_) {
         nav_hover_ = false;
         changed = true;
@@ -594,6 +676,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
 {
     mouse_ = { x, y };
     pressed_ = Hit{};
+    hover_select_armed_ = false;
     if (!right) {
         const Hit cap = hit_test(x, y);
         if (cap.kind == Hit::Kind::CaptionMin || cap.kind == Hit::Kind::CaptionMax ||
@@ -605,6 +688,14 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             invalidate();
             return;
         }
+    }
+    if (folder_options_active_) {
+        const Hit h = hit_test(x, y);
+        folder_options_focus_visible_ = false;
+        folder_options_focus_ = -1;
+        if (!right)
+            folder_options_click(h);
+        return;
     }
     if (columns_dialog_active_) {
         const Hit h = hit_test(x, y);
@@ -694,16 +785,12 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
                     const MenuItem item = menus_[static_cast<size_t>(level)].items[static_cast<size_t>(h.index)];
                     if (!item.enabled)
                         return;
-                    if (item.submenu != MenuKind::None) {
-                        const bool already = menus_.size() > static_cast<size_t>(level + 1) &&
-                                             menus_[static_cast<size_t>(level + 1)].kind == item.submenu &&
-                                             menus_[static_cast<size_t>(level + 1)].parent_row == h.index;
-                        if (!already)
-                            open_submenu(item.submenu, false, h.index, level);
-                        pending_submenu_kind_ = MenuKind::None;
-                        return;
-                    }
-                    activate_menu_item(item);
+                    // Menu items (leaf and submenu rows) activate on release over the same
+                    // row so pressing and dragging off cancels (like native Windows menus).
+                    pressed_ = h;
+                    hover_ = h;
+                    pending_submenu_kind_ = MenuKind::None;
+                    invalidate();
                     return;
                 }
             }
@@ -1010,7 +1097,19 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         invalidate();
         return;
     }
-    activate_hit(h, ctrl, shift, double_click);
+    if (h.kind == Hit::Kind::Item) {
+        // List/grid items select (or open on double-click) on mouse-down so drag/marquee and
+        // native selection behavior stay immediate.
+        activate_hit(h, ctrl, shift, double_click);
+        return;
+    }
+    if (h.kind != Hit::Kind::None) {
+        // Toolbar, tabs, tab close, nav rows, crumbs, status/preview buttons: pressed state
+        // with capture, activation only on release over the same control.
+        pressed_ = h;
+        hover_ = h;
+        invalidate();
+    }
 }
 
 void ExplorerApp::mouse_up(int x, int y, bool right)
@@ -1019,12 +1118,39 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
         pressed_.kind == Hit::Kind::CaptionClose) {
         const Hit p = pressed_;
         pressed_ = Hit{};
-        if (!right && hit_test(x, y).kind == p.kind)
+        if (!right && same_hit(hit_test(x, y), p))
             activate_hit(p, false, false, false);
         invalidate();
         return;
     }
-    if (settings_active_ || columns_dialog_active_)
+    if (!right && (pressed_.kind == Hit::Kind::MenuItem || pressed_.kind == Hit::Kind::SubMenuItem)) {
+        const Hit p = pressed_;
+        pressed_ = Hit{};
+        const Hit up = hit_test(x, y);
+        if (same_hit(up, p) && !menus_.empty()) {
+            const int level = p.kind == Hit::Kind::MenuItem ? 0 : p.level;
+            if (level >= 0 && static_cast<size_t>(level) < menus_.size() && p.index >= 0 &&
+                static_cast<size_t>(p.index) < menus_[static_cast<size_t>(level)].items.size()) {
+                const MenuItem item =
+                    menus_[static_cast<size_t>(level)].items[static_cast<size_t>(p.index)];
+                if (item.enabled) {
+                    if (item.submenu != MenuKind::None) {
+                        const bool already = menus_.size() > static_cast<size_t>(level + 1) &&
+                                             menus_[static_cast<size_t>(level + 1)].kind == item.submenu &&
+                                             menus_[static_cast<size_t>(level + 1)].parent_row == p.index;
+                        if (!already)
+                            open_submenu(item.submenu, false, p.index, level);
+                        pending_submenu_kind_ = MenuKind::None;
+                    } else {
+                        activate_menu_item(item);
+                    }
+                }
+            }
+        }
+        invalidate();
+        return;
+    }
+    if (settings_active_ || columns_dialog_active_ || folder_options_active_)
         return;
     if (scroll_drag_active_ && !right) {
         scroll_drag_active_ = false;
@@ -1086,7 +1212,7 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
     if (pressed_.kind != Hit::Kind::None && !right) {
         const Hit p = pressed_;
         pressed_ = Hit{};
-        if (hit_test(x, y).kind == p.kind)
+        if (same_hit(hit_test(x, y), p))
             activate_hit(p, false, false, false);
         invalidate();
         return;
@@ -1115,11 +1241,15 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
 
 void ExplorerApp::mouse_wheel(int delta, bool horizontal)
 {
-    if (delta == 0 || settings_active_ || columns_dialog_active_)
+    if (delta == 0 || settings_active_ || columns_dialog_active_ || folder_options_active_)
         return;
     if (horizontal) {
-        if (!tabs_.empty() && tab().view == core::ViewMode::Details && menus_.empty())
+        if (!tabs_.empty() && tab().view == core::ViewMode::Details && menus_.empty()) {
+            const int before = detail_h_scroll_;
             scroll_detail_horizontal(delta < 0 ? S(kHScrollStep) : -S(kHScrollStep));
+            if (detail_h_scroll_ != before)
+                refresh_hover_after_scroll();
+        }
         return;
     }
     if (!menus_.empty()) {
@@ -1154,6 +1284,7 @@ void ExplorerApp::mouse_wheel(int delta, bool horizontal)
     clamp_scroll(t);
     if (t.scroll_y != before) {
         relayout();
+        refresh_hover_after_scroll();
         invalidate();
     }
 }
@@ -1176,6 +1307,30 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
             picker_help_active_ = false;
             relayout();
             invalidate();
+        }
+        return true;
+    }
+    if (folder_options_active_) {
+        if (vk == VK_ESCAPE) {
+            close_folder_options();
+        } else if (vk == VK_TAB) {
+            folder_options_move_focus(shift ? -1 : 1);
+        } else if (vk == VK_RETURN) {
+            if (!folder_options_focus_visible_ && folder_options_dirty())
+                folder_options_apply();
+            if (!folder_options_focus_visible_)
+                close_folder_options();
+            else
+                folder_options_activate_focus();
+        } else if (vk == VK_SPACE) {
+            if (folder_options_focus_visible_)
+                folder_options_activate_focus();
+            else
+                folder_options_move_focus(1);
+        } else if (vk == VK_LEFT || vk == VK_UP) {
+            folder_options_move_focus(-1);
+        } else if (vk == VK_RIGHT || vk == VK_DOWN) {
+            folder_options_move_focus(1);
         }
         return true;
     }
@@ -1305,12 +1460,38 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         end_search_focus(true);
         return true;
     }
+    // The focused search box owns every editing/navigation key: no file-list shortcuts
+    // (Delete/F2/Ctrl+A/C/X/V/arrows/Home/End/Enter etc.) may fire while editing the query.
+    if (search_focus_)
+        return true;
     if (picker_mode_ != 0 && vk == VK_ESCAPE) {
         picker_finish_cancel();
         return true;
     }
     if (tabs_.empty())
         return false;
+
+    // Preview pane focus: Left/Right switch the active preview item without changing the grid
+    // selection (carousel wraps; counter updates); Esc returns focus to the list. Every other
+    // key is consumed here so list actions (Delete/F2/arrows/Enter) never fire behind the pane.
+    if (preview_pane_ && preview_focus_) {
+        if (vk == VK_LEFT) {
+            if (preview_count() > 1)
+                step_preview(-1);
+            return true;
+        }
+        if (vk == VK_RIGHT) {
+            if (preview_count() > 1)
+                step_preview(1);
+            return true;
+        }
+        if (vk == VK_ESCAPE) {
+            preview_focus_ = false;
+            invalidate();
+            return true;
+        }
+        return true;
+    }
 
     // Keyboard-invoked context menu (Apps key or Shift+F10): anchored to the selected item
     // (or the content viewport corner), clamped/flipped exactly like a right-click menu.
@@ -1347,25 +1528,6 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         case VK_RIGHT: go_forward(); return true;
         case VK_UP: go_up(); return true;
         default: break;
-        }
-    }
-    // Preview pane focus: Left/Right switch the active preview item without changing the grid
-    // selection (carousel wraps; counter updates).
-    if (preview_pane_ && preview_focus_) {
-        if (vk == VK_LEFT) {
-            if (preview_count() > 1)
-                step_preview(-1);
-            return true;
-        }
-        if (vk == VK_RIGHT) {
-            if (preview_count() > 1)
-                step_preview(1);
-            return true;
-        }
-        if (vk == VK_ESCAPE) {
-            preview_focus_ = false;
-            invalidate();
-            return true;
         }
     }
     switch (vk) {
@@ -1408,7 +1570,7 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
 
 void ExplorerApp::char_input(wchar_t ch)
 {
-    if (settings_active_ || columns_dialog_active_ || !menus_.empty())
+    if (settings_active_ || columns_dialog_active_ || folder_options_active_ || !menus_.empty())
         return;
     if (picker_mode_ != 0 && (picker_overwrite_active_ || picker_help_active_))
         return;
@@ -1562,7 +1724,7 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
             if (!c.is_ellipsis && !c.path.empty()) {
                 search_focus_ = false;
                 cancel_rename();
-                navigate(c.path);
+                open_folder_target(c.path);
             }
         }
         return;
@@ -1650,7 +1812,7 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
             case NavRow::Kind::OneDrive:
                 search_focus_ = false;
                 cancel_rename();
-                navigate(row.path);
+                open_folder_target(row.path);
                 break;
             case NavRow::Kind::ThisPc:
                 this_pc_expanded_ = true;
@@ -1703,9 +1865,10 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
     case Hit::Kind::Item:
         if (h.index < 0 || static_cast<size_t>(h.index) >= t.arrangement.items.size())
             return;
-        if (double_click) {
+        if (double_click || (single_click_ && !ctrl && !shift && picker_mode_ == 0)) {
             // "Find the one I want, double-click, open only that one": collapse the selection
-            // to the clicked item (unless Ctrl-additive) and open only it.
+            // to the clicked item (unless Ctrl-additive) and open only it. In single-click mode
+            // a plain click opens the item; Ctrl/Shift still extend the selection.
             if (!ctrl)
                 select_arrangement_item(h.index, false, false);
             open_item(h.index);

@@ -38,15 +38,23 @@ std::mutex& shell_call_mutex()
     return mutex;
 }
 
-int image_list_index(int px)
+struct ImageListBucket {
+    int list;
+    int native_px;
+};
+
+// System image list buckets by exact native icon size. Pick the smallest bucket whose native
+// bitmap is >= the requested target so a 16/32 px icon is never stretched up to a large slot;
+// larger sources are high-quality Lanczos-downscaled to the exact target pixel size.
+ImageListBucket preferred_bucket(int px)
 {
-    if (px <= 20)
-        return SHIL_SMALL;
-    if (px <= 40)
-        return SHIL_LARGE;
-    if (px <= 64)
-        return SHIL_EXTRALARGE;
-    return SHIL_JUMBO;
+    if (px <= 16)
+        return { SHIL_SMALL, 16 };
+    if (px <= 32)
+        return { SHIL_LARGE, 32 };
+    if (px <= 48)
+        return { SHIL_EXTRALARGE, 48 };
+    return { SHIL_JUMBO, 256 };
 }
 
 uint32_t premultiply(uint32_t p)
@@ -97,6 +105,98 @@ core::IconImage resize_premul(const core::IconImage& src, int dw, int dh)
             };
             out.bgra[static_cast<size_t>(y) * dw + x] =
                 (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+        }
+    }
+    return out;
+}
+
+double lanczos3(double x)
+{
+    x = std::fabs(x);
+    if (x < 1e-9)
+        return 1.0;
+    if (x >= 3.0)
+        return 0.0;
+    const double pix = 3.14159265358979323846 * x;
+    return (std::sin(pix) / pix) * (std::sin(pix / 3.0) / (pix / 3.0));
+}
+
+// Separable Lanczos-3 resampler on premultiplied RGBA with proper antialias support when
+// downscaling. Used for shell icons (e.g. 256px system image list -> large-icon grid size).
+core::IconImage resize_premul_lanczos(const core::IconImage& src, int dw, int dh)
+{
+    core::IconImage out;
+    if (src.w <= 0 || src.h <= 0 || src.bgra.empty() || dw <= 0 || dh <= 0)
+        return out;
+    if (src.w == dw && src.h == dh)
+        return src;
+    struct F4 { double a = 0, r = 0, g = 0, b = 0; };
+    auto unpack = [](uint32_t p) -> F4 {
+        return F4{ double(p >> 24), double((p >> 16) & 0xFF), double((p >> 8) & 0xFF), double(p & 0xFF) };
+    };
+    struct Tap { int idx; double w; };
+    auto build_taps = [](int src_n, int dst_n) {
+        std::vector<std::vector<Tap>> taps(static_cast<size_t>(dst_n));
+        const double scale = static_cast<double>(src_n) / static_cast<double>(dst_n);
+        const double support = 3.0 * std::max(1.0, scale);
+        for (int d = 0; d < dst_n; ++d) {
+            const double center = (d + 0.5) * scale - 0.5;
+            const int left = static_cast<int>(std::floor(center - support));
+            const int right = static_cast<int>(std::ceil(center + support));
+            double sum = 0.0;
+            for (int s = left; s <= right; ++s) {
+                const double w = lanczos3((s - center) / std::max(1.0, scale));
+                taps[static_cast<size_t>(d)].push_back(Tap{ s, w });
+                sum += w;
+            }
+            if (sum != 0.0)
+                for (Tap& t : taps[static_cast<size_t>(d)])
+                    t.w /= sum;
+        }
+        return taps;
+    };
+    const auto xtaps = build_taps(src.w, dw);
+    const auto ytaps = build_taps(src.h, dh);
+    std::vector<F4> tmp(static_cast<size_t>(dw) * static_cast<size_t>(src.h));
+    for (int y = 0; y < src.h; ++y) {
+        for (int x = 0; x < dw; ++x) {
+            F4 acc;
+            for (const Tap& t : xtaps[static_cast<size_t>(x)]) {
+                const int sx = std::clamp(t.idx, 0, src.w - 1);
+                const F4 p = unpack(src.bgra[static_cast<size_t>(y) * src.w + sx]);
+                acc.a += p.a * t.w;
+                acc.r += p.r * t.w;
+                acc.g += p.g * t.w;
+                acc.b += p.b * t.w;
+            }
+            tmp[static_cast<size_t>(y) * dw + x] = acc;
+        }
+    }
+    out.w = dw;
+    out.h = dh;
+    out.bgra.assign(static_cast<size_t>(dw) * static_cast<size_t>(dh), 0);
+    for (int y = 0; y < dh; ++y) {
+        for (int x = 0; x < dw; ++x) {
+            F4 acc;
+            for (const Tap& t : ytaps[static_cast<size_t>(y)]) {
+                const int sy = std::clamp(t.idx, 0, src.h - 1);
+                const F4 p = tmp[static_cast<size_t>(sy) * dw + x];
+                acc.a += p.a * t.w;
+                acc.r += p.r * t.w;
+                acc.g += p.g * t.w;
+                acc.b += p.b * t.w;
+            }
+            const int a = std::clamp(static_cast<int>(std::lround(acc.a)), 0, 255);
+            if (a <= 0) {
+                out.bgra[static_cast<size_t>(y) * dw + x] = 0;
+                continue;
+            }
+            const int r = std::clamp(static_cast<int>(std::lround(acc.r)), 0, a);
+            const int g = std::clamp(static_cast<int>(std::lround(acc.g)), 0, a);
+            const int b = std::clamp(static_cast<int>(std::lround(acc.b)), 0, a);
+            out.bgra[static_cast<size_t>(y) * dw + x] =
+                (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(r) << 16) |
+                (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
         }
     }
     return out;
@@ -243,7 +343,65 @@ core::IconImage scale_square(const core::IconImage& src, int px)
 {
     if (src.w == px && src.h == px)
         return src;
-    return resize_premul(src, px, px);
+    return resize_premul_lanczos(src, px, px);
+}
+
+// Loads an image-list icon at its native size (16/32/48/256 px) and scales it to the exact
+// requested pixel size with Lanczos instead of letting DrawIconEx/GDI stretch it.
+bool hicon_to_premul_scaled(HICON hicon, int native_px, int px, core::IconImage& out)
+{
+    if (!hicon || native_px <= 0 || px <= 0)
+        return false;
+    core::IconImage native;
+    if (!hicon_to_premul(hicon, native_px, native))
+        return false;
+    if (native_px == px) {
+        out = std::move(native);
+        return true;
+    }
+    out = resize_premul_lanczos(native, px, px);
+    return out.w == px && out.h == px && !out.bgra.empty();
+}
+
+bool load_image_list_icon(int icon_index, int px, core::IconImage& out)
+{
+    if (px <= 0 || icon_index <= 0)
+        return false;
+    static const ImageListBucket kBuckets[] = {
+        { SHIL_SMALL, 16 }, { SHIL_LARGE, 32 }, { SHIL_EXTRALARGE, 48 }, { SHIL_JUMBO, 256 }
+    };
+    const ImageListBucket pref = preferred_bucket(px);
+    int order[4];
+    int count = 0;
+    // Prefer the bucket matching the target band, then try larger sources (downscale) before
+    // smaller ones so we avoid upscaling whenever possible.
+    for (const ImageListBucket& b : kBuckets)
+        if (b.list == pref.list) {
+            order[count++] = b.list;
+            break;
+        }
+    for (const ImageListBucket& b : kBuckets)
+        if (b.list != pref.list && b.native_px >= pref.native_px)
+            order[count++] = b.list;
+    for (const ImageListBucket& b : kBuckets)
+        if (b.native_px < pref.native_px)
+            order[count++] = b.list;
+    for (int i = 0; i < count; ++i) {
+        int native = 0;
+        for (const ImageListBucket& b : kBuckets)
+            if (b.list == order[i]) {
+                native = b.native_px;
+                break;
+            }
+        HICON hicon = nullptr;
+        if (!hicon_from_image_list(order[i], icon_index, hicon))
+            continue;
+        const bool ok = hicon_to_premul_scaled(hicon, native, px, out);
+        DestroyIcon(hicon);
+        if (ok && out.w == px && out.h == px && !out.bgra.empty())
+            return true;
+    }
+    return false;
 }
 
 bool shell_icon_from_path(const std::wstring& path, int px, bool link_overlay, core::IconImage& out)
@@ -256,7 +414,7 @@ bool shell_icon_from_path(const std::wstring& path, int px, bool link_overlay, c
         const DWORD flags = SHGFI_ICON | (px <= 20 ? SHGFI_SMALLICON : SHGFI_LARGEICON) |
                             SHGFI_LINKOVERLAY | SHGFI_ADDOVERLAYS;
         if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), flags) && sfi.hIcon) {
-            const bool ok = hicon_to_premul(sfi.hIcon, px, out);
+            const bool ok = hicon_to_premul_scaled(sfi.hIcon, px <= 20 ? 16 : 32, px, out);
             DestroyIcon(sfi.hIcon);
             if (ok)
                 return true;
@@ -294,18 +452,13 @@ bool shell_icon_from_path(const std::wstring& path, int px, bool link_overlay, c
 
     SHFILEINFOW sfi{};
     if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX) && sfi.iIcon) {
-        HICON hicon = nullptr;
-        if (hicon_from_image_list(image_list_index(px), sfi.iIcon, hicon)) {
-            const bool ok = hicon_to_premul(hicon, px, out);
-            DestroyIcon(hicon);
-            if (ok)
-                return true;
-        }
+        if (load_image_list_icon(sfi.iIcon, px, out))
+            return true;
     }
     SHFILEINFOW direct{};
     const UINT flags = SHGFI_ICON | (px <= 20 ? SHGFI_SMALLICON : SHGFI_LARGEICON);
     if (SHGetFileInfoW(path.c_str(), 0, &direct, sizeof(direct), flags) && direct.hIcon) {
-        const bool ok = hicon_to_premul(direct.hIcon, px, out);
+        const bool ok = hicon_to_premul_scaled(direct.hIcon, px <= 20 ? 16 : 32, px, out);
         DestroyIcon(direct.hIcon);
         if (ok)
             return true;
@@ -325,18 +478,13 @@ bool shell_icon_from_extension(const std::wstring& name, int px, core::IconImage
     if (SHGetFileInfoW(probe.c_str(), attrs, &sfi, sizeof(sfi),
                        SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) &&
         sfi.iIcon) {
-        HICON hicon = nullptr;
-        if (hicon_from_image_list(image_list_index(px), sfi.iIcon, hicon)) {
-            const bool ok = hicon_to_premul(hicon, px, out);
-            DestroyIcon(hicon);
-            if (ok)
-                return true;
-        }
+        if (load_image_list_icon(sfi.iIcon, px, out))
+            return true;
     }
     SHFILEINFOW direct{};
     const UINT flags = SHGFI_ICON | (px <= 20 ? SHGFI_SMALLICON : SHGFI_LARGEICON) | SHGFI_USEFILEATTRIBUTES;
     if (SHGetFileInfoW(probe.c_str(), attrs, &direct, sizeof(direct), flags) && direct.hIcon) {
-        const bool ok = hicon_to_premul(direct.hIcon, px, out);
+        const bool ok = hicon_to_premul_scaled(direct.hIcon, px <= 20 ? 16 : 32, px, out);
         DestroyIcon(direct.hIcon);
         if (ok)
             return true;

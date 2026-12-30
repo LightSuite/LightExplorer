@@ -310,8 +310,9 @@ private:
 }  // namespace
 
 MainWindow::MainWindow(HINSTANCE instance, bool dev, std::wstring start_path, int picker_mode,
-                       std::wstring picker_out)
-    : instance_(instance), dev_(dev), start_path_(std::move(start_path)), picker_mode_(picker_mode),
+                       std::wstring picker_out, bool secondary_instance, bool activate_on_show)
+    : instance_(instance), dev_(dev), secondary_instance_(secondary_instance),
+      activate_on_show_(activate_on_show), start_path_(std::move(start_path)), picker_mode_(picker_mode),
       picker_out_(std::move(picker_out))
 {
 }
@@ -372,6 +373,7 @@ bool MainWindow::create()
     };
     platform_ = std::make_unique<platform::Win32Platform>(dev_, dispatch);
     platform_->set_owner_window(hwnd_);
+    platform_->set_secondary_instance(secondary_instance_);
     if (dev_ && !platform_->paths_valid()) {
         MessageBoxW(hwnd_,
                     L"LightExplorer DEV could not resolve its isolated data folder. Aborting instead of "
@@ -489,6 +491,23 @@ bool MainWindow::create()
         y = placement.y;
         w = placement.width;
         h = placement.height;
+        if (secondary_instance_) {
+            // Cascade spawned windows off the primary placement so the new window is visibly
+            // distinct instead of opening exactly on top of the existing one.
+            const int off = MulDiv(32, dpi_, 96);
+            const int wl = work.right > work.left ? work.left : 0;
+            const int wt = work.bottom > work.top ? work.top : 0;
+            const int wr = work.right > work.left ? work.right : GetSystemMetrics(SM_CXSCREEN);
+            const int wb = work.bottom > work.top ? work.bottom : GetSystemMetrics(SM_CYSCREEN);
+            x += off;
+            y += off;
+            if (x + w > wr)
+                x = wl + off;
+            if (y + h > wb)
+                y = wt + off;
+            x = std::clamp(x, wl, std::max(wl, wr - w));
+            y = std::clamp(y, wt, std::max(wt, wb - h));
+        }
     }
     SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     (void)maximize_picker;
@@ -511,8 +530,13 @@ bool MainWindow::create()
         apply_window_cloak(hwnd_, false);
     if (picker)
         SetForegroundWindow(hwnd_);
-    else
+    else {
         apply_taskbar_visibility(app_->show_in_taskbar());
+        if (activate_on_show_) {
+            SetForegroundWindow(hwnd_);
+            BringWindowToTop(hwnd_);
+        }
+    }
     if (animate_open) {
         open_fade_start_ = GetTickCount64();
         open_timer_ = SetTimer(hwnd_, kOpenFadeTimerId, kCloseFadeFrameMs, nullptr);
@@ -739,6 +763,14 @@ void MainWindow::paint(HDC hdc)
         return;
     if (app_->dpi() != dpi_)
         app_->set_dpi(dpi_);
+    if (picker_mode_ == 0) {
+        // Folder Options > "Display the full path in the title bar" (synced with navigation).
+        const std::wstring title = app_->window_title();
+        if (title != window_title_) {
+            window_title_ = title;
+            SetWindowTextW(hwnd_, title.c_str());
+        }
+    }
     Canvas canvas;
     if (!canvas.begin(hdc, w, h, app_->theme().base, dpi_))
         return;
@@ -801,6 +833,10 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         break;
     case WM_NCPAINT:
         return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(wparam) == WA_INACTIVE && app_ && picker_mode_ == 0)
+            app_->window_deactivated();
+        return 0;
     case WM_NCACTIVATE:
         return TRUE;
     case WM_ERASEBKGND:
@@ -843,7 +879,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             if (point_in_client_border(hwnd_, pt.x, pt.y, border, hit))
                 return hit;
         }
-        if (!app_->menus().empty() || app_->columns_dialog_active() || app_->settings_active())
+        if (app_->nchittest_client_only())
             return HTCLIENT;
         if (pt.y < MulDiv(ui::metrics::kTabStripH, dpi_, 96)) {
             const ui::Hit h = app_->hit_test(pt.x, pt.y);
@@ -906,6 +942,12 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
                     return TRUE;
                 }
+                if (app_->wants_hand_cursor()) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                return TRUE;
             }
         }
         break;
@@ -1006,7 +1048,8 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             mouse_tracking_ = true;
         }
         if (app_)
-            app_->mouse_move(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+            app_->mouse_move(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), (wparam & MK_CONTROL) != 0,
+                             (wparam & MK_SHIFT) != 0);
         sync_accessible();
         return 0;
     }
@@ -1071,7 +1114,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (app_) {
             POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
             ScreenToClient(hwnd_, &pt);
-            app_->mouse_move(pt.x, pt.y);
+            app_->mouse_move(pt.x, pt.y, (GetKeyState(VK_CONTROL) & 0x8000) != 0, false, true);
             app_->mouse_wheel(GET_WHEEL_DELTA_WPARAM(wparam), (LOWORD(wparam) & MK_SHIFT) != 0);
         }
         sync_accessible();

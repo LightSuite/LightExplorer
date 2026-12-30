@@ -30,7 +30,7 @@ class ExplorerApp;
 class MainWindow {
 public:
     MainWindow(HINSTANCE instance, bool dev, std::wstring start_path, int picker_mode = 0,
-               std::wstring picker_out = {});
+               std::wstring picker_out = {}, bool secondary_instance = false, bool activate_on_show = false);
     ~MainWindow();
 
     bool create();
@@ -53,6 +53,8 @@ private:
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
     bool dev_ = false;
+    bool secondary_instance_ = false;
+    bool activate_on_show_ = false;
     std::wstring start_path_;
     int picker_mode_ = 0;
     std::wstring picker_out_;
@@ -82,4 +84,5 @@ private:
     int exit_code_ = 0;
     IUnknown* accessible_ = nullptr;
     std::wstring accessible_key_;
+    std::wstring window_title_;
 };

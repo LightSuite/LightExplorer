@@ -148,6 +148,27 @@ void ExplorerApp::draw_item_icon(Canvas& c, const core::FileEntry& e, int x, int
     draw_file_icon_fallback(c, e, x, y, px, &fonts_);
 }
 
+void ExplorerApp::draw_item_title(Canvas& c, const UiFont& font, const std::wstring& text, const RECT& r,
+                                   UINT format, COLORREF color, bool underline)
+{
+    c.text(font, text, r, format, color);
+    if (!underline || text.empty() || r.right <= r.left)
+        return;
+    const int max_w = std::max(0, rect_w(r));
+    const int tw = std::min(max_w, static_cast<int>(text_measure(font, text).cx));
+    if (tw <= 0)
+        return;
+    int x = r.left;
+    if (format & DT_CENTER)
+        x = r.left + (max_w - tw) / 2;
+    else if (format & DT_RIGHT)
+        x = r.right - tw;
+    const int th = std::max(1, S(1));
+    const int y = std::min(static_cast<int>(r.bottom) - th,
+                           static_cast<int>((r.top + r.bottom) / 2 + font.pixel_size * 0.5f + S(1)));
+    c.fill_rect(x, y, x + tw, y + th, color);
+}
+
 void ExplorerApp::draw_thumb_or_icon(Canvas& c, const core::FileEntry& e, const RECT& box, int icon_px,
                                      bool allow_thumb)
 {
@@ -156,6 +177,8 @@ void ExplorerApp::draw_thumb_or_icon(Canvas& c, const core::FileEntry& e, const 
     // Image files and audio (embedded album art/folder thumbnails) get shell/WIC thumbnails
     // in every view; folders request shell content previews when the cell is at least 32
     // logical px (grid/tiles/content).
+    // "Always show icons, never thumbnails" suppresses folder previews and file thumbnails.
+    allow_thumb = allow_thumb && !always_show_icons_;
     const bool dir_preview = allow_thumb && e.is_dir && icon_px >= S(32);
     const bool file_thumb =
         allow_thumb && !e.is_dir && (e.is_image || core::is_audio_file(e.name));
@@ -229,6 +252,7 @@ void ExplorerApp::paint(Canvas& c)
     if (picker_mode_ == 0) {
         paint_columns_dialog(c);
         paint_settings(c);
+        paint_folder_options(c);
     } else {
         paint_picker_overlays(c);
     }
@@ -280,21 +304,32 @@ void ExplorerApp::paint_tab_strip(Canvas& c)
         const bool active = static_cast<int>(i) == active_;
         const TabState& t = tabs_[i];
         const std::wstring title = core::tab_title_for(t.path, t.drives.empty() ? drives_ : t.drives);
+        const int tab_w = rect_w(r);
+        const bool show_icon = tab_w >= S(78);
+        const bool show_title = tab_w >= S(64);
         const int isz = S(16);
         const int ix = r.left + S(8);
         const int iy = r.top + (rect_h(r) - isz) / 2;
-        if (core::is_this_pc(t.path))
-            draw_pc_icon(c, ix, iy, isz);
-        else if (!draw_shell_folder_icon(c, t.path, core::file_name(t.path), ix, iy, isz, false))
-            draw_icon(c, IconId::NewFolder, ix, iy, isz, theme_.title_text_active, theme_.title_text_active, &fonts_);
+        if (show_icon) {
+            if (core::is_this_pc(t.path))
+                draw_pc_icon(c, ix, iy, isz);
+            else if (!draw_shell_folder_icon(c, t.path, core::file_name(t.path), ix, iy, isz, false))
+                draw_icon(c, IconId::NewFolder, ix, iy, isz, theme_.title_text_active, theme_.title_text_active, &fonts_);
+        }
         const RECT close = layout_.tab_close_rects[i];
-        RECT tr{ r.left + S(34), r.top, close.left - S(2), r.bottom };
-        c.text(active ? fonts_.tab : fonts_.tab_inactive, title, tr, DT_LEFT | DT_END_ELLIPSIS,
-               active ? theme_.title_text_active : theme_.title_text_inactive);
+        if (show_title) {
+            const int text_left = static_cast<int>(r.left) + (show_icon ? S(34) : S(8));
+            const int text_right = std::max(text_left, static_cast<int>(close.left) - S(2));
+            RECT tr{ text_left, r.top, text_right, r.bottom };
+            if (tr.right > tr.left)
+                c.text(active ? fonts_.tab : fonts_.tab_inactive, title, tr, DT_LEFT | DT_END_ELLIPSIS,
+                       active ? theme_.title_text_active : theme_.title_text_inactive);
+        }
         const bool close_hover = hover_.kind == Hit::Kind::TabClose && hover_.index == static_cast<int>(i);
+        const bool close_pressed = pressed_.kind == Hit::Kind::TabClose && pressed_.index == static_cast<int>(i) && close_hover;
         if (close_hover)
             c.round_fill(close.left + S(2), close.top + S(2), close.right - S(2), close.bottom - S(2), S(4),
-                         theme_.cmd_hover);
+                         close_pressed ? theme_.pressed : theme_.cmd_hover);
         const int xs = S(10);
         draw_icon(c, IconId::CloseIcon, (close.left + close.right) / 2 - xs / 2,
                   (close.top + close.bottom) / 2 - xs / 2, xs,
@@ -306,7 +341,8 @@ void ExplorerApp::paint_tab_strip(Canvas& c)
         const RECT r = layout_.new_tab;
         if (!rect_empty(r)) {
             if (hover_.kind == Hit::Kind::NewTab)
-                c.round_fill(r.left + S(4), r.top + S(4), r.right - S(4), r.bottom - S(4), S(4), theme_.cmd_hover);
+                c.round_fill(r.left + S(4), r.top + S(4), r.right - S(4), r.bottom - S(4), S(4),
+                             pressed_.kind == Hit::Kind::NewTab ? theme_.pressed : theme_.cmd_hover);
             const int s = S(14);
             draw_icon(c, IconId::NewTabPlus, (r.left + r.right) / 2 - s / 2, (r.top + r.bottom) / 2 - s / 2, s,
                       theme_.title_text_active, theme_.accent, &fonts_);
@@ -962,6 +998,7 @@ void ExplorerApp::paint_this_pc(Canvas& c, const TabState& t, const Visual& v, c
     const bool inactive = selection_inactive();
     const bool focus_hidden = path_edit_active_ || search_focus_;
     const size_t sel_count = core::selected_count(t.selected);
+    const bool title_underline = item_title_underlined(selected, hovered);
     COLORREF fill = 0;
     COLORREF border = 0;
     bool has_fill = false;
@@ -974,9 +1011,10 @@ void ExplorerApp::paint_this_pc(Canvas& c, const TabState& t, const Visual& v, c
             border = inactive ? theme_.sel_inactive_border
                               : (sel_count > 1 ? theme_.sel_border_multi : theme_.sel_border_single);
         }
-    } else if (v.item == 0 && sel_count == 0 && !focus_hidden && !inactive) {
-        has_border = true;
-        border = theme_.focus_border;
+    } else if (hovered && !focus_hidden) {
+        // Unselected drive cards use the shared subtle hover plate (no default focus outline:
+        // an empty selection never paints a border on the first drive card).
+        c.round_fill(card.left, card.top, card.right, card.bottom, S(4), theme_.hover_strong);
     }
     if (has_fill)
         c.fill_rect(card.left, card.top, card.right, card.bottom, fill);
@@ -1012,8 +1050,8 @@ void ExplorerApp::paint_this_pc(Canvas& c, const TabState& t, const Visual& v, c
 
     const int tx = card.left + S(58);
     const int tr = card.right - S(6);
-    c.text(fonts_.drive_title, entry.name, RECT{ tx, card.top + S(3), tr, card.top + S(19) },
-           DT_LEFT | DT_END_ELLIPSIS, theme_.drive_title);
+    draw_item_title(c, fonts_.drive_title, entry.name, RECT{ tx, card.top + S(3), tr, card.top + S(19) },
+                    DT_LEFT | DT_END_ELLIPSIS, theme_.drive_title, title_underline);
 
     // Capacity bar: 13 px tall at cardT+19..32 with 1 px outline, 11 px used/free fill.
     const int bl = static_cast<int>(card.left) + S(56);
@@ -1054,9 +1092,10 @@ void ExplorerApp::paint_grid_item(Canvas& c, const TabState& t, const Visual& v,
     draw_thumb_or_icon(c, entry, RECT{ bx, by, bx + icon_px, by + icon_px }, icon_px, true);
 
     const std::wstring name = core::display_name(entry.name, entry.is_dir, show_extensions_);
+    const bool title_underline = item_title_underlined(selected, hovered);
     const int name_top = r.top + S(spec.name_top);
-    c.text(fonts_.item, name, RECT{ r.left + S(6), name_top, r.right - S(6), name_top + S(spec.name_h) },
-           DT_CENTER | DT_END_ELLIPSIS, theme_.item_text);
+    draw_item_title(c, fonts_.item, name, RECT{ r.left + S(6), name_top, r.right - S(6), name_top + S(spec.name_h) },
+                    DT_CENTER | DT_END_ELLIPSIS, theme_.item_text, title_underline);
     if (spec.secondary_h > 0 && !entry.is_dir) {
         std::wstring sec = entry.type_name;
         if (sec == L"File")
@@ -1084,13 +1123,14 @@ void ExplorerApp::paint_row_item(Canvas& c, const TabState& t, const Visual& v, 
     const int shift = item_check_boxes_ ? S(kItemCheckboxShift) : 0;
     if (item_check_boxes_)
         draw_checkbox(c, theme_, fonts_, item_checkbox_rect(r, true), selected);
+    const bool title_underline = item_title_underlined(selected, hovered);
     if (list_mode) {
         const int ix = r.left + S(6) + shift;
         const int iy = r.top + (rect_h(r) - isz) / 2;
         draw_thumb_or_icon(c, entry, RECT{ ix, iy, ix + isz, iy + isz }, isz, true);
-        c.text(fonts_.item, core::display_name(entry.name, entry.is_dir, show_extensions_),
-               RECT{ r.left + S(30) + shift, r.top, r.right - S(8), r.bottom }, DT_LEFT | DT_END_ELLIPSIS,
-               theme_.item_text);
+        draw_item_title(c, fonts_.item, core::display_name(entry.name, entry.is_dir, show_extensions_),
+                        RECT{ r.left + S(30) + shift, r.top, r.right - S(8), r.bottom }, DT_LEFT | DT_END_ELLIPSIS,
+                        theme_.item_text, title_underline);
         return;
     }
 
@@ -1110,8 +1150,9 @@ void ExplorerApp::paint_row_item(Canvas& c, const TabState& t, const Visual& v, 
             const int text_l = col_x + S(kColNameTextOffset) + shift;
             const int text_r = col_x + col_w - S(kColPadRight);
             if (text_r > text_l)
-                c.text(fonts_.item, core::display_name(entry.name, entry.is_dir, show_extensions_),
-                       RECT{ text_l, r.top, text_r, r.bottom }, DT_LEFT | DT_END_ELLIPSIS, theme_.item_text);
+                draw_item_title(c, fonts_.item, core::display_name(entry.name, entry.is_dir, show_extensions_),
+                                RECT{ text_l, r.top, text_r, r.bottom }, DT_LEFT | DT_END_ELLIPSIS,
+                                theme_.item_text, title_underline);
             continue;
         }
         const std::wstring value = column_value(entry, col.id);
@@ -1137,6 +1178,7 @@ void ExplorerApp::paint_tile_item(Canvas& c, const TabState& t, const Visual& v,
     const bool multi = core::selected_count(t.selected) > 1;
 
     const bool compact = compact_view_;
+    const bool title_underline = item_title_underlined(selected, hovered);
     if (!content_mode) {
         // Reference Tiles cell: 250x52 normal / 250x56 compact (UseCompactMode), 48 px icon at
         // cellL+4/top+2 normal or cellL+6/top+0 compact, text x=cellL+57 normal / +56 compact.
@@ -1157,17 +1199,17 @@ void ExplorerApp::paint_tile_item(Canvas& c, const TabState& t, const Visual& v,
                 const int total = static_cast<int>(lines.size()) * line_h;
                 int ly = r.top + std::max(S(2), (rect_h(r) - total) / 2);
                 for (const auto& line : lines) {
-                    c.text(fonts_.item, line, RECT{ tx, ly, tr, ly + line_h },
-                           DT_LEFT | DT_END_ELLIPSIS, theme_.item_text);
+                    draw_item_title(c, fonts_.item, line, RECT{ tx, ly, tr, ly + line_h },
+                                    DT_LEFT | DT_END_ELLIPSIS, theme_.item_text, title_underline);
                     ly += line_h;
                 }
             } else {
-                c.text(fonts_.item, name, RECT{ tx, r.top, tr, r.bottom }, DT_LEFT | DT_END_ELLIPSIS,
-                       theme_.item_text);
+                draw_item_title(c, fonts_.item, name, RECT{ tx, r.top, tr, r.bottom }, DT_LEFT | DT_END_ELLIPSIS,
+                                theme_.item_text, title_underline);
             }
         } else {
-            c.text(fonts_.item, name, RECT{ tx, r.top + S(5), tr, r.top + S(21) }, DT_LEFT | DT_END_ELLIPSIS,
-                   theme_.item_text);
+            draw_item_title(c, fonts_.item, name, RECT{ tx, r.top + S(5), tr, r.top + S(21) },
+                            DT_LEFT | DT_END_ELLIPSIS, theme_.item_text, title_underline);
             c.text(fonts_.sub, entry.type_name, RECT{ tx, r.top + S(21), tr, r.top + S(35) },
                    DT_LEFT | DT_END_ELLIPSIS, theme_.item_sub);
             c.text(fonts_.sub, core::format_size(entry.size), RECT{ tx, r.top + S(35), tr, r.top + S(49) },
@@ -1188,8 +1230,9 @@ void ExplorerApp::paint_tile_item(Canvas& c, const TabState& t, const Visual& v,
     (void)t;
     const int tx = ix + isz + S(10);
     const int tr = r.right - S(10);
-    c.text(fonts_.item, core::display_name(entry.name, entry.is_dir, show_extensions_),
-           RECT{ tx, r.top + S(10), tr, r.top + S(30) }, DT_LEFT | DT_END_ELLIPSIS, theme_.item_text);
+    draw_item_title(c, fonts_.item, core::display_name(entry.name, entry.is_dir, show_extensions_),
+                    RECT{ tx, r.top + S(10), tr, r.top + S(30) }, DT_LEFT | DT_END_ELLIPSIS, theme_.item_text,
+                    title_underline);
     std::wstring sub = entry.type_name;
     if (!entry.is_dir)
         sub += L" \u00B7 " + core::format_size(entry.size);
@@ -2175,6 +2218,163 @@ void ExplorerApp::paint_columns_dialog(Canvas& c)
     };
     draw_button(layout_.col_dialog_ok, L"OK", true, Hit::Kind::ColumnDialogOk);
     draw_button(layout_.col_dialog_cancel, L"Cancel", false, Hit::Kind::ColumnDialogCancel);
+}
+
+void ExplorerApp::paint_folder_options(Canvas& c)
+{
+    if (!folder_options_active_)
+        return;
+    const RECT r = layout_.fo_rect;
+    if (rect_empty(r))
+        return;
+    // Soft flyout elevation + 1 px hairline dialog surface (same language as Settings).
+    c.round_fill(r.left - S(4), r.top - S(1), r.right + S(4), r.bottom + S(5), S(kSettingsRadius + 3),
+                 theme_.menu_shadow_far);
+    c.round_fill(r.left - S(2), r.top, r.right + S(2), r.bottom + S(3), S(kSettingsRadius + 2),
+                 theme_.menu_shadow_outer);
+    c.round_fill(r.left - S(1), r.top + S(1), r.right + S(1), r.bottom + S(2), S(kSettingsRadius + 1),
+                 theme_.menu_shadow_inner);
+    c.boxed(r.left, r.top, r.right, r.bottom, S(kSettingsRadius), theme_.dialog_bg, theme_.menu_border);
+
+    const int pad = S(16);
+    // Title.
+    c.text(fonts_.app_subtitle, L"Folder Options",
+           RECT{ r.left + pad, r.top + pad, r.right - pad, r.top + pad + S(kAppSubtitleLine) },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
+
+    const Hit focus_hit = (folder_options_focus_visible_ && folder_options_focus_ >= 0 &&
+                           static_cast<size_t>(folder_options_focus_) < folder_options_focus_order_.size())
+                              ? folder_options_focus_order_[static_cast<size_t>(folder_options_focus_)]
+                              : Hit{};
+    const int focus_w = std::max(1, S(2));
+    auto focus_ring = [&](const RECT& box, Hit::Kind kind, int index) {
+        if (focus_hit.kind == kind && focus_hit.index == index)
+            stroke_rect(c, RECT{ box.left - S(2), box.top - S(2), box.right + S(2), box.bottom + S(2) },
+                        focus_w, theme_.accent);
+    };
+
+    // Tabs: active tab = semibold text + accent underline; hover = subtle neutral fill.
+    auto draw_tab = [&](const RECT& tab, const wchar_t* label, int index) {
+        if (rect_empty(tab))
+            return;
+        const bool active = folder_options_tab_ == index;
+        const bool hovered = hover_.kind == Hit::Kind::FolderOptionsTab && hover_.index == index;
+        if (active || hovered)
+            c.round_fill(tab.left, tab.top, tab.right, tab.bottom, S(4),
+                         active ? blend_color(theme_.accent, theme_.dialog_bg, 0.88) : theme_.cmd_hover);
+        c.text(active ? fonts_.app_body_strong : fonts_.app_body, label, tab,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+               active ? theme_.menu_text : theme_.text_secondary);
+        if (active)
+            c.round_fill(tab.left + S(8), tab.bottom - S(3), tab.right - S(8), tab.bottom, S(1),
+                         theme_.accent);
+        focus_ring(tab, Hit::Kind::FolderOptionsTab, index);
+    };
+    draw_tab(layout_.fo_tab_general, L"General", 0);
+    draw_tab(layout_.fo_tab_view, L"View", 1);
+
+    const int row_h = S(32);
+    const int box_s = S(kOptionCheckboxSize);
+    auto draw_group = [&](const RECT& g, const wchar_t* title) {
+        if (rect_empty(g))
+            return;
+        c.boxed(g.left, g.top, g.right, g.bottom, S(4), theme_.dialog_bg, theme_.card_border);
+        c.text(fonts_.app_body_strong, title,
+               RECT{ g.left + S(12), g.top + S(8), g.right - S(12), g.top + S(8) + S(kAppBodyLine) },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
+    };
+    auto draw_option = [&](FolderOption id, const wchar_t* label, bool radio, bool checked) {
+        const RECT row = layout_.fo_option_rects[static_cast<size_t>(id)];
+        if (rect_empty(row))
+            return;
+        const bool hovered = hover_.kind == Hit::Kind::FolderOptionsRow &&
+                             hover_.index == static_cast<int>(id);
+        if (hovered)
+            c.round_fill(row.left + S(2), row.top + S(2), row.right - S(2), row.bottom - S(2), S(2),
+                         theme_.cmd_hover);
+        const int ix = row.left + S(8);
+        const int iy = row.top + (row_h - box_s) / 2;
+        const RECT box{ ix, iy, ix + box_s, iy + box_s };
+        if (radio) {
+            const int cx = ix + box_s / 2;
+            const int cy = iy + box_s / 2;
+            c.fill_circle(cx, cy, box_s / 2, checked ? theme_.accent : theme_.text_secondary);
+            c.fill_circle(cx, cy, box_s / 2 - std::max(1, S(2)), theme_.dialog_bg);
+            if (checked)
+                c.fill_circle(cx, cy, S(5), theme_.accent);
+        } else {
+            draw_checkbox(c, theme_, fonts_, box, checked);
+        }
+        c.text(fonts_.app_body, label,
+               RECT{ box.right + S(12), row.top, row.right - S(8), row.bottom },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
+        focus_ring(row, Hit::Kind::FolderOptionsRow, static_cast<int>(id));
+    };
+
+    const core::FolderOptions& p = folder_options_pending_;
+    if (folder_options_tab_ == 0) {
+        draw_group(layout_.fo_group_browse, L"Browse folders");
+        draw_option(FolderOption::OpenSameWindow, L"Open each folder in the same window", true,
+                    !p.open_new_window);
+        draw_option(FolderOption::OpenNewWindow, L"Open each folder in its own window", true,
+                    p.open_new_window);
+        draw_group(layout_.fo_group_click, L"Click items as follows");
+        draw_option(FolderOption::SingleClick, L"Single-click to open an item (point to select)", true,
+                    p.single_click);
+        draw_option(FolderOption::DoubleClick, L"Double-click to open an item (single-click to select)",
+                    true, !p.single_click);
+    } else {
+        draw_group(layout_.fo_group_files, L"Files and folders");
+        draw_option(FolderOption::AlwaysShowIcons, L"Always show icons, never thumbnails", false,
+                    p.always_show_icons);
+        draw_option(FolderOption::CompactView, L"Decrease space between items (compact view)", false,
+                    p.compact_view);
+        {
+            const RECT label_row = layout_.fo_option_rects[static_cast<size_t>(FolderOption::ShowHidden)];
+            c.text(fonts_.app_body, L"Hidden files and folders:",
+                   RECT{ label_row.left + S(40), label_row.top - S(kAppBodyLine), label_row.right - S(8),
+                         label_row.top },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
+        }
+        draw_option(FolderOption::ShowHidden, L"Show hidden files, folders, and drives", true,
+                    p.show_hidden);
+        draw_option(FolderOption::DontShowHidden, L"Don't show hidden files, folders, or drives", true,
+                    !p.show_hidden);
+        draw_option(FolderOption::HideExtensions, L"Hide extensions for known file types", false,
+                    p.hide_extensions);
+        draw_option(FolderOption::HideOsFiles, L"Hide protected operating system files (Recommended)",
+                    false, p.hide_os_files);
+        draw_group(layout_.fo_group_nav, L"Navigation and selection");
+        draw_option(FolderOption::ItemCheckBoxes, L"Use check boxes to select items", false,
+                    p.item_check_boxes);
+        draw_option(FolderOption::FullPathTitle, L"Display the full path in the title bar", false,
+                    p.full_path_title);
+    }
+
+    auto draw_button = [&](const RECT& b, const wchar_t* label, bool primary, bool enabled, Hit::Kind kind) {
+        if (rect_empty(b))
+            return;
+        const bool hovered = enabled && hover_.kind == kind;
+        if (primary) {
+            const COLORREF fill = hovered ? theme_.accent_pressed : theme_.accent;
+            c.boxed(b.left, b.top, b.right, b.bottom, S(4), fill, fill);
+            c.text(fonts_.app_body_strong, label, b,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.on_accent);
+        } else {
+            const COLORREF fill = hovered ? theme_.cmd_hover : theme_.dialog_bg;
+            const COLORREF edge = enabled ? theme_.dialog_border : theme_.card_border;
+            c.boxed(b.left, b.top, b.right, b.bottom, S(4), fill, edge);
+            c.text(fonts_.app_body_strong, label, b,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                   enabled ? theme_.menu_text : theme_.text_disabled);
+        }
+        if (enabled)
+            focus_ring(b, kind, -1);
+    };
+    draw_button(layout_.fo_restore, L"Restore Defaults", false, true, Hit::Kind::FolderOptionsRestore);
+    draw_button(layout_.fo_ok, L"OK", true, true, Hit::Kind::FolderOptionsOk);
+    draw_button(layout_.fo_apply, L"Apply", false, folder_options_dirty(), Hit::Kind::FolderOptionsApply);
+    draw_button(layout_.fo_cancel, L"Cancel", false, true, Hit::Kind::FolderOptionsCancel);
 }
 
 void ExplorerApp::paint_settings(Canvas& c)

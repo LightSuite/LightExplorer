@@ -237,7 +237,10 @@ bool write_text_atomic(const std::wstring& path, const std::wstring& text)
                                 reinterpret_cast<char*>(bytes.data() + start), need, nullptr, nullptr);
         }
     }
-    const std::wstring temp = path + L".tmp";
+    static std::atomic<uint64_t> temp_seq{ 0 };
+    const std::wstring temp = core::unique_temp_file_path(
+        path, static_cast<unsigned long>(GetCurrentProcessId()),
+        static_cast<unsigned long>(GetCurrentThreadId()), temp_seq.fetch_add(1) + 1);
     HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE)
         return false;
@@ -259,7 +262,14 @@ bool write_text_atomic(const std::wstring& path, const std::wstring& text)
         DeleteFileW(temp.c_str());
         return false;
     }
-    if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    bool moved = false;
+    for (int attempt = 0; attempt < 6 && !moved; ++attempt) {
+        moved = MoveFileExW(temp.c_str(), path.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+        if (!moved)
+            Sleep(static_cast<DWORD>(2 + attempt * 3));
+    }
+    if (!moved) {
         DeleteFileW(temp.c_str());
         return false;
     }
@@ -1682,15 +1692,27 @@ bool Win32Platform::get_clipboard_files(std::vector<std::wstring>& paths, bool& 
     return !paths.empty();
 }
 
-void Win32Platform::open_path(const std::wstring& path)
+core::OpResult Win32Platform::open_path(const std::wstring& path)
 {
+    core::OpResult r;
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_FLAG_NO_UI;
+    sei.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
     sei.lpVerb = L"open";
     sei.lpFile = path.c_str();
     sei.nShow = SW_SHOWNORMAL;
-    ShellExecuteExW(&sei);
+    if (!ShellExecuteExW(&sei)) {
+        r.error = win_error(GetLastError());
+        return r;
+    }
+    r.ok = true;
+    r.path = path;
+    return r;
+}
+
+uint32_t Win32Platform::clipboard_sequence() const
+{
+    return static_cast<uint32_t>(GetClipboardSequenceNumber());
 }
 
 void Win32Platform::open_with(const std::wstring& path)
@@ -1765,15 +1787,21 @@ void Win32Platform::open_shell_folder(const std::wstring& shell_uri)
 void Win32Platform::open_new_window(const std::wstring& path)
 {
     const std::wstring exe = exe_path();
-    const std::wstring params = L"--new-window --path \"" + core::normalize_path_lexical(path) + L"\"";
-    SHELLEXECUTEINFOW sei{};
-    sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_FLAG_NO_UI;
-    sei.lpVerb = L"open";
-    sei.lpFile = exe.c_str();
-    sei.lpParameters = params.c_str();
-    sei.nShow = SW_SHOWNORMAL;
-    ShellExecuteExW(&sei);
+    const std::wstring args = core::new_window_command_args(path);
+    std::wstring cmd = L"\"" + exe + L"\" " + args;
+    std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
+    mutable_cmd.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si,
+                       &pi)) {
+        // Let the fresh process bring its window to the foreground (it also cascades off the
+        // owner's placement, so the new window is visibly distinct from the existing one).
+        AllowSetForegroundWindow(pi.dwProcessId);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
 }
 
 void Win32Platform::open_folder_options()
@@ -2265,7 +2293,7 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
     return r;
 }
 
-core::Settings Win32Platform::load_settings()
+core::Settings Win32Platform::read_settings_disk() const
 {
     if (dev_ && !paths_valid_)
         return core::Settings{};
@@ -2287,11 +2315,37 @@ core::Settings Win32Platform::load_settings()
     return s;
 }
 
+core::Settings Win32Platform::load_settings()
+{
+    core::Settings s = read_settings_disk();
+    settings_baseline_ = s;
+    settings_baseline_valid_ = true;
+    return s;
+}
+
 void Win32Platform::save_settings(const core::Settings& settings)
 {
     if (dev_ && !paths_valid_)
         return;
-    write_text_atomic(settings_path(), core::settings_serialize(settings));
+    // Serialize every writer across windows (primary and secondary) with a named mutex, then
+    // read-modify-write: shared preferences changed by this window win, untouched shared keys
+    // come from disk (preserving changes made by other windows), and session fields stay with
+    // the primary window (secondary windows keep the primary placement/tabs from disk).
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\LightExplorerSettingsWrite");
+    if (mutex)
+        WaitForSingleObject(mutex, INFINITE);
+    const core::Settings disk = read_settings_disk();
+    const core::Settings out = core::merge_settings_on_save(
+        settings, disk, settings_baseline_, secondary_instance_, settings_baseline_valid_);
+    const bool ok = write_text_atomic(settings_path(), core::settings_serialize(out));
+    if (ok) {
+        settings_baseline_ = out;
+        settings_baseline_valid_ = true;
+    }
+    if (mutex) {
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+    }
 }
 
 void Win32Platform::open_url(const std::wstring& url)

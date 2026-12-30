@@ -40,6 +40,10 @@ public:
     int origin_x() const { return ox_; }
     int origin_y() const { return oy_; }
     HDC dc() const { return dc_; }
+    // Direct read access to the surface pixels (0xAARRGGBB layout, row stride in pixels)
+    // for supersampled vector/icon rendering and high-quality downsampling.
+    const uint32_t* pixels() const { return pixels_; }
+    int stride() const { return stride_; }
     void sync_gdi() { GdiFlush(); }
     // Rectangular pixel clip in client coordinates (intersected with the surface). Applies to
     // every primitive including text; clear_clip() restores the full surface.

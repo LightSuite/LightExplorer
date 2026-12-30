@@ -221,8 +221,10 @@ public:
     virtual bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) = 0;
     virtual bool get_clipboard_files(std::vector<std::wstring>& paths, bool& cut) = 0;
     virtual bool set_clipboard_text(const std::wstring& text) = 0;
+    // OS clipboard change counter (GetClipboardSequenceNumber); invalidates internal caches.
+    virtual uint32_t clipboard_sequence() const = 0;
 
-    virtual void open_path(const std::wstring& path) = 0;
+    virtual OpResult open_path(const std::wstring& path) = 0;
     virtual void open_with(const std::wstring& path) = 0;
     virtual void show_properties(const std::wstring& path) = 0;
     virtual void show_in_explorer(const std::wstring& path) = 0;

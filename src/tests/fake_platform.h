@@ -66,8 +66,9 @@ public:
     bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) override;
     bool get_clipboard_files(std::vector<std::wstring>& paths, bool& cut) override;
     bool set_clipboard_text(const std::wstring& text) override;
+    uint32_t clipboard_sequence() const override { return clipboard_seq; }
 
-    void open_path(const std::wstring& path) override;
+    core::OpResult open_path(const std::wstring& path) override;
     void open_with(const std::wstring& path) override;
     void show_properties(const std::wstring& path) override;
     void show_in_explorer(const std::wstring& path) override;
@@ -134,9 +135,22 @@ public:
         if (cb)
             cb(std::move(r));
     }
+    // Optional deferred enumeration seam (default: immediate completion like before). Lets
+    // tests simulate progressive/async enum batches while a rename/edit is active.
+    struct PendingEnum {
+        uint64_t generation = 0;
+        std::wstring path;
+        bool show_hidden = false;
+        std::function<void(core::EnumResult)> done;
+    };
+    bool defer_enums = false;
+    std::vector<PendingEnum> pending_enums;
+    void emit_partial_enum(size_t index, const std::vector<std::wstring>& names);
+    void finish_pending_enum(size_t index);
+
     void put_dir(const std::wstring& full_path, uint64_t mtime, bool hidden = false);
     void put_file(const std::wstring& full_path, uint64_t size, uint64_t mtime, bool hidden = false,
-                  const std::wstring& preview_text = std::wstring());
+                  const std::wstring& preview_text = std::wstring(), bool system = false);
     const std::vector<core::FileEntry>* table(const std::wstring& dir) const;
     static core::ThumbResult make_photo(const std::wstring& name, int px);
 
@@ -163,6 +177,8 @@ public:
     bool fail_copy = false;    // copy/move returns a sample OS error (error-dialog coverage)
     bool fail_delete = false;  // delete returns a sample OS error (error-dialog coverage)
     bool fail_extract = false;
+    bool fail_open = false;
+    std::wstring fail_open_error = L"No application is associated with this file";
     std::vector<std::wstring> error_dialogs;
     // Update seam: calls stay pending until the harness completes them, so every UI state
     // (checking / available / downloading / installing / error) can be driven deterministically.
@@ -198,6 +214,7 @@ public:
     std::vector<core::DriveInfo> drives_;
     std::vector<std::wstring> clipboard;
     bool clipboard_cut = false;
+    uint32_t clipboard_seq = 0;
     std::wstring clipboard_text;
 
 private:

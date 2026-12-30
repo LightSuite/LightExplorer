@@ -1034,6 +1034,220 @@ std::wstring tab_title_for(const std::wstring& path, const std::vector<DriveInfo
     return name.empty() ? path : name;
 }
 
+// ---- Folder Options + launch decisions ----
+
+FolderOptions default_folder_options()
+{
+    return FolderOptions{};
+}
+
+FolderOptions folder_options_from_settings(const Settings& s)
+{
+    FolderOptions o;
+    o.open_new_window = s.open_new_window;
+    o.single_click = s.single_click;
+    o.show_hidden = s.show_hidden;
+    o.hide_extensions = !s.show_extensions;
+    o.hide_os_files = s.hide_os_files;
+    o.always_show_icons = s.always_show_icons;
+    o.compact_view = s.compact_view;
+    o.item_check_boxes = s.item_check_boxes;
+    o.full_path_title = s.full_path_title;
+    return o;
+}
+
+void apply_folder_options(Settings& s, const FolderOptions& o)
+{
+    s.open_new_window = o.open_new_window;
+    s.single_click = o.single_click;
+    s.show_hidden = o.show_hidden;
+    s.show_extensions = !o.hide_extensions;
+    s.hide_os_files = o.hide_os_files;
+    s.always_show_icons = o.always_show_icons;
+    s.compact_view = o.compact_view;
+    s.item_check_boxes = o.item_check_boxes;
+    s.full_path_title = o.full_path_title;
+}
+
+bool folder_options_equal(const FolderOptions& a, const FolderOptions& b)
+{
+    return a.open_new_window == b.open_new_window && a.single_click == b.single_click &&
+           a.show_hidden == b.show_hidden && a.hide_extensions == b.hide_extensions &&
+           a.hide_os_files == b.hide_os_files && a.always_show_icons == b.always_show_icons &&
+           a.compact_view == b.compact_view && a.item_check_boxes == b.item_check_boxes &&
+           a.full_path_title == b.full_path_title;
+}
+
+LaunchDecision decide_launch(bool existing_instance, bool new_window, bool has_start_path, bool picker)
+{
+    LaunchDecision d;
+    if (!existing_instance || new_window || picker) {
+        d.create_window = true;
+        return d;
+    }
+    if (has_start_path) {
+        d.forward_path = true;
+        return d;
+    }
+    d.toggle_existing = true;
+    return d;
+}
+
+namespace {
+
+void copy_session_settings(Settings& dst, const Settings& src)
+{
+    dst.window_x = src.window_x;
+    dst.window_y = src.window_y;
+    dst.window_w = src.window_w;
+    dst.window_h = src.window_h;
+    dst.maximized = src.maximized;
+    dst.tabs = src.tabs;
+    dst.active_tab = src.active_tab;
+    dst.view_mode = src.view_mode;
+    dst.sort_field = src.sort_field;
+    dst.sort_dir = src.sort_dir;
+    dst.group_field = src.group_field;
+}
+
+bool same_columns(const std::vector<ColumnPref>& a, const std::vector<ColumnPref>& b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].id != b[i].id || a[i].width != b[i].width || a[i].visible != b[i].visible)
+            return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+void merge_secondary_settings(Settings& incoming, const Settings& disk)
+{
+    copy_session_settings(incoming, disk);
+}
+
+void merge_shared_settings(Settings& incoming, const Settings& disk)
+{
+    incoming.show_hidden = disk.show_hidden;
+    incoming.show_extensions = disk.show_extensions;
+    incoming.hide_os_files = disk.hide_os_files;
+    incoming.always_show_icons = disk.always_show_icons;
+    incoming.single_click = disk.single_click;
+    incoming.open_new_window = disk.open_new_window;
+    incoming.full_path_title = disk.full_path_title;
+    incoming.show_nav_pane = disk.show_nav_pane;
+    incoming.compact_view = disk.compact_view;
+    incoming.item_check_boxes = disk.item_check_boxes;
+    incoming.details_pane = disk.details_pane;
+    incoming.preview_pane = disk.preview_pane;
+    incoming.show_in_taskbar = disk.show_in_taskbar;
+    incoming.nav_pane_width = disk.nav_pane_width;
+    incoming.pane_width = disk.pane_width;
+    incoming.preview_pane_width = disk.preview_pane_width;
+    incoming.theme_mode = disk.theme_mode;
+    incoming.pinned = disk.pinned;
+    incoming.columns = disk.columns;
+}
+
+Settings merge_settings_on_save(const Settings& incoming, const Settings& disk,
+                                const Settings& baseline, bool secondary, bool have_baseline)
+{
+    Settings out = incoming;
+    if (secondary)
+        copy_session_settings(out, disk);
+    if (!have_baseline) {
+        // First save without a loaded baseline: treat the caller's shared values as dirty.
+        return out;
+    }
+    auto pick_bool = [&](bool Settings::*field) {
+        if (baseline.*field == incoming.*field)
+            out.*field = disk.*field;
+    };
+    auto pick_int = [&](int Settings::*field) {
+        if (baseline.*field == incoming.*field)
+            out.*field = disk.*field;
+    };
+    pick_bool(&Settings::show_hidden);
+    pick_bool(&Settings::show_extensions);
+    pick_bool(&Settings::hide_os_files);
+    pick_bool(&Settings::always_show_icons);
+    pick_bool(&Settings::single_click);
+    pick_bool(&Settings::open_new_window);
+    pick_bool(&Settings::full_path_title);
+    pick_bool(&Settings::show_nav_pane);
+    pick_bool(&Settings::compact_view);
+    pick_bool(&Settings::item_check_boxes);
+    pick_bool(&Settings::details_pane);
+    pick_bool(&Settings::preview_pane);
+    pick_bool(&Settings::show_in_taskbar);
+    pick_int(&Settings::nav_pane_width);
+    pick_int(&Settings::pane_width);
+    pick_int(&Settings::preview_pane_width);
+    pick_int(&Settings::theme_mode);
+    if (same_columns(baseline.columns, incoming.columns))
+        out.columns = disk.columns;
+    if (baseline.pinned == incoming.pinned)
+        out.pinned = disk.pinned;
+    return out;
+}
+
+std::wstring unique_temp_file_path(const std::wstring& path, unsigned long pid, unsigned long tid,
+                                   uint64_t seq)
+{
+    return path + L".tmp." + std::to_wstring(pid) + L"." + std::to_wstring(tid) + L"." +
+           std::to_wstring(seq);
+}
+
+std::wstring quote_command_line_arg(const std::wstring& arg)
+{
+    const bool needs_quotes = arg.empty() || arg.find_first_of(L" \t\n\v\"") != std::wstring::npos;
+    if (!needs_quotes)
+        return arg;
+    std::wstring out;
+    out.reserve(arg.size() + 4);
+    out.push_back(L'"');
+    size_t backslashes = 0;
+    for (wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        if (ch == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+            continue;
+        }
+        out.append(backslashes, L'\\');
+        backslashes = 0;
+        out.push_back(ch);
+    }
+    // Backslashes before the closing quote must be doubled so they don't escape it
+    // (e.g. drive roots "C:\" -> "C:\\").
+    out.append(backslashes * 2, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+std::wstring new_window_command_args(const std::wstring& path)
+{
+    return L"--new-window --path " + quote_command_line_arg(normalize_path_lexical(path));
+}
+
+bool is_nav_row_activation_key(int vk)
+{
+    return vk == VK_RETURN;
+}
+
+bool hover_select_allowed(bool single_click, bool loading, bool entries_dirty, bool search_loading,
+                          bool marquee, bool button_down, bool overlay_or_edit, bool armed_fresh_move)
+{
+    return single_click && !loading && !entries_dirty && !search_loading && !marquee && !button_down &&
+           !overlay_or_edit && armed_fresh_move;
+}
+
 // ---- settings ----
 
 void settings_clamp(Settings& s)
@@ -1113,6 +1327,11 @@ std::wstring settings_serialize(const Settings& input)
     line(L"group_field", std::to_wstring(s.group_field));
     line(L"show_hidden", std::to_wstring(b(s.show_hidden)));
     line(L"show_extensions", std::to_wstring(b(s.show_extensions)));
+    line(L"hide_os_files", std::to_wstring(b(s.hide_os_files)));
+    line(L"always_show_icons", std::to_wstring(b(s.always_show_icons)));
+    line(L"single_click", std::to_wstring(b(s.single_click)));
+    line(L"open_new_window", std::to_wstring(b(s.open_new_window)));
+    line(L"full_path_title", std::to_wstring(b(s.full_path_title)));
     line(L"show_nav_pane", std::to_wstring(b(s.show_nav_pane)));
     line(L"compact_view", std::to_wstring(b(s.compact_view)));
     line(L"item_check_boxes", std::to_wstring(b(s.item_check_boxes)));
@@ -1215,6 +1434,11 @@ Settings settings_parse(const std::wstring& text)
         else if (key == L"group_field") s.group_field = to_int(value, s.group_field);
         else if (key == L"show_hidden") s.show_hidden = to_int(value, 0) != 0;
         else if (key == L"show_extensions") s.show_extensions = to_int(value, 0) != 0;
+        else if (key == L"hide_os_files") s.hide_os_files = to_int(value, 1) != 0;
+        else if (key == L"always_show_icons") s.always_show_icons = to_int(value, 0) != 0;
+        else if (key == L"single_click") s.single_click = to_int(value, 0) != 0;
+        else if (key == L"open_new_window") s.open_new_window = to_int(value, 0) != 0;
+        else if (key == L"full_path_title") s.full_path_title = to_int(value, 0) != 0;
         else if (key == L"show_nav_pane") s.show_nav_pane = to_int(value, 1) != 0;
         else if (key == L"compact_view") s.compact_view = to_int(value, 0) != 0;
         else if (key == L"item_check_boxes") s.item_check_boxes = to_int(value, 0) != 0;

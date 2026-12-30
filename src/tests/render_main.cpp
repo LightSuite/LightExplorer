@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -173,7 +174,7 @@ int cy(const RECT& r) { return static_cast<int>((r.top + r.bottom) / 2); }
 void click(ExplorerApp& app, int x, int y, bool ctrl = false, bool shift = false, bool right = false,
            bool double_click = false)
 {
-    app.mouse_move(x, y);
+    app.mouse_move(x, y, ctrl);
     app.mouse_down(x, y, right, ctrl, shift, double_click);
     app.mouse_up(x, y, right);
 }
@@ -284,6 +285,37 @@ bool has_op(const tests::FakePlatform& fake, const std::wstring& prefix)
     return false;
 }
 
+int count_fake_op(const tests::FakePlatform& fake, const std::wstring& prefix)
+{
+    int n = 0;
+    for (const auto& op : fake.ops_log)
+        if (op.rfind(prefix, 0) == 0)
+            ++n;
+    return n;
+}
+
+bool dir_has(const tests::FakePlatform& fake, const std::wstring& dir, const wchar_t* name)
+{
+    const auto* table = fake.table(dir);
+    if (!table)
+        return false;
+    for (const auto& e : *table)
+        if (core::iequals(e.name, name))
+            return true;
+    return false;
+}
+
+std::wstring selected_name_for(const TabState& t)
+{
+    const int first = core::first_selected(t.selected);
+    if (first < 0 || static_cast<size_t>(first) >= t.arrangement.items.size())
+        return std::wstring();
+    const int idx = t.arrangement.items[static_cast<size_t>(first)].index;
+    if (idx < 0 || static_cast<size_t>(idx) >= t.entries.size())
+        return std::wstring();
+    return t.entries[static_cast<size_t>(idx)].name;
+}
+
 bool has_error_dialog(const tests::FakePlatform& fake, const std::wstring& title_and_prefix)
 {
     return has_op(fake, L"error_dialog:" + title_and_prefix);
@@ -334,6 +366,8 @@ bool is_known_screen(const std::wstring& screen)
         L"picker_files", L"picker_folder", L"picker_save", L"picker_help",
         L"picker_organize_menu", L"picker_filter_menu", L"picker_overwrite", L"search_results",
         L"preview_multi", L"preview_resized", L"preview_clicked", L"details_hscroll",
+        L"folder_options_general", L"folder_options_view", L"single_click_hover",
+        L"tabs_overflow", L"large_generic",
     };
     for (const wchar_t* name : kAll)
         if (screen == name)
@@ -708,6 +742,65 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         }
         return app.picker_mode() != 0;
     }
+    if (screen == L"single_click_hover") {
+        app.navigate(home + L"\\Pictures");
+        app.open_folder_options();
+        click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::SingleClick)]);
+        click_rect(app, app.layout().fo_ok);
+        int ix = 0, iy = 0;
+        if (!item_center(app, 0, ix, iy))
+            return false;
+        app.mouse_move(ix, iy);  // arms point-to-select
+        app.mouse_move(ix + 1, iy);  // fresh move selects + underlines + hand cursor
+        return app.single_click() && core::selected_count(app.tab().selected) == 1 &&
+               app.wants_hand_cursor();
+    }
+    if (screen == L"large_generic") {
+        const std::wstring dir = home + L"\\GenericIcons";
+        fake.put_dir(dir, 134116992000000000ull);
+        fake.put_file(dir + L"\\data.bin", 4096, 134116992000000000ull);
+        fake.put_file(dir + L"\\payload.dat", 2048, 134116992000000000ull);
+        fake.put_file(dir + L"\\blob.unknown", 512, 134116992000000000ull);
+        fake.put_file(dir + L"\\Readme.txt", 980, 134116992000000000ull);
+        fake.put_file(dir + L"\\Manual.pdf", 2048, 134116992000000000ull);
+        fake.put_file(dir + L"\\Notes.md", 700, 134116992000000000ull);
+        fake.put_file(dir + L"\\Archive.zip", 8192, 134116992000000000ull);
+        fake.put_dir(dir + L"\\SampleFolder", 134116992000000000ull);
+        app.navigate(dir);
+        menu_choose(app, app.layout().btn_view, { L"Large icons" });
+        return app.tab().path == dir && app.tab().entries.size() == 8;
+    }
+    if (screen == L"tabs_overflow") {
+        app.navigate(home + L"\\Documents");
+        for (int i = 0; i < 11; ++i) {
+            app.new_tab();
+            app.navigate(i % 2 == 0 ? home + L"\\Pictures" : home + L"\\Documents");
+        }
+        app.activate_tab(1);
+        const auto& L = app.layout();
+        bool fits = app.tab_count() == 12 && !L.tab_rects.empty();
+        for (size_t i = 0; i < L.tab_rects.size(); ++i) {
+            if (L.tab_rects[i].right > L.caption_min.left)
+                fits = false;
+            if (i + 1 < L.tab_rects.size() && L.tab_rects[i].right > L.tab_rects[i + 1].left)
+                fits = false;
+        }
+        if (!L.tab_rects.empty() &&
+            (L.tab_rects.back().right > L.new_tab.left || L.new_tab.right > L.caption_min.left))
+            fits = false;
+        return fits;
+    }
+    if (screen.rfind(L"folder_options", 0) == 0) {
+        app.navigate(home + L"\\Documents");
+        app.open_folder_options();
+        if (screen == L"folder_options_view") {
+            click_rect(app, app.layout().fo_tab_view);
+            return app.folder_options_active() && app.folder_options_tab() == 1 &&
+                   app.layout().fo_group_files.right > app.layout().fo_group_files.left;
+        }
+        return app.folder_options_active() && app.folder_options_tab() == 0 &&
+               app.layout().fo_group_browse.right > app.layout().fo_group_browse.left;
+    }
     if (screen.rfind(L"settings", 0) == 0) {
         app.navigate(home + L"\\Documents");
         app.open_settings();
@@ -778,6 +871,8 @@ const Variant kVariants[] = {
     { L"dark-96", true, 96 },
     { L"light-144", false, 144 },
     { L"dark-144", true, 144 },
+    { L"light-200", false, 200 },
+    { L"dark-200", true, 200 },
 };
 
 bool render_screen(const std::filesystem::path& out_dir, const std::wstring& screen, const Variant& variant)
@@ -1307,10 +1402,15 @@ void flow_menus(FlowReport& r)
         app.mouse_move(cx(app.menus()[0].items[9].rect), cy(app.menus()[0].items[9].rect));
     clock_ms += 501;
     app.animation_tick();
+    const MenuItem* opts_taskbar =
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Show LightExplorer in taskbar") : nullptr;
+    const MenuItem* opts_folder =
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Folder Options...") : nullptr;
     r.check("more_options_submenu", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::MoreOptions &&
-                                        app.menus()[1].items.size() == 6 &&
-                                        app.menus()[1].items[5].label == L"Show LightExplorer in taskbar" &&
-                                        app.menus()[1].items[5].checked && app.menus()[1].items[5].toggle);
+                                        app.menus()[1].items.size() == 8 && opts_folder && opts_taskbar &&
+                                        app.menus()[1].items[0].label == L"Folder Options..." &&
+                                        app.menus()[1].items[1].kind == MenuItem::Kind::Separator &&
+                                        opts_taskbar->checked && opts_taskbar->toggle);
     app.key_down(VK_ESCAPE, false, false, false);
     app.key_down(VK_ESCAPE, false, false, false);
     f.fake.dev_flag = true;
@@ -1342,40 +1442,51 @@ void flow_menus(FlowReport& r)
             click_rect(app, app.menus()[0].items[9].rect);
         return app.menus().size() == 2 && app.menus()[1].kind == MenuKind::MoreOptions;
     };
-    auto options_toggle = [&](int index) {
+    auto options_toggle = [&](const wchar_t* label) {
         if (app.menus().size() != 2)
             return false;
-        const RECT r = app.menus()[1].items[static_cast<size_t>(index)].rect;
+        const MenuItem* item = menu_item_by_label(app.menus()[1], label);
+        if (!item)
+            return false;
+        const RECT r = item->rect;
         click_rect(app, r);
         return true;
     };
     const bool opts0 = open_options();
-    const MenuItem* o3 = opts0 ? &app.menus()[1].items[3] : nullptr;
-    const MenuItem* o4 = opts0 ? &app.menus()[1].items[4] : nullptr;
+    const MenuItem* overb =
+        opts0 ? menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu") : nullptr;
+    const MenuItem* odef =
+        opts0 ? menu_item_by_label(app.menus()[1], L"Use LightExplorer as default file manager") : nullptr;
     r.check("options_unchecked_real_state",
-            opts0 && o3 && o4 && o3->toggle && o4->toggle && !o3->checked && !o4->checked &&
-                o3->label == L"Add 'Open in LightExplorer' to folder menu" &&
-                o4->label == L"Use LightExplorer as default file manager");
+            opts0 && overb && odef && overb->toggle && odef->toggle && !overb->checked && !odef->checked &&
+                overb->label == L"Add 'Open in LightExplorer' to folder menu" &&
+                odef->label == L"Use LightExplorer as default file manager");
     f.fake.default_manager = true;  // external/partial state appears on the next open
     open_options();
-    r.check("options_read_each_open",
-            app.menus().size() == 2 && !app.menus()[1].items[3].checked &&
-                app.menus()[1].items[4].checked);
+    const MenuItem* overb2 =
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu") : nullptr;
+    const MenuItem* odef2 =
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Use LightExplorer as default file manager") : nullptr;
+    r.check("options_read_each_open", overb2 && odef2 && !overb2->checked && odef2->checked);
     f.fake.folder_verb = true;
     open_options();
-    app.mouse_move(cx(app.menus()[1].items[3].rect), cy(app.menus()[1].items[3].rect));
+    const MenuItem* overb_hover =
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu") : nullptr;
+    if (overb_hover)
+        app.mouse_move(cx(overb_hover->rect), cy(overb_hover->rect));
     const ExplorerApp::AccessibleItem acc = app.accessible_item();
     r.check("options_accessible_checked",
-            acc.active && acc.name == L"Add 'Open in LightExplorer' to folder menu" && acc.checkable &&
-                acc.checked);
-    options_toggle(3);  // checked -> disable (default manager stays active)
-    r.check("options_checked_click_disables",
-            !f.fake.folder_verb && f.fake.default_manager);
+            overb_hover && acc.active && acc.name == L"Add 'Open in LightExplorer' to folder menu" &&
+                acc.checkable && acc.checked);
+    options_toggle(L"Add 'Open in LightExplorer' to folder menu");  // checked -> disable
+    r.check("options_checked_click_disables", !f.fake.folder_verb && f.fake.default_manager);
     open_options();
-    r.check("options_disabled_state_read", app.menus().size() == 2 &&
-                                               !app.menus()[1].items[3].checked &&
-                                               app.menus()[1].items[4].checked);
-    options_toggle(4);
+    const MenuItem* overb3 =
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu") : nullptr;
+    const MenuItem* odef3 =
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Use LightExplorer as default file manager") : nullptr;
+    r.check("options_disabled_state_read", overb3 && odef3 && !overb3->checked && odef3->checked);
+    options_toggle(L"Use LightExplorer as default file manager");
     r.check("options_default_click_disables", !f.fake.folder_verb && !f.fake.default_manager);
     app.shutdown();
 }
@@ -1454,6 +1565,47 @@ void flow_tabs(FlowReport& r)
     r.check("restore_preview_selection", core::selected_count(app2.tab().selected) == 1);
     app2.shutdown();
     app.shutdown();
+
+    // M8: many tabs overflow safely — tabs shrink to fit, never overlap "+" or caption buttons,
+    // close rects stay inside their tab, and hit-testing maps to the right tab/close index.
+    {
+        AppFixture f3;
+        boot(f3, 1200, 760, 96);
+        ExplorerApp& ta = *f3.app;
+        ta.navigate(pictures);
+        for (int i = 0; i < 23; ++i)
+            ta.new_tab();
+        auto layout_ok = [&](ExplorerApp& a) {
+            const Layout& L = a.layout();
+            if (static_cast<int>(L.tab_rects.size()) != 24 || L.tab_close_rects.size() != 24 ||
+                L.new_tab.right > L.caption_min.left || L.new_tab.left < L.tab_rects.back().right)
+                return false;
+            for (size_t i = 0; i < L.tab_rects.size(); ++i) {
+                const RECT& tr = L.tab_rects[i];
+                const RECT& cr = L.tab_close_rects[i];
+                if (tr.right > L.caption_min.left)
+                    return false;
+                if (i + 1 < L.tab_rects.size() && tr.right > L.tab_rects[i + 1].left)
+                    return false;
+                if (cr.left >= cr.right || cr.top >= cr.bottom || cr.left < tr.left || cr.right > tr.right)
+                    return false;
+            }
+            return true;
+        };
+        const bool fit_1200 = ta.tab_count() == 24 && layout_ok(ta);
+        const int last_idx = 23;
+        const RECT lr = ta.layout().tab_rects[static_cast<size_t>(last_idx)];
+        const RECT lc = ta.layout().tab_close_rects[static_cast<size_t>(last_idx)];
+        const Hit tab_hit = ta.hit_test(static_cast<int>(lr.left) + 2, cy(lr));
+        const Hit close_hit = ta.hit_test(cx(lc), cy(lc));
+        r.check("tabs_overflow_fit_1200", fit_1200);
+        r.check("tabs_overflow_hit_mapping",
+                tab_hit.kind == Hit::Kind::Tab && tab_hit.index == last_idx &&
+                    close_hit.kind == Hit::Kind::TabClose && close_hit.index == last_idx);
+        ta.set_size(640, 480);
+        r.check("tabs_overflow_fit_640", layout_ok(ta));
+        ta.shutdown();
+    }
 }
 
 void flow_selection(FlowReport& r)
@@ -1862,6 +2014,102 @@ void flow_icons(FlowReport& r)
     render_pixels(app, 1200, 760, 96);
     r.check("image_thumb_requests", f.fake.thumb_requests == 6 && app.thumb_cache_size() > cached);
     app.shutdown();
+
+    // v0.1.37: generic/unknown fallback vector icons render supersampled at the exact pixel
+    // size with anti-aliased edges (no hard stair-stepped page/fold outlines), and each
+    // view/DPI size gets its own crisp bitmap.
+    {
+        AppFixture gf;
+        boot(gf, 1200, 760, 96, 1);
+        const std::wstring dir = home + L"\\GenericIcons";
+        gf.fake.put_dir(dir, 134116992000000000ull);
+        gf.fake.put_file(dir + L"\\data.bin", 4096, 134116992000000000ull);
+        gf.fake.put_file(dir + L"\\payload.dat", 2048, 134116992000000000ull);
+        gf.fake.put_file(dir + L"\\Readme.txt", 980, 134116992000000000ull);
+        ExplorerApp& ga = *gf.app;
+        ga.navigate(dir);
+        menu_choose(ga, ga.layout().btn_view, { L"Large icons" });
+        const auto px = render_pixels(ga, 1200, 760, 96);
+        const int bi = find_arr_index(ga, L"data.bin");
+        const Visual* bv = nullptr;
+        for (const auto& v : ga.visuals())
+            if (!v.header && v.item == bi) {
+                bv = &v;
+                break;
+            }
+        bool crisp = false;
+        int distinct = 0;
+        if (bv) {
+            const RECT vp = ga.layout().content_viewport;
+            const auto spec = ui::metrics::grid_spec(ga.tab().view);
+            const int icon_w = MulDiv(spec.icon_px, ga.dpi(), 96);
+            const int icon_x = static_cast<int>(vp.left + bv->rect.left) +
+                               (static_cast<int>(bv->rect.right - bv->rect.left) - icon_w) / 2;
+            const int icon_y = static_cast<int>(vp.top + bv->rect.top) - ga.tab().scroll_y +
+                               MulDiv(spec.icon_top, ga.dpi(), 96);
+            std::set<uint32_t> colors;
+            int soft_edges = 0;
+            int dark_pixels = 0;
+            for (int y = icon_y; y < icon_y + icon_w && y < 760; ++y) {
+                for (int x = icon_x; x < icon_x + icon_w && x < 1200; ++x) {
+                    if (x < 0 || y < 0)
+                        continue;
+                    const uint32_t p = px[static_cast<size_t>(y) * 1200 + x] & 0x00FFFFFFu;
+                    const int r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
+                    colors.insert(p);
+                    if (std::abs(r - g) <= 12 && std::abs(g - b) <= 16 && r > 170 && r < 245)
+                        ++soft_edges;
+                    if (r < 70 && g < 70 && b < 70)
+                        ++dark_pixels;
+                }
+            }
+            distinct = static_cast<int>(colors.size());
+            crisp = distinct >= 24 && soft_edges >= 80 && dark_pixels == 0;
+        }
+        r.check("generic_fallback_icon_aa", bi >= 0 && crisp);
+        // Cache keyed by pixel size: switching to Extra large (128px) renders a larger crisp
+        // icon rather than stretching the 76px cache entry.
+        menu_choose(ga, ga.layout().btn_view, { L"Extra large icons" });
+        const auto px_xl = render_pixels(ga, 1200, 760, 96);
+        const Visual* xv = nullptr;
+        for (const auto& v : ga.visuals())
+            if (!v.header && v.item == bi) {
+                xv = &v;
+                break;
+            }
+        bool xl_ok = xv != nullptr;
+        if (xv) {
+            const RECT vp = ga.layout().content_viewport;
+            const auto spec = ui::metrics::grid_spec(ga.tab().view);
+            const int icon_w = spec.icon_px;
+            const int icon_x = static_cast<int>(vp.left + xv->rect.left) +
+                               (static_cast<int>(xv->rect.right - xv->rect.left) - icon_w) / 2;
+            const int icon_y = static_cast<int>(vp.top + xv->rect.top) - ga.tab().scroll_y + spec.icon_top;
+            int min_x = 1 << 20, max_x = -1, min_y = 1 << 20, max_y = -1;
+            std::set<uint32_t> xl_colors;
+            for (int y = icon_y; y < icon_y + icon_w; ++y) {
+                for (int x = icon_x; x < icon_x + icon_w; ++x) {
+                    if (x < 0 || y < 0 || x >= 1200 || y >= 760)
+                        continue;
+                    const uint32_t p = px_xl[static_cast<size_t>(y) * 1200 + x] & 0x00FFFFFFu;
+                    if (p != 0x00FFFFFFu) {
+                        min_x = std::min(min_x, x);
+                        max_x = std::max(max_x, x);
+                        min_y = std::min(min_y, y);
+                        max_y = std::max(max_y, y);
+                        xl_colors.insert(p);
+                    }
+                }
+            }
+            // The page outline/fold bounding box grows with the 128px target (76px was ~45px
+            // wide); an upscaled/stale cache entry would stay at the smaller size.
+            const int bbox_w = max_x >= min_x ? max_x - min_x + 1 : 0;
+            const int bbox_h = max_y >= min_y ? max_y - min_y + 1 : 0;
+            xl_ok = bbox_w >= 60 && bbox_h >= 85 && xl_colors.size() >= 24;
+        }
+        r.check("generic_fallback_icon_size_keyed", xl_ok);
+        ga.shutdown();
+    }
 }
 
 void flow_theme(FlowReport& r)
@@ -2453,6 +2701,91 @@ void flow_fileops(FlowReport& r)
     app.key_down(VK_ESCAPE, false, false, false);
     app.key_down(VK_ESCAPE, false, false, false);
     app.shutdown();
+
+    // H1: rename target survives an async rebuild that shifts arrangement indexes; commit
+    // renames the original file identity, never whichever file moved into the index.
+    {
+        AppFixture rf;
+        boot(rf);
+        tests::FakePlatform& fk = rf.fake;
+        ExplorerApp& ra = *rf.app;
+        fk.defer_enums = true;
+        ra.navigate(documents);
+        r.check("rename_async_pending_enum", fk.pending_enums.size() == 1 && ra.tab().loading);
+        fk.emit_partial_enum(0, { L"Welcome.txt", L"Notes.txt" });
+        render_pixels(ra, 1200, 760, 96);  // entries_dirty -> rebuild at paint
+        const int wi = find_arr_index(ra, L"Welcome.txt");
+        r.check("rename_async_partial_listed", wi >= 0 && ra.tab().entries.size() == 2);
+        if (wi >= 0) {
+            click_item(ra, wi);
+            ra.key_down(VK_F2, false, false, false);
+            type_text(ra, L"WelcomeRenamed");
+            // New entry sorts before the target, shifting arrangement indexes while rename edits.
+            fk.put_file(documents + L"\\AAA.txt", 10, 134116992500000000ull);
+            fk.defer_enums = false;
+            fk.finish_pending_enum(0);
+            const int new_wi = find_arr_index(ra, L"Welcome.txt");
+            r.check("rename_async_rebound_same_file",
+                    ra.rename_active() && new_wi > wi &&
+                        ra.hit_test(0, 0).kind != Hit::Kind::TabClose);
+            ra.key_down(VK_RETURN, false, false, false);
+            const std::wstring expect_op = L"rename:" + documents + L"\\Welcome.txt->WelcomeRenamed";
+            bool right_target = false;
+            bool wrong_target = false;
+            for (const auto& op : fk.ops_log) {
+                if (op == expect_op)
+                    right_target = true;
+                if (op.rfind(L"rename:", 0) == 0 && op.find(L"AAA.txt") != std::wstring::npos)
+                    wrong_target = true;
+            }
+            r.check("rename_async_target_identity",
+                    !ra.rename_active() && right_target && !wrong_target &&
+                        dir_has(fk, documents, L"WelcomeRenamed") && dir_has(fk, documents, L"AAA.txt"));
+        }
+
+        // L4: same-path navigation cancels an active rename and refreshes cleanly.
+        click_item_by_name(ra, L"Notes.txt");
+        ra.key_down(VK_F2, false, false, false);
+        if (ra.rename_active())
+            type_text(ra, L"ShouldCancel");
+        ra.navigate(documents);
+        r.check("navigate_same_path_cancels_rename", !ra.rename_active() &&
+                    dir_has(fk, documents, L"Notes.txt"));
+
+        // L2: ShellExecute failure reports an error dialog instead of silently doing nothing.
+        click_item_by_name(ra, L"Notes.txt");
+        fk.fail_open = true;
+        ra.key_down(VK_RETURN, false, false, false);
+        fk.fail_open = false;
+        r.check("open_failure_error_dialog",
+                has_error_dialog(fk, L"Unable to open item|No application"));
+
+        // M7: external clipboard change invalidates the internal cache; paste uses the real
+        // Windows clipboard content (respecting copy vs cut effect).
+        click_item_by_name(ra, L"Budget.xlsx");
+        ra.key_down('C', true, false, false);
+        fk.clipboard = { documents + L"\\WelcomeRenamed" };
+        fk.clipboard_cut = false;
+        ++fk.clipboard_seq;  // another app replaced the clipboard
+        ra.navigate(home + L"\\Projects");
+        ra.key_down('V', true, false, false);
+        r.check("paste_uses_external_clipboard",
+                dir_has(fk, home + L"\\Projects", L"WelcomeRenamed") &&
+                    !dir_has(fk, home + L"\\Projects", L"Budget.xlsx"));
+        ra.navigate(documents);
+        click_item_by_name(ra, L"Budget.xlsx");
+        ra.key_down('X', true, false, false);
+        fk.clipboard = { documents + L"\\Project Plan.md" };
+        fk.clipboard_cut = false;
+        ++fk.clipboard_seq;
+        ra.navigate(home + L"\\Projects");
+        ra.key_down('V', true, false, false);
+        r.check("cut_cache_invalidated_by_external_clipboard",
+                dir_has(fk, home + L"\\Projects", L"Project Plan.md") &&
+                    dir_has(fk, documents, L"Budget.xlsx") &&
+                    !dir_has(fk, home + L"\\Projects", L"Budget.xlsx"));
+        ra.shutdown();
+    }
 }
 
 void flow_context(FlowReport& r)
@@ -3223,6 +3556,677 @@ void flow_delete(FlowReport& r)
                 app.notice().find(L"Delete failed") != std::wstring::npos && !app.notice_is_error() &&
                 has_error_dialog(fake, L"Delete failed|Access is denied"));
     app.shutdown();
+}
+
+void flow_state_machine(FlowReport& r)
+{
+    AppFixture f;
+    boot(f);
+    tests::FakePlatform& fake = f.fake;
+    ExplorerApp& app = *f.app;
+    const std::wstring home = L"C:\\Users\\Alex";
+    const std::wstring pics = home + L"\\Pictures";
+    const std::wstring docs = home + L"\\Documents";
+    app.navigate(pics);
+    auto click_nav = [&](const wchar_t* label) {
+        for (const auto& row : app.layout().nav_rows) {
+            if (row.label == label) {
+                const RECT rr = row.rect;
+                click_rect(app, rr);
+                return true;
+            }
+        }
+        return false;
+    };
+    bool no_overlap = !app.layout().nav_rows.empty();
+    for (const auto& row : app.layout().nav_rows)
+        if (row.rect.right > app.layout().content_viewport.left)
+            no_overlap = false;
+    r.check("nav_rows_no_content_overlap", no_overlap);
+
+    // Double-click mode: hover never selects, never shows hand cursor or image actions.
+    int img_i = find_arr_index(app, L"Beach.jpg");
+    int ix = 0, iy = 0;
+    r.check("img_found", img_i >= 0 && item_center(app, img_i, ix, iy));
+    app.mouse_move(ix, iy);
+    app.mouse_move(ix + 1, iy);
+    r.check("double_click_hover_no_select", core::selected_count(app.tab().selected) == 0 &&
+              !app.layout().show_image_actions && !app.layout().show_zip_actions &&
+              !app.wants_hand_cursor() && !app.hover_select_armed());
+    click_item_by_name(app, L"Beach.jpg");
+    r.check("image_select_shows_actions", core::selected_count(app.tab().selected) == 1 &&
+              app.tab().selected[static_cast<size_t>(img_i)] != 0 && app.layout().show_image_actions &&
+              !app.layout().show_zip_actions);
+    // Hovering a different item changes neither selection nor contextual command-bar actions.
+    const int city_i = find_arr_index(app, L"City.jpg");
+    int cx0 = 0, cy0 = 0;
+    item_center(app, city_i, cx0, cy0);
+    app.mouse_move(cx0, cy0);
+    r.check("hover_keeps_committed_actions", app.tab().selected[static_cast<size_t>(img_i)] != 0 &&
+              app.tab().selected[static_cast<size_t>(city_i)] == 0 && app.layout().show_image_actions);
+    // Sidebar click -> navigation resets hover/selection; stale move in the new view is inert.
+    const int old_x = ix, old_y = iy;
+    r.check("sidebar_docs_click", click_nav(L"Documents") && app.tab().path == docs);
+    r.check("sidebar_nav_clears_state", core::selected_count(app.tab().selected) == 0 &&
+              !app.layout().show_image_actions && !app.hover_select_armed() &&
+              app.tab().hover_item == -1);
+    app.mouse_move(old_x, old_y);
+    r.check("stale_move_after_sidebar_no_select", core::selected_count(app.tab().selected) == 0 &&
+              !app.layout().show_image_actions && !app.wants_hand_cursor());
+
+    // Single-click mode: point-to-select is armed only by a fresh move after context changes.
+    app.open_folder_options();
+    click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::SingleClick)]);
+    click_rect(app, app.layout().fo_ok);
+    r.check("single_click_enabled", app.single_click() && !app.layout().fo_rect.right);
+    app.navigate(pics);
+    img_i = find_arr_index(app, L"Beach.jpg");
+    item_center(app, img_i, ix, iy);
+    app.mouse_move(ix, iy);
+    const bool first_move_only_arms = core::selected_count(app.tab().selected) == 0 &&
+                                      app.hover_select_armed() && app.wants_hand_cursor();
+    app.mouse_move(ix + 1, iy);
+    r.check("single_click_two_step_hover", first_move_only_arms &&
+              core::selected_count(app.tab().selected) == 1 &&
+              app.tab().selected[static_cast<size_t>(img_i)] != 0 && app.layout().show_image_actions &&
+              app.wants_hand_cursor());
+    // Click sidebar (Pictures -> Documents); a queued move over a new-view item must not select
+    // on the first event, and command bar actions stay cleared with the committed selection.
+    r.check("sidebar_docs_click_single", click_nav(L"Documents") && app.tab().path == docs);
+    int dx = 0, dy = 0;
+    item_center(app, 0, dx, dy);
+    app.mouse_move(dx, dy);
+    r.check("single_click_stale_move_only_arms", core::selected_count(app.tab().selected) == 0 &&
+              !app.layout().show_image_actions && app.hover_select_armed() && app.wants_hand_cursor());
+    app.mouse_move(dx + 1, dy);
+    r.check("single_click_fresh_move_selects", core::selected_count(app.tab().selected) == 1 &&
+              !app.layout().show_image_actions);
+    // Mouse leave resets hover/arming; committed selection and actions stay consistent.
+    app.mouse_leave();
+    r.check("mouse_leave_resets_hover", !app.hover_select_armed() && core::selected_count(app.tab().selected) == 1 &&
+              app.layout().show_image_actions == false);
+    // Window deactivate resets hover state too.
+    app.mouse_move(dx, dy);
+    app.mouse_move(dx + 1, dy);
+    app.window_deactivated();
+    r.check("deactivate_resets_hover", !app.hover_select_armed() && app.tab().hover_item == -1 &&
+              core::selected_count(app.tab().selected) == 1 && !app.layout().show_image_actions);
+    // View switch resets arming; first move after switch only arms.
+    app.mouse_move(dx, dy);
+    app.mouse_move(dx + 1, dy);
+    const bool switched_view = menu_choose(app, app.layout().btn_view, { L"Details" });
+    r.check("view_switch_resets_pointer", switched_view && app.tab().view == core::ViewMode::Details &&
+              !app.hover_select_armed() && core::selected_count(app.tab().selected) == 1);
+    int dx2 = 0, dy2 = 0;
+    item_center(app, 0, dx2, dy2);
+    app.mouse_move(dx2, dy2);
+    r.check("view_switch_first_move_arms", app.hover_select_armed() && core::selected_count(app.tab().selected) == 1);
+    // New tab / activation resets pointer state.
+    app.new_tab();
+    r.check("new_tab_resets_pointer", !app.hover_select_armed() && core::selected_count(app.tab().selected) == 0);
+    app.activate_tab(0);
+    r.check("activate_tab_resets_pointer", !app.hover_select_armed() && app.tab().path == docs);
+    // Marquee cancelled by navigation.
+    const RECT vp = app.layout().content_viewport;
+    app.mouse_down(static_cast<int>(vp.right) - 4, static_cast<int>(vp.bottom) - 4, false, false, false, false);
+    const bool marquee_started = app.marquee_active();
+    app.navigate(pics);
+    r.check("navigation_cancels_marquee", marquee_started && !app.marquee_active());
+    // Contextual zip actions also strictly follow committed selection.
+    app.navigate(home + L"\\Downloads");
+    click_item_by_name(app, L"Archive.zip");
+    r.check("zip_select_shows_actions", core::selected_count(app.tab().selected) == 1 &&
+              app.layout().show_zip_actions && !app.layout().show_image_actions);
+    click_item_by_name(app, L"Manual.pdf");
+    r.check("zip_actions_after_selection_change", core::selected_count(app.tab().selected) == 1 &&
+              !app.layout().show_zip_actions && !app.layout().show_image_actions);
+    app.shutdown();
+    (void)fake;
+
+    // H2: search box owns the keyboard — editing/navigation keys never reach list actions.
+    {
+        AppFixture sf;
+        boot(sf);
+        ExplorerApp& sa = *sf.app;
+        sa.navigate(docs);
+        click_item_by_name(sa, L"Welcome.txt");
+        const int del = sf.fake.delete_calls;
+        const size_t sel = core::selected_count(sa.tab().selected);
+        sa.key_down('F', true, false, false);
+        type_text(sa, L"w");
+        sa.key_down(VK_DELETE, false, false, false);
+        sa.key_down(VK_F2, false, false, false);
+        sa.key_down(VK_DOWN, false, false, false);
+        sa.key_down('A', true, false, false);
+        sa.key_down('X', true, false, false);
+        const bool safe = sa.search_focused() && sa.tab().search == L"w" && !sa.rename_active() &&
+                          sf.fake.delete_calls == del &&
+                          core::selected_count(sa.tab().selected) == sel && !sa.has_clipboard();
+        sa.key_down(VK_RETURN, false, false, false);
+        const bool committed = sa.tab().search == L"w" && !has_op(sf.fake, L"open:");
+        sa.key_down(VK_ESCAPE, false, false, false);
+        r.check("search_focus_owns_editing_keys",
+                safe && committed && !sa.search_focused() && sa.tab().search.empty());
+        sa.shutdown();
+    }
+
+    // M1: wheel cursor sync never arms/executes point-to-select and hover refreshes after scroll.
+    {
+        AppFixture wf;
+        boot(wf, 1200, 760, 96);
+        ExplorerApp& wa = *wf.app;
+        for (int i = 0; i < 50; ++i)
+            wf.fake.put_file(L"C:\\Users\\Alex\\Many\\item" + std::to_wstring(i) + L".txt", 50 + i,
+                             134116992000000000ull);
+        wa.navigate(home + L"\\Many");
+        wa.open_folder_options();
+        click_rect(wa, wa.layout().fo_option_rects[static_cast<size_t>(FolderOption::SingleClick)]);
+        click_rect(wa, wa.layout().fo_ok);
+        wa.set_size(1000, 520);
+        int hx = 0, hy = 0;
+        const bool have_item = item_center(wa, 2, hx, hy);
+        wa.mouse_move(hx, hy);  // first move only arms point-to-select
+        const bool armed = have_item && wa.hover_select_armed() &&
+                           core::selected_count(wa.tab().selected) == 0;
+        wa.mouse_move(hx, hy, false, false, true);  // WM_MOUSEWHEEL synthetic sync
+        wa.mouse_wheel(-120);
+        const Hit post = wa.hit_test(hx, hy);
+        const int expect_hover = post.kind == Hit::Kind::Item ? post.index : -1;
+        r.check("wheel_does_not_point_select",
+                armed && core::selected_count(wa.tab().selected) == 0 && wa.tab().scroll_y > 0);
+        r.check("wheel_refreshes_hover", wa.tab().hover_item == expect_hover);
+        wa.shutdown();
+    }
+
+    // M5: preview focus consumes list keys (Delete/F2/arrows/Enter) and only Left/Right/Esc act.
+    {
+        AppFixture pf;
+        boot(pf);
+        ExplorerApp& pa = *pf.app;
+        pa.navigate(docs);
+        click_item_by_name(pa, L"Welcome.txt");
+        click_rect(pa, pa.layout().btn_preview);
+        const RECT area = pa.layout().preview_area;
+        click(pa, cx(area), cy(area));
+        const bool focused = pa.preview_pane_focused();
+        const int del = pf.fake.delete_calls;
+        const size_t sel = core::selected_count(pa.tab().selected);
+        const bool had_open = has_op(pf.fake, L"open:");
+        pa.key_down(VK_DELETE, false, false, false);
+        pa.key_down(VK_F2, false, false, false);
+        pa.key_down(VK_DOWN, false, false, false);
+        pa.key_down(VK_RETURN, false, false, false);
+        const bool safe = !pa.rename_active() && pf.fake.delete_calls == del &&
+                          core::selected_count(pa.tab().selected) == sel &&
+                          has_op(pf.fake, L"open:") == had_open && pa.preview_pane_focused();
+        pa.key_down(VK_ESCAPE, false, false, false);
+        r.check("preview_focus_owns_keys", focused && safe && !pa.preview_pane_focused());
+        pa.shutdown();
+    }
+
+    // M6: controls activate on release over the same control; press + drag off cancels.
+    {
+        AppFixture mf;
+        boot(mf);
+        ExplorerApp& ma = *mf.app;
+        ma.navigate(docs);
+        click_item_by_name(ma, L"Welcome.txt");
+        const int del0 = mf.fake.delete_calls;
+        const RECT bd = ma.layout().btn_delete;
+        ma.mouse_move(cx(bd), cy(bd));
+        ma.mouse_down(cx(bd), cy(bd), false, false, false, false);
+        const bool button_pressed = ma.mouse_captured();
+        ma.mouse_move(10, 300);
+        ma.mouse_up(10, 300);
+        r.check("command_button_drag_off_cancels",
+                button_pressed && mf.fake.delete_calls == del0);
+        click_item_by_name(ma, L"Welcome.txt", false, false, true);
+        const MenuItem* del_item = ma.menus().empty() ? nullptr
+                                                      : menu_item_by_label(ma.menus()[0], L"Delete");
+        bool menu_pressed = false;
+        bool menu_cancel = false;
+        if (del_item) {
+            const RECT dr = del_item->rect;
+            ma.mouse_move(cx(dr), cy(dr));
+            ma.mouse_down(cx(dr), cy(dr), false, false, false, false);
+            menu_pressed = ma.mouse_captured();
+            ma.mouse_move(10, 300);
+            ma.mouse_up(10, 300);
+            menu_cancel = mf.fake.delete_calls == del0 && !ma.menus().empty();
+            const MenuItem* again = menu_item_by_label(ma.menus()[0], L"Delete");
+            if (again) {
+                const RECT r2 = again->rect;
+                click(ma, cx(r2), cy(r2));
+            }
+        }
+        r.check("menu_item_press_drag_off_cancels", del_item && menu_pressed && menu_cancel);
+        r.check("menu_item_release_activates", mf.fake.delete_calls == del0 + 1);
+        ma.new_tab();
+        const size_t tabs_before = ma.tab_count();
+        const RECT tc = ma.layout().tab_close_rects[static_cast<size_t>(ma.active_tab_index())];
+        ma.mouse_move(cx(tc), cy(tc));
+        ma.mouse_down(cx(tc), cy(tc), false, false, false, false);
+        const bool close_pressed = ma.mouse_captured();
+        ma.mouse_move(10, 300);
+        ma.mouse_up(10, 300);
+        const bool close_cancel = ma.tab_count() == tabs_before;
+        click_rect(ma, tc);
+        r.check("tab_close_press_drag_off_cancels",
+                close_pressed && close_cancel && ma.tab_count() == tabs_before - 1);
+        ma.shutdown();
+    }
+}
+
+void flow_folder_options(FlowReport& r)
+{
+    AppFixture f;
+    boot(f);
+    tests::FakePlatform& fake = f.fake;
+    ExplorerApp& app = *f.app;
+    const std::wstring home = L"C:\\Users\\Alex";
+    const std::wstring docs = home + L"\\Documents";
+    // Hidden + system (protected operating system file) probe.
+    fake.put_file(L"C:\\desktop.ini", 16, 134116992000000000ull, true, L"", true);
+    app.navigate(L"C:\\");
+    r.check("default_hidden_filtered", app.tab().entries.size() == 16 && app.hide_os_files());
+
+    // Entry point: More > Options > Folder Options...
+    const bool opened = menu_choose(app, app.layout().btn_more, { L"Options", L"Folder Options..." });
+    r.check("opens_from_more_options", opened && app.folder_options_active() && app.menus().empty() &&
+              app.folder_options_tab() == 0 && !app.folder_options_dirty() &&
+              app.layout().fo_rect.right > app.layout().fo_rect.left &&
+              app.layout().fo_option_rects.size() == static_cast<size_t>(FolderOption::Count));
+    r.check("dialog_geometry", app.layout().fo_ok.right <= app.layout().fo_apply.left &&
+              app.layout().fo_apply.right <= app.layout().fo_cancel.left &&
+              app.layout().fo_cancel.right <= app.layout().fo_rect.right - 16 &&
+              app.layout().fo_restore.left >= app.layout().fo_rect.left + 16 &&
+              app.layout().fo_cancel.bottom <= app.layout().fo_rect.bottom - 16);
+    // Modal: clicking content behind the dialog does nothing.
+    app.mouse_down(10, 300, false, false, false, false);
+    r.check("modal_blocks_content", app.tab().path == L"C:\\" && app.folder_options_active());
+    // Apply is disabled while nothing changed; Cancel closes without applying.
+    click_rect(app, app.layout().fo_apply);
+    r.check("apply_clean_noop", !fake.settings.show_hidden && !fake.settings.single_click);
+    click_rect(app, app.layout().fo_cancel);
+    r.check("cancel_closes", !app.folder_options_active() && app.tab().entries.size() == 16);
+
+    // Reopen, switch to View tab, show hidden files, Apply.
+    app.open_folder_options();
+    click_rect(app, app.layout().fo_tab_view);
+    r.check("tab_switch_view", app.folder_options_tab() == 1 &&
+              app.layout().fo_group_files.bottom > app.layout().fo_group_files.top);
+    click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::ShowHidden)]);
+    r.check("pending_dirty_hidden", app.folder_options_dirty() && app.folder_options_pending().show_hidden);
+    click_rect(app, app.layout().fo_apply);
+    r.check("apply_hidden_shows_hidden_only", app.show_hidden() && app.hide_os_files() &&
+              app.tab().entries.size() == 17 && find_arr_index(app, L".hidden-notes.txt") >= 0 &&
+              find_arr_index(app, L"desktop.ini") < 0 && !app.folder_options_dirty());
+    // Uncheck "Hide protected operating system files" and Apply -> desktop.ini appears.
+    click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::HideOsFiles)]);
+    click_rect(app, app.layout().fo_apply);
+    r.check("apply_protected_os_visible", !app.hide_os_files() && app.tab().entries.size() == 18 &&
+              find_arr_index(app, L"desktop.ini") >= 0 &&
+              find_arr_index(app, L".hidden-notes.txt") >= 0);
+    // Hide extensions: toggling off shows known extensions (display_name mirrors paint).
+    click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::HideExtensions)]);
+    click_rect(app, app.layout().fo_apply);
+    const core::FileEntry* dump = nullptr;
+    for (const auto& e : app.tab().entries)
+        if (core::iequals(e.name, L"DumpStack.log"))
+            dump = &e;
+    r.check("apply_extensions_shown", app.show_extensions() && dump &&
+              core::display_name(dump->name, dump->is_dir, app.show_extensions()) == L"DumpStack.log" &&
+              core::display_name(dump->name, dump->is_dir, false) == L"DumpStack");
+    // Always show icons, never thumbnails: suppress thumbnail requests in Pictures.
+    app.navigate(home + L"\\Pictures");
+    fake.thumb_requests = 0;
+    render_pixels(app, 1200, 760, 96);
+    const int thumbs_before = fake.thumb_requests;
+    app.open_folder_options();
+    click_rect(app, app.layout().fo_tab_view);
+    click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::AlwaysShowIcons)]);
+    click_rect(app, app.layout().fo_apply);
+    fake.thumb_requests = 0;
+    render_pixels(app, 1200, 760, 96);
+    r.check("always_show_icons_no_thumbnails", thumbs_before > 0 && app.always_show_icons() &&
+              fake.thumb_requests == 0 && app.thumb_pending_count() == 0 &&
+              app.thumb_cache_size() == 0);
+    // Compact view + item check boxes + full path title apply live and persist.
+    const int nav_h_before = app.layout().nav_rows.empty()
+                                 ? 0
+                                 : static_cast<int>(app.layout().nav_rows[0].rect.bottom -
+                                                    app.layout().nav_rows[0].rect.top);
+    click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::CompactView)]);
+    click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::ItemCheckBoxes)]);
+    click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::FullPathTitle)]);
+    click_rect(app, app.layout().fo_apply);
+    const int nav_h_after = app.layout().nav_rows.empty()
+                                ? 0
+                                : static_cast<int>(app.layout().nav_rows[0].rect.bottom -
+                                                   app.layout().nav_rows[0].rect.top);
+    r.check("apply_view_toggles", app.compact_view() && app.item_check_boxes() && app.full_path_title() &&
+              app.window_title() == home + L"\\Pictures");
+    r.check("apply_compact_nav_height", nav_h_before == 32 && nav_h_after == 24);
+    // Persistence round-trip through the serialized settings.ini text.
+    const core::Settings saved = core::settings_parse(core::settings_serialize(fake.settings));
+    r.check("persistence_roundtrip", fake.have_settings && saved.show_hidden && !saved.hide_os_files &&
+              saved.show_extensions && saved.always_show_icons && saved.compact_view &&
+              saved.item_check_boxes && saved.full_path_title && !saved.single_click &&
+              !saved.open_new_window);
+    click_rect(app, app.layout().fo_ok);
+    r.check("ok_closes", !app.folder_options_active());
+    // Restart persistence: a fresh app instance reads the saved Folder Options state.
+    {
+        ExplorerApp app2(f.fake, &f.fake_icons);
+        app2.set_dpi(96);
+        app2.set_size(1200, 760);
+        app2.initialize();
+        r.check("restart_restores_options", app2.show_hidden() && !app2.hide_os_files() &&
+                  app2.show_extensions() && app2.always_show_icons() && app2.compact_view() &&
+                  app2.item_check_boxes() && app2.full_path_title());
+        app2.shutdown();
+    }
+
+    // General tab: single-click to open + open folders in their own window.
+    app.navigate(docs);
+    app.open_folder_options();
+    click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::SingleClick)]);
+    click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::OpenNewWindow)]);
+    click_rect(app, app.layout().fo_ok);
+    r.check("general_click_modes_applied", app.single_click() && app.open_new_window());
+    // Hover selects without opening (one fresh move arms, the next selects); cursor is a hand
+    // only over actionable items in single-click mode.
+    int ix = 0, iy = 0;
+    const int budget_i = find_arr_index(app, L"Budget.xlsx");
+    r.check("hover_found", budget_i >= 0 && item_center(app, budget_i, ix, iy));
+    app.mouse_move(ix, iy);
+    const bool armed_only = core::selected_count(app.tab().selected) == 0 && app.hover_select_armed() &&
+                            app.wants_hand_cursor();
+    app.mouse_move(ix + 1, iy);
+    r.check("single_click_hover_selects", armed_only && core::selected_count(app.tab().selected) == 1 &&
+              app.tab().selected[static_cast<size_t>(budget_i)] != 0 && !has_op(fake, L"open:"));
+    r.check("single_click_hand_cursor", app.wants_hand_cursor() &&
+              app.item_title_underlined(true, false) && app.item_title_underlined(false, true));
+    app.mouse_move(8, 200);  // sidebar/empty chrome -> arrow, not hand
+    r.check("hand_cursor_resets_outside_items", !app.wants_hand_cursor());
+    const int welcome_i = find_arr_index(app, L"Welcome.txt");
+    item_center(app, welcome_i, ix, iy);
+    click(app, ix, iy);
+    r.check("single_click_opens_file", has_op(fake, L"open:" + docs + L"\\Welcome.txt") &&
+              app.tab().path == docs);
+    // Rename still works under single-click mode.
+    app.key_down(VK_F2, false, false, false);
+    r.check("single_click_rename_still_works", app.rename_active());
+    app.key_down(VK_ESCAPE, false, false, false);
+    // Ctrl+click in single-click mode extends selection instead of opening.
+    const int notes_i = find_arr_index(app, L"Notes.txt");
+    item_center(app, notes_i, ix, iy);
+    click(app, ix, iy, true, false);
+    r.check("single_click_ctrl_extend", core::selected_count(app.tab().selected) == 2 &&
+              app.tab().selected[static_cast<size_t>(notes_i)] != 0 &&
+              !has_op(fake, L"open:" + docs + L"\\Notes.txt"));
+    // Open each folder in its own window: a folder click requests a fresh window; the current
+    // window stays on its folder. Enter on a selected folder does the same.
+    app.navigate(home);
+    const int pics_i = find_arr_index(app, L"Pictures");
+    item_center(app, pics_i, ix, iy);
+    click(app, ix, iy);
+    auto count_op = [&](const std::wstring& prefix) {
+        int n = 0;
+        for (const auto& op : fake.ops_log)
+            if (op.rfind(prefix, 0) == 0)
+                ++n;
+        return n;
+    };
+    const int nw_click = count_op(L"new_window:" + home + L"\\Pictures");
+    r.check("open_folders_own_window", nw_click == 1 && app.tab().path == home);
+    // Clear selection via empty content click, then Ctrl+click selects the folder and Enter opens
+    // it in a new window while this window stays on its folder.
+    const RECT vp = app.layout().content_viewport;
+    click(app, static_cast<int>(vp.right) - 4, static_cast<int>(vp.bottom) - 4);
+    r.check("empty_click_clears_selection", core::selected_count(app.tab().selected) == 0);
+    click_item(app, pics_i, true, false);
+    r.check("ctrl_click_selects_only", core::selected_count(app.tab().selected) == 1 &&
+              app.tab().path == home);
+    app.key_down(VK_RETURN, false, false, false);
+    r.check("open_folders_own_window_enter", count_op(L"new_window:" + home + L"\\Pictures") == 2 &&
+              app.tab().path == home);
+    // Cancel discards pending edits (state and settings unchanged).
+    app.open_folder_options();
+    click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::OpenSameWindow)]);
+    r.check("cancel_dirty_pending", app.folder_options_dirty());
+    click_rect(app, app.layout().fo_cancel);
+    r.check("cancel_discards_pending", !app.folder_options_active() && app.open_new_window());
+    // Own-window mode off again.
+    app.open_folder_options();
+    click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::OpenSameWindow)]);
+    click_rect(app, app.layout().fo_ok);
+    r.check("same_window_restored", !app.open_new_window());
+    // Restore Defaults from the View tab.
+    app.open_folder_options();
+    click_rect(app, app.layout().fo_tab_view);
+    click_rect(app, app.layout().fo_option_rects[static_cast<size_t>(FolderOption::DontShowHidden)]);
+    click_rect(app, app.layout().fo_restore);
+    r.check("restore_defaults_pending",
+            core::folder_options_equal(app.folder_options_pending(), core::default_folder_options()) &&
+                app.folder_options_dirty());
+    click_rect(app, app.layout().fo_ok);
+    r.check("restore_defaults_applied", !app.show_hidden() && app.hide_os_files() && !app.show_extensions() &&
+              !app.always_show_icons() && !app.compact_view() && !app.item_check_boxes() &&
+              !app.full_path_title() && !app.single_click() && !app.open_new_window() &&
+              app.window_title() == L"LightExplorer");
+    // Keyboard: Tab moves focus, Enter on a tab switches it, Space toggles focused row, Esc cancels.
+    app.open_folder_options();
+    app.key_down(VK_TAB, false, false, false);  // focus General tab
+    app.key_down(VK_TAB, false, false, false);  // focus View tab
+    app.key_down(VK_RETURN, false, false, false);
+    r.check("keyboard_tab_switch", app.folder_options_tab() == 1);
+    app.key_down(VK_TAB, false, false, false);  // focus first View row (Always show icons)
+    app.key_down(VK_SPACE, false, false, false);
+    r.check("keyboard_toggle_pending", app.folder_options_pending().always_show_icons &&
+              app.folder_options_dirty());
+    app.key_down(VK_ESCAPE, false, false, false);
+    r.check("keyboard_escape_cancels", !app.folder_options_active() && !app.always_show_icons());
+    app.shutdown();
+
+    // M2/L1/L4: modal owns keyboard (no typeahead leak), clears ghost hover on open/close,
+    // blocks caption drag (WM_NCHITTEST), and blocks navigation behind the dialog.
+    {
+        AppFixture gf;
+        boot(gf);
+        ExplorerApp& ga = *gf.app;
+        const std::wstring pictures = home + L"\\Pictures";
+        ga.navigate(docs);
+        click_item_by_name(ga, L"Welcome.txt");
+        const int b_i = find_arr_index(ga, L"Budget.xlsx");
+        int bx = 0, by = 0;
+        const bool hovered = b_i >= 0 && item_center(ga, b_i, bx, by);
+        ga.mouse_move(bx, by);
+        const bool ghost_set = hovered && ga.tab().hover_item == b_i;
+        ga.open_folder_options();
+        const bool modal_nchit = ga.nchittest_client_only();
+        ga.close_folder_options();
+        r.check("modal_clears_ghost_hover", ghost_set && ga.tab().hover_item == -1 && !ga.nchittest_client_only());
+        r.check("folder_options_nchittest_guard", modal_nchit);
+        ga.mouse_move(bx, by);
+        ga.open_settings();
+        const bool settings_clears = ga.tab().hover_item == -1;
+        ga.close_settings();
+        r.check("settings_clears_ghost_hover", settings_clears);
+        click_item_by_name(ga, L"Welcome.txt");
+        ga.open_folder_options();
+        ga.char_input(L'b');
+        r.check("folder_options_typeahead_blocked", selected_name_for(ga.tab()) == L"Welcome.txt");
+        ga.navigate(pictures);
+        r.check("folder_options_navigation_closes_dialog",
+                !ga.folder_options_active() && ga.tab().path == pictures);
+        if (ga.folder_options_active())
+            ga.close_folder_options();
+        ga.shutdown();
+    }
+
+    // This PC drive cards: unselected cards (including the first C: card) never paint a stray
+    // dark/focus outline; selection uses theme tokens only.
+    {
+        AppFixture cf;
+        boot(cf, 1200, 760, 96, 1);
+        ExplorerApp& ca = *cf.app;
+        auto pixel_at = [](const std::vector<uint32_t>& px, int w, int x, int y) {
+            if (x < 0 || y < 0 || x >= w)
+                return 0u;
+            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+            return idx < px.size() ? px[idx] : 0u;
+        };
+        auto is_dark = [](uint32_t p) {
+            const uint32_t r = p & 0xFF, g = (p >> 8) & 0xFF, b = (p >> 16) & 0xFF;
+            return r < 70 && g < 70 && b < 70;
+        };
+        const RECT vp = ca.layout().content_viewport;
+        const Visual* card_v = nullptr;
+        for (const auto& v : ca.visuals()) {
+            if (!v.header && v.item == 0) {
+                card_v = &v;
+                break;
+            }
+        }
+        const auto px = render_pixels(ca, 1200, 760, 96);
+        bool no_outline = card_v != nullptr;
+        if (card_v) {
+            const int cx0 = static_cast<int>(vp.left + card_v->rect.left + 30);
+            const int cy0 = static_cast<int>(vp.top + card_v->rect.top);
+            const int cyb = static_cast<int>(vp.top + card_v->rect.bottom - 1);
+            const int cxl = static_cast<int>(vp.left + card_v->rect.left);
+            no_outline = !is_dark(pixel_at(px, 1200, cx0, cy0)) &&
+                         !is_dark(pixel_at(px, 1200, cx0, cyb)) &&
+                         !is_dark(pixel_at(px, 1200, cxl, cy0 + 15));
+        }
+        // Blank click that clears selection must not draw any card outline either.
+        click_item(ca, 0);
+        const RECT vp2 = ca.layout().content_viewport;
+        click(ca, static_cast<int>(vp2.left) + 20, static_cast<int>(vp2.bottom) - 10);
+        const auto px2 = render_pixels(ca, 1200, 760, 96);
+        bool still_clean = card_v != nullptr && core::selected_count(ca.tab().selected) == 0;
+        if (card_v) {
+            const int cx0 = static_cast<int>(vp2.left + card_v->rect.left + 30);
+            const int cy0 = static_cast<int>(vp2.top + card_v->rect.top);
+            still_clean = still_clean && !is_dark(pixel_at(px2, 1200, cx0, cy0));
+        }
+        r.check("thispc_drive_card_no_stray_outline", no_outline && still_clean);
+        ca.shutdown();
+    }
+
+    // M3: changing Show hidden marks inactive tabs stale and reloads them on activation.
+    {
+        AppFixture hf;
+        boot(hf);
+        hf.fake.put_file(docs + L"\\.hidden-docs.txt", 10, 134116992000000000ull, true);
+        ExplorerApp& ha = *hf.app;
+        ha.navigate(docs);
+        ha.new_tab();
+        ha.navigate(docs);
+        ha.activate_tab(0);
+        ha.open_folder_options();
+        click_rect(ha, ha.layout().fo_tab_view);
+        click_rect(ha, ha.layout().fo_option_rects[static_cast<size_t>(FolderOption::ShowHidden)]);
+        click_rect(ha, ha.layout().fo_apply);
+        click_rect(ha, ha.layout().fo_cancel);
+        const bool active_ok = find_arr_index(ha, L".hidden-docs.txt") >= 0;
+        ha.activate_tab(1);
+        const bool inactive_ok = find_arr_index(ha, L".hidden-docs.txt") >= 0;
+        r.check("folder_options_hidden_reloads_inactive_tab",
+                active_ok && inactive_ok && ha.tab_at(1).path == docs);
+        ha.shutdown();
+    }
+
+    // M4: rebuild_items on inactive tabs keeps each tab's own selection; a non-active rebuild
+    // never consumes the active tab's pending selection.
+    {
+        AppFixture pf;
+        boot(pf);
+        ExplorerApp& pa = *pf.app;
+        const std::wstring pictures = home + L"\\Pictures";
+        pa.navigate(docs);
+        click_item_by_name(pa, L"Welcome.txt");
+        pa.new_tab();
+        pa.navigate(pictures);
+        click_item_by_name(pa, L"Beach.jpg");
+        pa.activate_tab(0);
+        pa.open_folder_options();
+        click_rect(pa, pa.layout().fo_tab_view);
+        click_rect(pa, pa.layout().fo_option_rects[static_cast<size_t>(FolderOption::HideExtensions)]);
+        click_rect(pa, pa.layout().fo_apply);
+        click_rect(pa, pa.layout().fo_cancel);
+        r.check("selection_snapshot_per_tab",
+                selected_name_for(pa.tab_at(0)) == L"Welcome.txt" &&
+                    selected_name_for(pa.tab_at(1)) == L"Beach.jpg");
+        pa.shutdown();
+
+        AppFixture qf;
+        boot(qf);
+        ExplorerApp& qa = *qf.app;
+        qa.navigate(docs);
+        qa.new_tab();
+        qa.navigate(pictures);
+        click_item_by_name(qa, L"Beach.jpg");
+        qa.activate_tab(0);
+        qa.navigate(docs);
+        click_item_by_name(qa, L"Welcome.txt");
+        qf.fake.defer_enums = true;
+        qa.refresh();  // pending selection for active tab 0; enum deferred
+        qa.activate_tab(1);
+        qa.open_folder_options();
+        click_rect(qa, qa.layout().fo_tab_view);
+        click_rect(qa, qa.layout().fo_option_rects[static_cast<size_t>(FolderOption::HideExtensions)]);
+        click_rect(qa, qa.layout().fo_apply);
+        click_rect(qa, qa.layout().fo_cancel);
+        qa.activate_tab(0);
+        if (!qf.fake.pending_enums.empty())
+            qf.fake.finish_pending_enum(0);
+        r.check("inactive_rebuild_preserves_pending_select",
+                selected_name_for(qa.tab()) == L"Welcome.txt" &&
+                    selected_name_for(qa.tab_at(1)) == L"Beach.jpg");
+        qa.shutdown();
+    }
+
+    // L3: "Open each folder in its own window" consistently routes user folder openings
+    // (item open, sidebar, breadcrumb, address bar) to a fresh window.
+    {
+        AppFixture lf;
+        boot(lf);
+        ExplorerApp& la = *lf.app;
+        const std::wstring home = L"C:\\Users\\Alex";
+        const std::wstring pictures = home + L"\\Pictures";
+        la.navigate(home);
+        la.open_folder_options();
+        click_rect(la, la.layout().fo_option_rects[static_cast<size_t>(FolderOption::OpenNewWindow)]);
+        click_rect(la, la.layout().fo_ok);
+        bool sidebar_ok = false;
+        for (const auto& row : la.layout().nav_rows) {
+            if (row.label == L"Documents") {
+                const RECT rr = row.rect;
+                click_rect(la, rr);
+                sidebar_ok = count_fake_op(lf.fake, L"new_window:" + docs) == 1 && la.tab().path == home;
+                break;
+            }
+        }
+        la.key_down('L', true, false, false);
+        type_text(la, pictures);
+        la.key_down(VK_RETURN, false, false, false);
+        const bool path_ok = count_fake_op(lf.fake, L"new_window:" + pictures) == 1 && la.tab().path == home;
+        bool crumb_ok = false;
+        for (const auto& c : la.layout().crumbs) {
+            if (!c.path.empty() && !c.is_ellipsis && !core::iequals(c.path, home)) {
+                const int before = count_fake_op(lf.fake, L"new_window:" + c.path);
+                const RECT cr = c.rect;
+                click_rect(la, cr);
+                crumb_ok = count_fake_op(lf.fake, L"new_window:" + c.path) == before + 1 &&
+                           la.tab().path == home;
+                break;
+            }
+        }
+        r.check("open_own_window_consistent", sidebar_ok && path_ok && crumb_ok);
+        la.shutdown();
+    }
 }
 
 void flow_settings(FlowReport& r)
@@ -4773,6 +5777,12 @@ void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
     } else if (name == L"delete") {
         report.flow = "delete";
         flow_delete(report);
+    } else if (name == L"state_machine") {
+        report.flow = "state_machine";
+        flow_state_machine(report);
+    } else if (name == L"folder_options") {
+        report.flow = "folder_options";
+        flow_folder_options(report);
     } else if (name == L"settings") {
         report.flow = "settings";
         flow_settings(report);
@@ -4796,7 +5806,8 @@ int run_flows(const std::filesystem::path& out_dir, const std::wstring& selector
     std::vector<FlowReport> reports;
     const wchar_t* const kFlows[] = { L"picker",  L"search",  L"input",   L"nav",     L"menus",   L"tabs",
                                       L"selection", L"marquee", L"icons", L"theme", L"fileops", L"context",
-                                      L"delete", L"settings", L"lightlink", L"columns", L"preview" };
+                                      L"delete", L"settings", L"folder_options", L"state_machine", L"lightlink",
+                                      L"columns", L"preview" };
     if (selector == L"all" || selector.empty()) {
         for (const wchar_t* flow : kFlows)
             run_flow(flow, reports);

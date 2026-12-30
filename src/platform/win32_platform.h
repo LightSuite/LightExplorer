@@ -27,6 +27,9 @@ public:
     const std::wstring& data_dir() const { return data_dir_; }
     // Owner window for modal shell UI (IContextMenu popups) on the UI thread.
     void set_owner_window(void* hwnd) { owner_ = hwnd; }
+    // Secondary window spawned while another instance owns the session: save shared
+    // preferences but preserve the primary window's placement/tabs from disk.
+    void set_secondary_instance(bool secondary) { secondary_instance_ = secondary; }
 
     bool is_dev() const override { return dev_; }
     core::AppIdentity identity() const override { return id_; }
@@ -79,8 +82,9 @@ public:
     bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) override;
     bool get_clipboard_files(std::vector<std::wstring>& paths, bool& cut) override;
     bool set_clipboard_text(const std::wstring& text) override;
+    uint32_t clipboard_sequence() const override;
 
-    void open_path(const std::wstring& path) override;
+    core::OpResult open_path(const std::wstring& path) override;
     void open_with(const std::wstring& path) override;
     void show_properties(const std::wstring& path) override;
     void show_in_explorer(const std::wstring& path) override;
@@ -124,8 +128,12 @@ private:
     std::shared_ptr<SearchEngine> search_;
     std::wstring settings_path() const;
     std::wstring exe_path() const;
+    core::Settings read_settings_disk() const;
 
     bool dev_ = false;
+    bool secondary_instance_ = false;
+    core::Settings settings_baseline_;
+    bool settings_baseline_valid_ = false;
     core::AppIdentity id_;
     std::wstring local_app_;
     std::wstring data_dir_;

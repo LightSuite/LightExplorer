@@ -3,6 +3,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
+#include <functional>
+#include <list>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace ui {
 
@@ -22,16 +27,27 @@ constexpr COLORREF kPageEdge = RGB(174, 180, 186);
 constexpr float kPi = 3.14159265f;
 
 // Tiny drawing helper working in a 16-unit grid scaled to the requested icon size.
+// Fallback icons are rendered supersampled (ss = 4 device pixels per final pixel) and
+// downsampled with an area filter into an exact pixel-size cache entry, so all edges are
+// anti-aliased at 16..256 px instead of drawing hard integer-rounded shapes directly.
 struct Art {
     Canvas& c;
     int x;
     int y;
     int s;
+    int ss = 1;
 
+    int Target() const { return std::max(1, s / std::max(1, ss)); }
+    // Thin hairline outline/sheet weight scaled gently with the final icon size.
+    int Hairline() const { return std::max(1, std::min(2, Target() / 96)); }
     int X(float u) const { return x + static_cast<int>(std::lround(u * s / 16.0)); }
     int Y(float v) const { return y + static_cast<int>(std::lround(v * s / 16.0)); }
     int L(float v) const { return std::max(1, static_cast<int>(std::lround(v * s / 16.0))); }
     int Px(float th) const { return L(th); }
+    int DevPx(float target_px) const
+    {
+        return std::max(1, static_cast<int>(std::lround(target_px * std::max(1, ss))));
+    }
 
     void fr(float l, float t, float r, float b, COLORREF col)
     {
@@ -45,11 +61,53 @@ struct Art {
     void box(float l, float t, float r, float b, float rad, COLORREF fill, COLORREF edge)
     {
         const int radius = rad > 0.0f ? std::max(1, static_cast<int>(std::lround(rad * s / 16.0))) : 0;
-        c.boxed(X(l), Y(t), X(r), Y(b), radius, fill, edge);
+        const int th = DevPx(static_cast<float>(Hairline()));
+        c.ring(X(l), Y(t), X(r), Y(b), radius, th, edge, fill);
     }
     void ln(float x0, float y0, float x1, float y1, float th, COLORREF col)
     {
         c.line(X(x0), Y(y0), X(x1), Y(y1), Px(th), col);
+    }
+    // Hairline stroke whose weight is specified in final target pixels (sheet folds/outlines).
+    void ln_target(float x0, float y0, float x1, float y1, COLORREF col)
+    {
+        c.line(X(x0), Y(y0), X(x1), Y(y1), DevPx(static_cast<float>(Hairline())), col);
+    }
+    // Scanline polygon fill at device resolution (anti-aliased after supersample downsample).
+    void poly(const float* gx, const float* gy, int n, COLORREF col)
+    {
+        if (n < 3)
+            return;
+        std::vector<double> dx(static_cast<size_t>(n)), dy(static_cast<size_t>(n));
+        double min_y = 1e9, max_y = -1e9;
+        for (int i = 0; i < n; ++i) {
+            dx[static_cast<size_t>(i)] = x + static_cast<double>(gx[i]) * s / 16.0;
+            dy[static_cast<size_t>(i)] = y + static_cast<double>(gy[i]) * s / 16.0;
+            min_y = std::min(min_y, dy[static_cast<size_t>(i)]);
+            max_y = std::max(max_y, dy[static_cast<size_t>(i)]);
+        }
+        const int y0 = static_cast<int>(std::floor(min_y));
+        const int y1 = static_cast<int>(std::ceil(max_y));
+        std::vector<double> xs;
+        for (int yy = y0; yy < y1; ++yy) {
+            const double sy = yy + 0.5;
+            xs.clear();
+            for (int i = 0; i < n; ++i) {
+                const int j = (i + 1) % n;
+                const double ay = dy[static_cast<size_t>(i)], by = dy[static_cast<size_t>(j)];
+                if ((ay <= sy && by > sy) || (by <= sy && ay > sy)) {
+                    const double t = (sy - ay) / (by - ay);
+                    xs.push_back(dx[static_cast<size_t>(i)] + t * (dx[static_cast<size_t>(j)] - dx[static_cast<size_t>(i)]));
+                }
+            }
+            std::sort(xs.begin(), xs.end());
+            for (size_t k = 0; k + 1 < xs.size(); k += 2) {
+                const int lx = static_cast<int>(std::lround(xs[k]));
+                const int rx = static_cast<int>(std::lround(xs[k + 1]));
+                if (rx > lx)
+                    c.fill_rect(lx, yy, rx, yy + 1, col);
+            }
+        }
     }
     void disc(float cx, float cy, float r, COLORREF col)
     {
@@ -122,9 +180,19 @@ void rout(Art& a, float l, float t, float r, float b, float rad, float th, COLOR
 
 void page(Art& a)
 {
-    a.box(3.5f, 2.0f, 12.5f, 14.0f, 1.4f, kWhite, kPageEdge);
-    a.fr(9.6f, 2.0f, 12.5f, 2.8f, RGB(222, 226, 230));
-    a.fr(11.8f, 2.0f, 12.5f, 5.0f, RGB(222, 226, 230));
+    // Windows 11 Fluent generic page: white sheet, thin neutral outline, subtle folded
+    // top-right dog-ear (light paper shade + hairline crease/diagonal), rendered supersampled.
+    const float l = 3.3f, t = 1.8f, r = 12.7f, b = 14.2f;
+    const float fold = 3.4f;
+    const COLORREF shade = RGB(226, 231, 236);
+    a.box(l, t, r, b, 1.25f, kWhite, kPageEdge);
+    const float fx[3] = { r - fold, r, r };
+    const float fy[3] = { t, t, t + fold };
+    a.poly(fx, fy, 3, shade);
+    a.ln_target(r - fold, t, r, t, kPageEdge);
+    a.ln_target(r, t, r, t + fold, kPageEdge);
+    a.ln_target(r - fold, t, r, t + fold, kPageEdge);
+    a.ln_target(r - fold + 0.45f, t + 0.35f, r - 0.35f, t + fold - 0.45f, RGB(206, 212, 218));
 }
 
 void page_lines(Art& a, COLORREF line_color)
@@ -214,14 +282,166 @@ void dashed_frame(Art& a, COLORREF color)
     }
 }
 
-}  // namespace
+struct CachedIconImage {
+    int w = 0;
+    int h = 0;
+    std::vector<uint32_t> pixels;  // premultiplied 0xAARRGGBB
+};
 
-void draw_icon(Canvas& c, IconId id, int x, int y, int size, COLORREF color, COLORREF accent,
-               const Fonts* fonts)
+class FallbackIconCache {
+public:
+    static constexpr size_t kMaxEntries = 512;
+    static constexpr size_t kMaxBytes = 24u * 1024u * 1024u;
+
+    const CachedIconImage* find(const std::wstring& key)
+    {
+        auto it = map_.find(key);
+        if (it == map_.end())
+            return nullptr;
+        order_.splice(order_.begin(), order_, it->second.it);
+        return &it->second.image;
+    }
+
+    void insert(const std::wstring& key, CachedIconImage image)
+    {
+        if (key.empty() || image.pixels.empty())
+            return;
+        const size_t bytes = image.pixels.size() * sizeof(uint32_t);
+        auto it = map_.find(key);
+        if (it != map_.end()) {
+            bytes_ = bytes_ > it->second.bytes ? bytes_ - it->second.bytes : 0;
+            it->second.image = std::move(image);
+            it->second.bytes = bytes;
+            bytes_ += bytes;
+            order_.splice(order_.begin(), order_, it->second.it);
+        } else {
+            order_.push_front(key);
+            auto ins = map_.emplace(key, Slot{ std::move(image), order_.begin(), bytes });
+            bytes_ += bytes;
+            (void)ins;
+        }
+        while (!map_.empty() && (map_.size() > kMaxEntries || bytes_ > kMaxBytes)) {
+            const std::wstring oldest = order_.back();
+            order_.pop_back();
+            auto victim = map_.find(oldest);
+            if (victim == map_.end())
+                continue;
+            bytes_ = bytes_ > victim->second.bytes ? bytes_ - victim->second.bytes : 0;
+            map_.erase(victim);
+        }
+    }
+
+private:
+    struct Slot {
+        CachedIconImage image;
+        std::list<std::wstring>::iterator it;
+        size_t bytes = 0;
+    };
+    std::list<std::wstring> order_;
+    std::unordered_map<std::wstring, Slot> map_;
+    size_t bytes_ = 0;
+};
+
+FallbackIconCache& fallback_cache()
+{
+    thread_local FallbackIconCache cache;
+    return cache;
+}
+
+// Renders a vector icon at ss× target size over white and black, then area-downsamples to
+// the exact target pixel size and recovers premultiplied RGBA (exact anti-aliased edges).
+bool rasterize_icon_premul(int target, int ss, const std::function<void(Canvas&, int, int)>& draw,
+                           std::vector<uint32_t>& out)
+{
+    if (target <= 0 || ss <= 0)
+        return false;
+    const int dev = target * ss;
+    HDC ref = GetDC(nullptr);
+    if (!ref)
+        return false;
+    std::vector<uint32_t> white, black;
+    auto render = [&](COLORREF bg, std::vector<uint32_t>& dst) -> bool {
+        Canvas cv;
+        if (!cv.begin(ref, dev, dev, bg, 96))
+            return false;
+        draw(cv, dev, ss);
+        cv.sync_gdi();
+        const uint32_t* src = cv.pixels();
+        const int stride = cv.stride();
+        if (!src || stride <= 0 || cv.width() < dev || cv.height() < dev) {
+            cv.discard();
+            return false;
+        }
+        dst.resize(static_cast<size_t>(dev) * static_cast<size_t>(dev));
+        for (int y = 0; y < dev; ++y)
+            std::copy_n(src + static_cast<size_t>(y) * static_cast<size_t>(stride),
+                        static_cast<size_t>(dev),
+                        dst.begin() + static_cast<size_t>(y) * static_cast<size_t>(dev));
+        cv.discard();
+        return true;
+    };
+    const bool ok = render(RGB(255, 255, 255), white) && render(RGB(0, 0, 0), black);
+    ReleaseDC(nullptr, ref);
+    if (!ok)
+        return false;
+    out.assign(static_cast<size_t>(target) * static_cast<size_t>(target), 0);
+    const double inv_n = 1.0 / static_cast<double>(ss * ss);
+    for (int ty = 0; ty < target; ++ty) {
+        for (int tx = 0; tx < target; ++tx) {
+            double wr = 0, wg = 0, wb = 0, br = 0, bg = 0, bb = 0;
+            for (int sy = 0; sy < ss; ++sy) {
+                const size_t row = static_cast<size_t>(ty * ss + sy) * static_cast<size_t>(dev);
+                for (int sx = 0; sx < ss; ++sx) {
+                    const size_t idx = row + static_cast<size_t>(tx * ss + sx);
+                    const uint32_t pw = white[idx];
+                    const uint32_t pb = black[idx];
+                    wr += static_cast<double>((pw >> 16) & 0xFF);
+                    wg += static_cast<double>((pw >> 8) & 0xFF);
+                    wb += static_cast<double>(pw & 0xFF);
+                    br += static_cast<double>((pb >> 16) & 0xFF);
+                    bg += static_cast<double>((pb >> 8) & 0xFF);
+                    bb += static_cast<double>(pb & 0xFF);
+                }
+            }
+            wr *= inv_n; wg *= inv_n; wb *= inv_n;
+            br *= inv_n; bg *= inv_n; bb *= inv_n;
+            const double alpha = std::clamp(255.0 - ((wr - br) + (wg - bg) + (wb - bb)) / 3.0, 0.0, 255.0);
+            const int a = static_cast<int>(std::lround(alpha));
+            if (a <= 0)
+                continue;
+            const int r = std::clamp(static_cast<int>(std::lround(br)), 0, a);
+            const int g = std::clamp(static_cast<int>(std::lround(bg)), 0, a);
+            const int b = std::clamp(static_cast<int>(std::lround(bb)), 0, a);
+            out[static_cast<size_t>(ty) * static_cast<size_t>(target) + static_cast<size_t>(tx)] =
+                (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(r) << 16) |
+                (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+        }
+    }
+    return true;
+}
+
+const CachedIconImage* cached_vector_icon(const std::wstring& key, int size,
+                                          const std::function<void(Canvas&, int, int)>& draw)
+{
+    FallbackIconCache& cache = fallback_cache();
+    if (const CachedIconImage* hit = cache.find(key))
+        return hit;
+    constexpr int kSupersample = 4;
+    CachedIconImage image;
+    image.w = size;
+    image.h = size;
+    if (!rasterize_icon_premul(size, kSupersample, draw, image.pixels))
+        return nullptr;
+    cache.insert(key, image);
+    return cache.find(key);
+}
+
+void draw_icon_art(Canvas& c, int ss, IconId id, int x, int y, int size, COLORREF color,
+                   COLORREF accent, const Fonts* fonts)
 {
     if (id == IconId::None || size <= 0)
         return;
-    Art a{ c, x, y, size };
+    Art a{ c, x, y, size, ss };
     const float th = 1.25f;
     switch (id) {
     case IconId::ViewExtraLarge:
@@ -559,12 +779,33 @@ void draw_icon(Canvas& c, IconId id, int x, int y, int size, COLORREF color, COL
     }
 }
 
-void draw_file_icon_fallback(Canvas& c, const core::FileEntry& entry, int x, int y, int size,
-                             const Fonts* fonts)
+}  // namespace
+
+void draw_icon(Canvas& c, IconId id, int x, int y, int size, COLORREF color, COLORREF accent,
+               const Fonts* fonts)
+{
+    if (id == IconId::None || size <= 0)
+        return;
+    const std::wstring key = L"ui|" + std::to_wstring(static_cast<int>(id)) + L"|" +
+                             std::to_wstring(size) + L"|" + std::to_wstring(color) + L"|" +
+                             std::to_wstring(accent) + L"|" + (fonts ? L"1" : L"0");
+    const CachedIconImage* img = cached_vector_icon(
+        key, size, [&](Canvas& oc, int dev, int ss) {
+            draw_icon_art(oc, ss, id, 0, 0, dev, color, accent, fonts);
+        });
+    if (!img || img->pixels.empty()) {
+        draw_icon_art(c, 1, id, x, y, size, color, accent, fonts);
+        return;
+    }
+    c.blend_premul(x, y, size, size, img->pixels.data(), size * 4);
+}
+
+void draw_file_icon_art(Canvas& c, int ss, const core::FileEntry& entry, int x, int y, int size,
+                        const Fonts* fonts)
 {
     if (size <= 0)
         return;
-    Art a{ c, x, y, size };
+    Art a{ c, x, y, size, ss };
     if (entry.is_dir) {
         const std::wstring ext = core::extension_lower(entry.name);
         if (ext == L".zip" || ext == L".7z" || ext == L".rar")
@@ -622,6 +863,53 @@ void draw_file_icon_fallback(Canvas& c, const core::FileEntry& entry, int x, int
     }
 }
 
+void draw_file_icon_fallback(Canvas& c, const core::FileEntry& entry, int x, int y, int size,
+                             const Fonts* fonts)
+{
+    if (size <= 0)
+        return;
+    const std::wstring ext = core::extension_lower(entry.name);
+    std::wstring kind;
+    if (entry.is_dir) {
+        kind = (ext == L".zip" || ext == L".7z" || ext == L".rar") ? L"dirzip" : L"dir";
+    } else if (entry.is_image) {
+        kind = L"img";
+    } else if (ext == L".exe" || ext == L".msi" || ext == L".com") {
+        kind = L"exe";
+    } else if (ext == L".lnk" || ext == L".url") {
+        kind = L"lnk";
+    } else if (ext == L".zip" || ext == L".7z" || ext == L".rar") {
+        kind = L"zip";
+    } else if (ext == L".pdf") {
+        kind = L"pdf";
+    } else if (ext == L".md") {
+        kind = L"md";
+    } else if (ext == L".txt" || ext == L".log" || ext == L".ini" || ext == L".cfg") {
+        kind = L"txt";
+    } else if (ext == L".xlsx" || ext == L".xls" || ext == L".csv") {
+        kind = L"xlsx";
+    } else if (ext == L".docx" || ext == L".doc") {
+        kind = L"docx";
+    } else if (ext == L".pptx" || ext == L".ppt") {
+        kind = L"pptx";
+    } else if (ext == L".accdb" || ext == L".mdb") {
+        kind = L"accdb";
+    } else {
+        kind = L"generic";
+    }
+    const std::wstring key = L"file|" + kind + L"|" + std::to_wstring(size) + L"|" +
+                             (fonts ? L"1" : L"0");
+    const CachedIconImage* img = cached_vector_icon(
+        key, size, [&](Canvas& oc, int dev, int ss) {
+            draw_file_icon_art(oc, ss, entry, 0, 0, dev, fonts);
+        });
+    if (!img || img->pixels.empty()) {
+        draw_file_icon_art(c, 1, entry, x, y, size, fonts);
+        return;
+    }
+    c.blend_premul(x, y, size, size, img->pixels.data(), size * 4);
+}
+
 void draw_windows_badge(Canvas& c, int x, int y, int size, COLORREF square_color)
 {
     if (size <= 2)
@@ -634,9 +922,9 @@ void draw_windows_badge(Canvas& c, int x, int y, int size, COLORREF square_color
     c.fill_rect(x + cell + gap, y + cell + gap, x + cell + gap + cell, y + cell + gap + cell, square_color);
 }
 
-void draw_pc_icon(Canvas& c, int x, int y, int size)
+void draw_pc_icon_art(Canvas& c, int ss, int x, int y, int size)
 {
-    Art a{ c, x, y, size };
+    Art a{ c, x, y, size, ss };
     const COLORREF top = RGB(64, 137, 163);
     const COLORREF bottom = RGB(37, 80, 107);
     a.rr(1.2f, 2.2f, 14.8f, 11.8f, 1.8f, top);
@@ -647,11 +935,23 @@ void draw_pc_icon(Canvas& c, int x, int y, int size)
     a.fr(4.2f, 13.4f, 11.8f, 14.6f, bottom);
 }
 
-void draw_user_icon(Canvas& c, int x, int y, int size, COLORREF primary, COLORREF accent)
+void draw_pc_icon(Canvas& c, int x, int y, int size)
 {
-    (void)primary;
-    (void)accent;
-    Art a{ c, x, y, size };
+    if (size <= 0)
+        return;
+    const std::wstring key = L"pc|" + std::to_wstring(size);
+    const CachedIconImage* img = cached_vector_icon(
+        key, size, [&](Canvas& oc, int dev, int ss) { draw_pc_icon_art(oc, ss, 0, 0, dev); });
+    if (!img || img->pixels.empty()) {
+        draw_pc_icon_art(c, 1, x, y, size);
+        return;
+    }
+    c.blend_premul(x, y, size, size, img->pixels.data(), size * 4);
+}
+
+void draw_user_icon_art(Canvas& c, int ss, int x, int y, int size)
+{
+    Art a{ c, x, y, size, ss };
     // Dark portrait-style avatar thumbnail like the reference home row.
     a.rr(1.4f, 1.6f, 14.6f, 14.6f, 2.2f, RGB(54, 62, 72));
     a.rr(2.4f, 2.6f, 13.6f, 13.6f, 1.6f, RGB(84, 96, 108));
@@ -659,11 +959,27 @@ void draw_user_icon(Canvas& c, int x, int y, int size, COLORREF primary, COLORRE
     a.rr(3.4f, 9.4f, 12.6f, 15.2f, 2.6f, RGB(48, 72, 96));
 }
 
-void draw_quick_access_icon(Canvas& c, int folder_kind, int x, int y, int size)
+void draw_user_icon(Canvas& c, int x, int y, int size, COLORREF primary, COLORREF accent)
+{
+    (void)primary;
+    (void)accent;
+    if (size <= 0)
+        return;
+    const std::wstring key = L"user|" + std::to_wstring(size);
+    const CachedIconImage* img = cached_vector_icon(
+        key, size, [&](Canvas& oc, int dev, int ss) { draw_user_icon_art(oc, ss, 0, 0, dev); });
+    if (!img || img->pixels.empty()) {
+        draw_user_icon_art(c, 1, x, y, size);
+        return;
+    }
+    c.blend_premul(x, y, size, size, img->pixels.data(), size * 4);
+}
+
+void draw_quick_access_icon_art(Canvas& c, int ss, int folder_kind, int x, int y, int size)
 {
     if (size <= 0)
         return;
-    Art a{ c, x, y, size };
+    Art a{ c, x, y, size, ss };
     switch (folder_kind) {
     case 0: {  // Desktop: blue-teal monitor with two small squares.
         const COLORREF c1 = RGB(64, 137, 163), c2 = RGB(37, 80, 107);
@@ -715,6 +1031,22 @@ void draw_quick_access_icon(Canvas& c, int folder_kind, int x, int y, int size)
         manila_folder(a, 2.2f, 4.0f, 13.8f, 12.8f);
         break;
     }
+}
+
+void draw_quick_access_icon(Canvas& c, int folder_kind, int x, int y, int size)
+{
+    if (size <= 0)
+        return;
+    const std::wstring key = L"quick|" + std::to_wstring(folder_kind) + L"|" + std::to_wstring(size);
+    const CachedIconImage* img = cached_vector_icon(
+        key, size, [&](Canvas& oc, int dev, int ss) {
+            draw_quick_access_icon_art(oc, ss, folder_kind, 0, 0, dev);
+        });
+    if (!img || img->pixels.empty()) {
+        draw_quick_access_icon_art(c, 1, folder_kind, x, y, size);
+        return;
+    }
+    c.blend_premul(x, y, size, size, img->pixels.data(), size * 4);
 }
 
 void draw_drive_box(Canvas& c, int x, int y, int w, int h, COLORREF led)

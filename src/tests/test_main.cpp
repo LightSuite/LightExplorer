@@ -381,6 +381,169 @@ void test_names_selection_settings()
     check(bad.tabs.size() == 2 && bad.active_tab == 1, "settings.clamp_tabs");
     check(bad.sort_dir == 0, "settings.clamp_sort_dir");
     {
+        // Folder Options: defaults match the pre-existing behavior (no surprise changes on upgrade).
+        const core::FolderOptions def = core::default_folder_options();
+        check(!def.open_new_window && !def.single_click && !def.show_hidden && def.hide_extensions &&
+                  def.hide_os_files && !def.always_show_icons && !def.compact_view && !def.item_check_boxes &&
+                  !def.full_path_title,
+              "folder_options.defaults");
+        const core::Settings old = core::settings_parse(L"show_hidden=0\nshow_extensions=0\n");
+        check(old.hide_os_files && !old.always_show_icons && !old.single_click && !old.open_new_window &&
+                  !old.full_path_title,
+              "folder_options.legacy_settings_defaults");
+        core::Settings opt = s;
+        core::FolderOptions fo;
+        fo.open_new_window = true;
+        fo.single_click = true;
+        fo.show_hidden = true;
+        fo.hide_extensions = false;
+        fo.hide_os_files = false;
+        fo.always_show_icons = true;
+        fo.compact_view = true;
+        fo.item_check_boxes = true;
+        fo.full_path_title = true;
+        core::apply_folder_options(opt, fo);
+        const core::Settings back = core::settings_parse(core::settings_serialize(opt));
+        const core::FolderOptions back_fo = core::folder_options_from_settings(back);
+        check(core::folder_options_equal(back_fo, fo) && back.single_click && back.open_new_window &&
+                  back.hide_os_files == false && back.always_show_icons && back.full_path_title &&
+                  back.show_extensions && back.show_hidden && back.compact_view && back.item_check_boxes,
+              "folder_options.settings_roundtrip");
+        const core::Settings min_ini = core::settings_parse(L"hide_os_files=0\nalways_show_icons=1\n");
+        check(!min_ini.hide_os_files && min_ini.always_show_icons && !min_ini.single_click,
+              "folder_options.parse_flags");
+    }
+    {
+        // Launch decision: taskbar middle-click executes the pinned shortcut (--new-window), a
+        // normal taskbar click never launches, --navigate forwards, pickers always open a window.
+        const auto bare = core::decide_launch(true, false, false, false);
+        const auto fresh = core::decide_launch(false, false, false, false);
+        const auto middle = core::decide_launch(true, true, false, false);
+        const auto path = core::decide_launch(true, false, true, false);
+        const auto picker = core::decide_launch(true, false, false, true);
+        check(bare.toggle_existing && !bare.create_window && !bare.forward_path,
+              "launch.bare_activates_or_toggles");
+        check(fresh.create_window && !fresh.toggle_existing, "launch.first_instance");
+        check(middle.create_window && !middle.toggle_existing, "launch.new_window_flag");
+        check(path.forward_path && !path.toggle_existing && !path.create_window && !path.create_window,
+              "launch.start_path_forwarded");
+        check(picker.create_window, "launch.picker_new_window");
+    }
+    {
+        // Spawn arguments must survive spaces and trailing-backslash drive roots ("C:\").
+        check(core::quote_command_line_arg(L"C:\\Users\\Alex") == L"C:\\Users\\Alex",
+              "launch.quote_plain");
+        check(core::quote_command_line_arg(L"C:\\Program Files\\Light Explorer") ==
+                  L"\"C:\\Program Files\\Light Explorer\"",
+              "launch.quote_spaces");
+        check(core::quote_command_line_arg(L"C:\\") == L"C:\\", "launch.quote_drive_root");
+        check(core::quote_command_line_arg(L"D:\\My Files\\") == L"\"D:\\My Files\\\\\"",
+              "launch.quote_trailing_backslash");
+        const std::wstring args_root = core::new_window_command_args(L"C:\\");
+        check(args_root == L"--new-window --path C:\\", "launch.new_window_args_root");
+        const std::wstring args_space = core::new_window_command_args(L"D:\\My Files\\Pics\\");
+        check(args_space == L"--new-window --path \"D:\\My Files\\Pics\"", "launch.new_window_args_space");
+    }
+    {
+        // Secondary window saves shared preferences but preserves primary session fields on disk.
+        core::Settings primary;
+        primary.window_x = 100;
+        primary.window_y = 120;
+        primary.window_w = 1400;
+        primary.window_h = 900;
+        primary.maximized = true;
+        primary.tabs = { L"C:\\Users\\Alex\\Pictures", L"C:\\Users\\Alex\\Documents" };
+        primary.active_tab = 1;
+        primary.open_new_window = false;
+        core::Settings secondary;
+        secondary.window_x = 400;
+        secondary.window_y = 400;
+        secondary.window_w = 800;
+        secondary.window_h = 600;
+        secondary.tabs = { L"::thispc" };
+        secondary.active_tab = 0;
+        secondary.open_new_window = true;
+        secondary.single_click = true;
+        secondary.show_hidden = true;
+        core::merge_secondary_settings(secondary, primary);
+        check(secondary.window_x == 100 && secondary.window_y == 120 && secondary.window_w == 1400 &&
+                  secondary.window_h == 900 && secondary.maximized && secondary.tabs.size() == 2 &&
+                  secondary.active_tab == 1,
+              "launch.secondary_preserves_session");
+        check(secondary.open_new_window && secondary.single_click && secondary.show_hidden,
+              "launch.secondary_keeps_preferences");
+    }
+    {
+        // H3 shared-key read-modify-write: a stale window A saving its session preserves shared
+        // changes made by window B (and vice versa), while shared fields A changed itself win.
+        core::Settings baseline;
+        baseline.window_x = 10;
+        baseline.window_y = 20;
+        baseline.tabs = { L"C:\\Users\\Alex\\Documents" };
+        baseline.show_hidden = false;
+        baseline.show_extensions = false;
+        baseline.pinned = { L"C:\\Users\\Alex\\Pictures" };
+        baseline.columns = core::default_column_prefs();
+
+        // Window B changes a shared preference (columns + pinned + show_extensions).
+        core::Settings b = baseline;
+        b.show_extensions = true;
+        b.pinned = { L"C:\\Users\\Alex\\Music" };
+        b.columns = core::default_column_prefs();
+        b.columns[1].width = 333;
+        b.window_x = 300;  // secondary placement must not clobber primary session
+        b.tabs = { L"::thispc" };
+        const core::Settings disk_after_b =
+            core::merge_settings_on_save(b, baseline, baseline, true, true);
+        check(disk_after_b.show_extensions && disk_after_b.pinned.size() == 1 &&
+                  disk_after_b.pinned[0] == L"C:\\Users\\Alex\\Music" &&
+                  disk_after_b.columns[1].width == 333 && disk_after_b.window_x == 10 &&
+                  disk_after_b.tabs.size() == 1 && disk_after_b.tabs[0] == baseline.tabs[0],
+              "settings.secondary_shared_merge");
+
+        // Window A (stale baseline) changed only show_hidden and placement, then saves.
+        core::Settings a = baseline;
+        a.show_hidden = true;
+        a.window_x = 77;
+        a.tabs = { L"C:\\" };
+        const core::Settings merged_a =
+            core::merge_settings_on_save(a, disk_after_b, baseline, false, true);
+        check(merged_a.show_hidden && merged_a.show_extensions && merged_a.pinned[0] == L"C:\\Users\\Alex\\Music" &&
+                  merged_a.columns[1].width == 333 && merged_a.window_x == 77 &&
+                  merged_a.tabs[0] == L"C:\\",
+              "settings.primary_stale_shared_merge");
+
+        // Window A later saves only session fields; shared fields untouched since its baseline
+        // (its post-merge baseline) come from disk (B's newer values survive).
+        core::Settings a2 = merged_a;
+        a2.window_x = 88;
+        const core::Settings merged_a2 =
+            core::merge_settings_on_save(a2, merged_a, merged_a, false, true);
+        check(merged_a2.window_x == 88 && merged_a2.show_hidden && merged_a2.show_extensions &&
+                  merged_a2.pinned[0] == L"C:\\Users\\Alex\\Music" && merged_a2.columns[1].width == 333,
+              "settings.primary_session_save_preserves_shared");
+
+        const std::wstring t1 = core::unique_temp_file_path(L"C:\\data\\settings.ini", 100, 200, 1);
+        const std::wstring t2 = core::unique_temp_file_path(L"C:\\data\\settings.ini", 100, 200, 2);
+        const std::wstring t3 = core::unique_temp_file_path(L"C:\\data\\settings.ini", 101, 200, 1);
+        check(t1 != t2 && t1 != t3 && t1.rfind(L"C:\\data\\settings.ini.tmp.", 0) == 0 &&
+                  t1.find(L"100") != std::wstring::npos && t1.find(L"200") != std::wstring::npos,
+              "settings.unique_temp_path");
+    }
+    {
+        // Point-to-select gate: only single-click, settled view, no button/overlay, fresh move.
+        check(core::hover_select_allowed(true, false, false, false, false, false, false, true) &&
+                  !core::hover_select_allowed(false, false, false, false, false, false, false, true) &&
+                  !core::hover_select_allowed(true, true, false, false, false, false, false, true) &&
+                  !core::hover_select_allowed(true, false, true, false, false, false, false, true) &&
+                  !core::hover_select_allowed(true, false, false, true, false, false, false, true) &&
+                  !core::hover_select_allowed(true, false, false, false, true, false, false, true) &&
+                  !core::hover_select_allowed(true, false, false, false, false, true, false, true) &&
+                  !core::hover_select_allowed(true, false, false, false, false, false, true, true) &&
+                  !core::hover_select_allowed(true, false, false, false, false, false, false, false),
+              "hover_select.gate");
+    }
+    {
         core::Settings cols;
         cols.columns = { { 2, 2000, false }, { 2, 100, true }, { 99, 100, true }, { -1, 100, true },
                          { 0, 5, false }, { 1, -3, true } };

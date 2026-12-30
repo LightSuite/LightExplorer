@@ -150,6 +150,7 @@ void ExplorerApp::relayout()
     layout_visuals();
     layout_columns_dialog();
     layout_settings();
+    layout_folder_options();
     if (picker_mode_ != 0)
         layout_picker_overlays();
     position_menus();
@@ -175,24 +176,31 @@ void ExplorerApp::relayout_tabs()
     const int start_x = S(8);
     const int limit = layout_.caption_min.left - S(4);
     const int plus_reserve = S(34);
-    int avail = limit - start_x - plus_reserve;
-    int slot = std::min(S(kTabSlotW), avail / std::max(1, n));
-    if (slot < S(kTabMinW))
-        slot = S(kTabMinW);
-    if (slot < S(56))
-        slot = S(56);
+    const int avail = std::max(1, limit - start_x - plus_reserve);
+    // Overflow handling: tabs shrink evenly below kTabMinW when there are too many, but the
+    // total always fits within [start_x, limit - plus_reserve], so no tab can overlap the "+"
+    // button or the caption buttons. Close hit rects scale with narrow slots and stay inside
+    // their tab rect; paint hides icon/title when the slot becomes too narrow.
+    const int slot = std::min(S(kTabSlotW), avail / std::max(1, n));
     int x = start_x;
     for (int i = 0; i < n; ++i) {
         RECT r{ x, S(kTabTop), x + slot, S(kTabStripH) };
         layout_.tab_rects.push_back(r);
-        RECT close{ r.right - S(32), S(10), r.right - S(8), S(34) };
+        const int pad_r = std::min(S(8), std::max(S(2), slot / 6));
+        const int close_w = std::min(S(24), std::max(S(8), slot - S(4)));
+        const int close_r = static_cast<int>(r.right) - pad_r;
+        const int close_l = std::max(static_cast<int>(r.left) + S(1), close_r - close_w);
+        RECT close{ close_l, S(10), close_r, std::min(static_cast<int>(r.bottom) - S(1), S(34)) };
         layout_.tab_close_rects.push_back(close);
         x += slot;
     }
     const int last_right = x;
     int nl = last_right + S(kNewTabOffset - kNewTabW / 2);
-    if (nl + S(kNewTabW) > limit)
-        nl = limit - S(kNewTabW);
+    const int max_nl = std::max(start_x, limit - S(kNewTabW));
+    if (nl > max_nl)
+        nl = max_nl;
+    if (nl < last_right)
+        nl = std::max(last_right, std::min(start_x, max_nl));
     if (nl < start_x)
         nl = start_x;
     layout_.new_tab = { nl, S(8), nl + S(kNewTabW), S(kTabStripH) };
@@ -1141,6 +1149,165 @@ void ExplorerApp::layout_settings()
         layout_.settings_update = { inner_r - bw, buttons_top, inner_r, buttons_top + S(kButtonH) };
         layout_.settings_cancel = {};
     }
+}
+
+void ExplorerApp::layout_folder_options()
+{
+    layout_.fo_rect = {};
+    layout_.fo_page = {};
+    layout_.fo_tab_general = {};
+    layout_.fo_tab_view = {};
+    layout_.fo_group_browse = {};
+    layout_.fo_group_click = {};
+    layout_.fo_group_files = {};
+    layout_.fo_group_nav = {};
+    layout_.fo_restore = {};
+    layout_.fo_ok = {};
+    layout_.fo_apply = {};
+    layout_.fo_cancel = {};
+    layout_.fo_option_rects.assign(static_cast<size_t>(FolderOption::Count), RECT{});
+    folder_options_focus_order_.clear();
+    if (!folder_options_active_)
+        return;
+
+    const int pad = S(16);
+    const int w = std::min(S(560), std::max(S(360), client_w_ - 2 * pad));
+    const int l = (client_w_ - w) / 2;
+    const int r = l + w;
+    const int title_h = S(kAppSubtitleLine);
+    const int tab_h = S(32);
+    const int row_h = S(32);
+    const int group_title_h = S(20);
+    const int group_top_pad = S(8);
+    const int group_bottom_pad = S(8);
+    const int group_gap = S(12);
+
+    auto group_height = [&](int rows, int extra_h) {
+        return group_top_pad + group_title_h + S(4) + rows * row_h + extra_h + group_bottom_pad;
+    };
+    const int general_browse_h = group_height(2, 0);
+    const int general_click_h = group_height(2, 0);
+    const int view_files_h = group_height(6, S(kAppBodyLine));  // 4 checkboxes + 2 radios + label
+    const int view_nav_h = group_height(2, 0);
+    const int general_content_h = S(12) + general_browse_h + group_gap + general_click_h + S(12);
+    const int view_content_h = S(12) + view_files_h + group_gap + view_nav_h + S(12);
+    const int page_h = std::max(general_content_h, view_content_h);
+
+    const int title_top = pad;
+    const int tab_y = title_top + title_h + S(12);
+    const int tab_w = std::max(S(88), static_cast<int>(text_measure(fonts_.app_body, L"General").cx) + S(48));
+    const int views_w = std::max(S(88), static_cast<int>(text_measure(fonts_.app_body, L"View").cx) + S(48));
+    layout_.fo_tab_general = { l + pad, tab_y, l + pad + tab_w, tab_y + tab_h };
+    layout_.fo_tab_view = { layout_.fo_tab_general.right + S(2), tab_y,
+                            layout_.fo_tab_general.right + S(2) + views_w, tab_y + tab_h };
+    const int page_top = tab_y + tab_h;
+    layout_.fo_page = { l + pad, page_top, r - pad, page_top + page_h };
+
+    const int content_l = layout_.fo_page.left + S(12);
+    const int content_r = layout_.fo_page.right - S(12);
+
+    // General tab groups.
+    int y = page_top + S(12);
+    layout_.fo_group_browse = { content_l, y, content_r, y + general_browse_h };
+    y = layout_.fo_group_browse.bottom + group_gap;
+    layout_.fo_group_click = { content_l, y, content_r, y + general_click_h };
+
+    // View tab groups.
+    y = page_top + S(12);
+    layout_.fo_group_files = { content_l, y, content_r, y + view_files_h };
+    y = layout_.fo_group_files.bottom + group_gap;
+    layout_.fo_group_nav = { content_l, y, content_r, y + view_nav_h };
+
+    auto row_at = [&](const RECT& group, int row, int extra_above) {
+        const int top = group.top + group_top_pad + group_title_h + S(4) + extra_above + row * row_h;
+        return RECT{ group.left + S(8), top, group.right - S(8), top + row_h };
+    };
+    using FO = FolderOption;
+    auto set_opt = [&](FO id, const RECT& rect) {
+        layout_.fo_option_rects[static_cast<size_t>(id)] = rect;
+    };
+    set_opt(FO::OpenSameWindow, row_at(layout_.fo_group_browse, 0, 0));
+    set_opt(FO::OpenNewWindow, row_at(layout_.fo_group_browse, 1, 0));
+    set_opt(FO::SingleClick, row_at(layout_.fo_group_click, 0, 0));
+    set_opt(FO::DoubleClick, row_at(layout_.fo_group_click, 1, 0));
+    set_opt(FO::AlwaysShowIcons, row_at(layout_.fo_group_files, 0, 0));
+    set_opt(FO::CompactView, row_at(layout_.fo_group_files, 1, 0));
+    const int hidden_label_h = S(kAppBodyLine);
+    set_opt(FO::ShowHidden, row_at(layout_.fo_group_files, 2, hidden_label_h));
+    set_opt(FO::DontShowHidden, row_at(layout_.fo_group_files, 3, hidden_label_h));
+    set_opt(FO::HideExtensions, row_at(layout_.fo_group_files, 4, hidden_label_h));
+    set_opt(FO::HideOsFiles, row_at(layout_.fo_group_files, 5, hidden_label_h));
+    set_opt(FO::ItemCheckBoxes, row_at(layout_.fo_group_nav, 0, 0));
+    set_opt(FO::FullPathTitle, row_at(layout_.fo_group_nav, 1, 0));
+
+    // Bottom button row: Restore Defaults (left), OK / Apply / Cancel (right, Cancel last).
+    const int btn_h = S(kButtonH);
+    const int btn_y = layout_.fo_page.bottom + S(16);
+    auto btn_w = [&](const wchar_t* label) {
+        return std::max(S(96), static_cast<int>(text_measure(fonts_.app_body_strong, label).cx) + S(24));
+    };
+    const int cancel_w = btn_w(L"Cancel");
+    const int apply_w = btn_w(L"Apply");
+    const int ok_w = btn_w(L"OK");
+    const int restore_w = btn_w(L"Restore Defaults");
+    layout_.fo_cancel = { r - pad - cancel_w, btn_y, r - pad, btn_y + btn_h };
+    layout_.fo_apply = { layout_.fo_cancel.left - S(8) - apply_w, btn_y,
+                         layout_.fo_cancel.left - S(8), btn_y + btn_h };
+    layout_.fo_ok = { layout_.fo_apply.left - S(8) - ok_w, btn_y, layout_.fo_apply.left - S(8),
+                      btn_y + btn_h };
+    layout_.fo_restore = { l + pad, btn_y, l + pad + restore_w, btn_y + btn_h };
+
+    const int total_h = btn_y + btn_h + pad;
+    const int t = std::max(0, (client_h_ - total_h) / 2);
+    const int dy = t;
+    auto shift = [&](RECT& rect) {
+        if (rect.right > rect.left && rect.bottom > rect.top) {
+            rect.top += dy;
+            rect.bottom += dy;
+        }
+    };
+    shift(layout_.fo_tab_general);
+    shift(layout_.fo_tab_view);
+    shift(layout_.fo_page);
+    shift(layout_.fo_group_browse);
+    shift(layout_.fo_group_click);
+    shift(layout_.fo_group_files);
+    shift(layout_.fo_group_nav);
+    for (RECT& rect : layout_.fo_option_rects)
+        shift(rect);
+    shift(layout_.fo_restore);
+    shift(layout_.fo_ok);
+    shift(layout_.fo_apply);
+    shift(layout_.fo_cancel);
+    layout_.fo_rect = { l, t, r, t + total_h };
+
+    // Keyboard focus order: tabs, active tab controls, then the action buttons.
+    folder_options_focus_order_.push_back(Hit{ Hit::Kind::FolderOptionsTab, 0 });
+    folder_options_focus_order_.push_back(Hit{ Hit::Kind::FolderOptionsTab, 1 });
+    auto add_option = [&](FolderOption id) {
+        folder_options_focus_order_.push_back(Hit{ Hit::Kind::FolderOptionsRow, static_cast<int>(id) });
+    };
+    if (folder_options_tab_ == 0) {
+        add_option(FolderOption::OpenSameWindow);
+        add_option(FolderOption::OpenNewWindow);
+        add_option(FolderOption::SingleClick);
+        add_option(FolderOption::DoubleClick);
+    } else {
+        add_option(FolderOption::AlwaysShowIcons);
+        add_option(FolderOption::CompactView);
+        add_option(FolderOption::ShowHidden);
+        add_option(FolderOption::DontShowHidden);
+        add_option(FolderOption::HideExtensions);
+        add_option(FolderOption::HideOsFiles);
+        add_option(FolderOption::ItemCheckBoxes);
+        add_option(FolderOption::FullPathTitle);
+    }
+    folder_options_focus_order_.push_back(Hit{ Hit::Kind::FolderOptionsRestore, -1 });
+    folder_options_focus_order_.push_back(Hit{ Hit::Kind::FolderOptionsOk, -1 });
+    folder_options_focus_order_.push_back(Hit{ Hit::Kind::FolderOptionsApply, -1 });
+    folder_options_focus_order_.push_back(Hit{ Hit::Kind::FolderOptionsCancel, -1 });
+    if (folder_options_focus_ >= static_cast<int>(folder_options_focus_order_.size()))
+        folder_options_focus_ = static_cast<int>(folder_options_focus_order_.size()) - 1;
 }
 
 void ExplorerApp::position_menus()

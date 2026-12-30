@@ -50,7 +50,7 @@ void FakePlatform::put_dir(const std::wstring& full_path, uint64_t mtime, bool h
 }
 
 void FakePlatform::put_file(const std::wstring& full_path, uint64_t size, uint64_t mtime,
-                            bool hidden, const std::wstring& preview_text)
+                            bool hidden, const std::wstring& preview_text, bool system)
 {
     const std::wstring norm = core::normalize_path_lexical(full_path);
     const std::wstring parent = core::parent_path(norm);
@@ -70,7 +70,7 @@ void FakePlatform::put_file(const std::wstring& full_path, uint64_t size, uint64
     e.size = size;
     e.mtime = mtime;
     e.ctime = mtime;
-    e.attrs = 0x80 | (hidden ? 0x2u : 0u);
+    e.attrs = 0x80 | (hidden ? 0x2u : 0u) | (system ? 0x4u : 0u);
     list.push_back(std::move(e));
     if (!preview_text.empty())
         text_files_[key(norm)] = preview_text;
@@ -220,6 +220,10 @@ std::shared_ptr<core::CancelToken> FakePlatform::request_enum(uint64_t generatio
                                                                std::function<void(core::EnumResult)> done)
 {
     auto token = std::make_shared<core::CancelToken>();
+    if (defer_enums) {
+        pending_enums.push_back(PendingEnum{ generation, path, show_hidden, std::move(done) });
+        return token;
+    }
     core::EnumResult result;
     result.generation = generation;
     result.path = path;
@@ -229,6 +233,43 @@ std::shared_ptr<core::CancelToken> FakePlatform::request_enum(uint64_t generatio
     if (done)
         done(std::move(result));
     return token;
+}
+
+void FakePlatform::emit_partial_enum(size_t index, const std::vector<std::wstring>& names)
+{
+    if (index >= pending_enums.size())
+        return;
+    PendingEnum pe = pending_enums[index];
+    core::EnumResult result;
+    result.generation = pe.generation;
+    result.path = pe.path;
+    result.partial = true;
+    const auto* list = table(pe.path);
+    if (list) {
+        for (const auto& want : names) {
+            for (const auto& e : *list) {
+                if (core::iequals(e.name, want)) {
+                    result.entries.push_back(e);
+                    break;
+                }
+            }
+        }
+    }
+    if (pe.done)
+        pe.done(std::move(result));
+}
+
+void FakePlatform::finish_pending_enum(size_t index)
+{
+    if (index >= pending_enums.size())
+        return;
+    PendingEnum pe = pending_enums[index];
+    core::EnumResult result;
+    result.generation = pe.generation;
+    result.path = pe.path;
+    result.entries = enumerate_dir(pe.path, pe.show_hidden, result.error);
+    if (pe.done)
+        pe.done(std::move(result));
 }
 
 void FakePlatform::cancel_enum(const std::shared_ptr<core::CancelToken>& token)
@@ -1059,6 +1100,7 @@ bool FakePlatform::set_clipboard_files(const std::vector<std::wstring>& paths, b
 {
     clipboard = paths;
     clipboard_cut = cut;
+    ++clipboard_seq;
     ops_log.push_back(std::wstring(cut ? L"clipboard_cut:" : L"clipboard_copy:") + std::to_wstring(paths.size()));
     return true;
 }
@@ -1079,7 +1121,18 @@ bool FakePlatform::set_clipboard_text(const std::wstring& text)
     return true;
 }
 
-void FakePlatform::open_path(const std::wstring& path) { ops_log.push_back(L"open:" + path); }
+core::OpResult FakePlatform::open_path(const std::wstring& path)
+{
+    ops_log.push_back(L"open:" + path);
+    core::OpResult result;
+    if (fail_open) {
+        result.error = fail_open_error;
+        return result;
+    }
+    result.ok = true;
+    result.path = path;
+    return result;
+}
 void FakePlatform::open_with(const std::wstring& path) { ops_log.push_back(L"open_with:" + path); }
 void FakePlatform::show_properties(const std::wstring& path) { ops_log.push_back(L"properties:" + path); }
 void FakePlatform::show_in_explorer(const std::wstring& path) { ops_log.push_back(L"explorer:" + path); }

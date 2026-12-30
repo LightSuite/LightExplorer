@@ -137,6 +137,11 @@ struct Settings {
     int group_field = static_cast<int>(GroupField::None);
     bool show_hidden = false;
     bool show_extensions = false;
+    bool hide_os_files = true;      // hide FILE_ATTRIBUTE_SYSTEM entries when hidden files are shown
+    bool always_show_icons = false; // "Always show icons, never thumbnails"
+    bool single_click = false;      // single-click to open items (point to select) vs double-click
+    bool open_new_window = false;   // "Open each folder in its own window"
+    bool full_path_title = false;   // "Display the full path in the title bar"
     bool show_nav_pane = true;
     bool compact_view = false;
     bool item_check_boxes = false;
@@ -259,6 +264,62 @@ const wchar_t* column_label(ColumnId id);
 bool column_is_sortable(ColumnId id);
 SortField column_sort_field(ColumnId id);
 std::wstring tab_title_for(const std::wstring& path, const std::vector<DriveInfo>& drives);
+
+// ---- Folder Options dialog (Windows Folder Options style, pure state) ----
+// Real behaviors only: every field maps to a persisted Settings value and a live UI effect.
+struct FolderOptions {
+    bool open_new_window = false;
+    bool single_click = false;
+    bool show_hidden = false;
+    bool hide_extensions = true;  // inverse of Settings::show_extensions
+    bool hide_os_files = true;
+    bool always_show_icons = false;
+    bool compact_view = false;
+    bool item_check_boxes = false;
+    bool full_path_title = false;
+};
+FolderOptions default_folder_options();
+FolderOptions folder_options_from_settings(const Settings& settings);
+void apply_folder_options(Settings& settings, const FolderOptions& options);
+bool folder_options_equal(const FolderOptions& a, const FolderOptions& b);
+
+// ---- launch / activation decision ----
+// Windows middle-clicking a taskbar button launches the app's pinned/Start Menu shortcut in a
+// new process (the shell does not deliver a click message to the window); a normal click
+// activates the existing taskbar button instead. The installer therefore stamps the shortcuts
+// with --new-window, while a bare second launch (e.g. Explorer double-click / Start menu on a
+// legacy shortcut) keeps the taskbar-click toggle/restore behavior. --navigate is forwarded
+// separately before this decision (background navigation to the existing window).
+struct LaunchDecision {
+    bool create_window = false;
+    bool forward_path = false;   // forward the start path to the existing window
+    bool toggle_existing = false;  // restore/foreground or minimize (bare taskbar-like click)
+};
+LaunchDecision decide_launch(bool existing_instance, bool new_window, bool has_start_path, bool picker);
+// Secondary windows (--new-window while another instance is alive) still persist shared
+// preferences (Folder Options, columns, pinned) but must not clobber the primary window's
+// session (placement, tabs, active tab) in the shared settings.ini.
+void merge_secondary_settings(Settings& incoming, const Settings& disk);
+// Shared (cross-window) preferences vs per-window session fields. Shared preferences are
+// merged read-modify-write against disk on every save using the caller's last-loaded baseline
+// so one window never clobbers another window's changes; session fields stay with the primary
+// window (secondary windows preserve the primary's placement/tabs from disk).
+void merge_shared_settings(Settings& incoming, const Settings& disk);
+Settings merge_settings_on_save(const Settings& incoming, const Settings& disk,
+                                const Settings& baseline, bool secondary, bool have_baseline);
+// Unique atomic-write temp sibling (path + ".tmp.<pid>.<tid>.<seq>") so concurrent windows
+// never race on a shared fixed temp file.
+std::wstring unique_temp_file_path(const std::wstring& path, unsigned long pid, unsigned long tid,
+                                   uint64_t seq);
+// Command-line quoting for spawning a new window (`--new-window --path <folder>`), including
+// trailing-backslash drive roots (`C:\`) that would otherwise escape the closing quote.
+std::wstring quote_command_line_arg(const std::wstring& arg);
+std::wstring new_window_command_args(const std::wstring& path);
+// Sidebar rows are single-click navigation: keyboard activation & typeahead live alongside.
+bool is_nav_row_activation_key(int vk);
+// Single-click point-to-select requires a settled view (no async batch/search rebuilding it).
+bool hover_select_allowed(bool single_click, bool loading, bool entries_dirty, bool search_loading,
+                          bool marquee, bool button_down, bool overlay_or_edit, bool armed_fresh_move);
 
 // ---- settings ----
 void settings_clamp(Settings& settings);
