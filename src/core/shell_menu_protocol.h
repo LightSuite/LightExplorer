@@ -16,6 +16,7 @@ enum class ShellMenuRequestType : uint8_t {
     Enumerate = 1,
     Invoke = 2,
     Quit = 3,
+    EnumerateSubmenu = 4,
 };
 
 struct ShellMenuRequest {
@@ -23,6 +24,7 @@ struct ShellMenuRequest {
     uint64_t owner_hwnd = 0;  // UI window handle value (used only to position the helper's owner)
     std::wstring folder_path;
     std::vector<std::wstring> paths;
+    std::vector<uint32_t> submenu_path;
     uint32_t command_id = 0;
 };
 

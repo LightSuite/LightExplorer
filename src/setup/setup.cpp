@@ -64,12 +64,14 @@ struct Options {
     int opt_launch = -1;
     int opt_default_manager = -1;
     int opt_taskbar = -1;
+    int opt_folder_verb = -1;
 };
 
 struct InstallChoices {
     bool desktop = true;
     bool startmenu = true;
     bool default_manager = true;
+    bool folder_verb = true;
     bool taskbar = true;
     bool launch = true;
 };
@@ -77,6 +79,7 @@ struct InstallChoices {
 struct DetectedState {
     bool installed_before = false;
     bool default_manager_owned = false;
+    bool folder_verb_registered = true;
 };
 
 const wchar_t* kAppName = L"LightExplorer";
@@ -430,6 +433,8 @@ Options parse_args()
             else if (arg == L"--default-manager" || arg == L"--explorer-on") o.opt_default_manager = 1;
             else if (arg == L"--no-taskbar") o.opt_taskbar = 0;
             else if (arg == L"--taskbar") o.opt_taskbar = 1;
+            else if (arg == L"--no-folder-verb") o.opt_folder_verb = 0;
+            else if (arg == L"--folder-verb") o.opt_folder_verb = 1;
             else if (arg == L"--no-shell") {
                 o.legacy_no_shell = true;
                 o.opt_default_manager = 0;
@@ -487,6 +492,11 @@ DetectedState detect_state(const std::wstring& dir)
         reg_key_exists(HKEY_CURRENT_USER, kIntegrationBackupKey) ||
         dir_cmd.find(L"LightExplorer") != std::wstring::npos ||
         drive_cmd.find(L"LightExplorer") != std::wstring::npos || dir_shell == kDefaultClass;
+    // Preserve the user's "Add 'Open in LightExplorer' to folder menu" toggle across installs:
+    // if the verb keys are absent on an existing install, keep them disabled.
+    d.folder_verb_registered = reg_key_exists(HKEY_CURRENT_USER, kVerbDir) ||
+                               reg_key_exists(HKEY_CURRENT_USER, kVerbBg) ||
+                               reg_key_exists(HKEY_CURRENT_USER, kVerbDrive);
     return d;
 }
 
@@ -498,6 +508,8 @@ InstallChoices resolve_choices(const Options& o, const DetectedState& d)
     c.launch = o.opt_launch >= 0 ? o.opt_launch == 1 : true;
     const bool auto_default_manager = d.installed_before ? d.default_manager_owned : true;
     c.default_manager = o.opt_default_manager >= 0 ? o.opt_default_manager == 1 : auto_default_manager;
+    c.folder_verb = o.opt_folder_verb >= 0 ? o.opt_folder_verb == 1
+                                           : (d.installed_before ? d.folder_verb_registered : true);
     c.taskbar = o.opt_taskbar >= 0 ? o.opt_taskbar == 1 : true;
     return c;
 }
@@ -668,8 +680,14 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     if (file_exists(exe)) {
         if (c.default_manager) {
             // Taskbar takeover is handled explicitly below (or skipped with --no-taskbar).
+            // Preserve a user-disabled folder verb across upgrades instead of re-adding it.
+            std::wstring extra;
+            if (!c.taskbar)
+                extra += L" --no-taskbar-pin";
+            if (!c.folder_verb)
+                extra += L" --no-folder-verb";
             default_manager_ok = run_installed_explorer_flag(
-                exe, L"--explorer-on", c.taskbar ? nullptr : L"--no-taskbar-pin");
+                exe, L"--explorer-on", extra.empty() ? nullptr : extra.c_str());
             if (!default_manager_ok) {
                 add_warning(L"Could not set LightExplorer as the default file manager; Windows Explorer remains the default.");
                 console_line(L"SETUP_WARN explorer_on");

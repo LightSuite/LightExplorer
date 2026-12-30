@@ -23,8 +23,10 @@ public:
     // width/height describe the off-screen surface; origin_x/origin_y let a
     // small surface cover a dirty sub-rect of the client while all draw calls
     // keep using absolute client coordinates (they are clipped to the surface).
+    // `clear = false` skips the initial background fill when the caller paints every pixel
+    // (full-window host frame where ExplorerApp::paint fills the base itself).
     bool begin(HDC target, int width, int height, COLORREF background, int dpi,
-               int origin_x = 0, int origin_y = 0);
+               int origin_x = 0, int origin_y = 0, bool clear = true);
     void end(int x, int y);
     void discard();
 
@@ -54,6 +56,9 @@ public:
     // Source-over fill of a solid colour with 0..255 alpha (marquee band, overlays).
     void fill_rect_alpha(int l, int t, int r, int b, COLORREF color, int alpha);
     void round_fill(int l, int t, int r, int b, int radius, COLORREF color);
+    // Rounded rect with selectable corners (top/bottom command-bar caps inside a menu panel).
+    void round_fill_corners(int l, int t, int r, int b, int radius, COLORREF color,
+                            bool round_tl, bool round_tr, bool round_br, bool round_bl);
     // Solid fill clipped only by a rounded top-right outer window corner (caption hover).
     void fill_rect_top_right_rounded(int l, int t, int r, int b, int radius, COLORREF color);
     // Anti-aliased rounded rect filled with a vertical gradient (top -> bottom).

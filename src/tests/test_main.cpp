@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "core/caret_blink.h"
+#include "core/file_change.h"
 #include "core/model.h"
 #include "core/ooxml.h"
 #include "core/picker_protocol.h"
@@ -437,6 +438,7 @@ void test_names_selection_settings()
     s.show_nav_pane = false;
     s.compact_view = true;
     s.item_check_boxes = true;
+    s.context_menu_modern = true;
     s.details_pane = true;
     s.preview_pane = false;
     s.nav_pane_width = 260;
@@ -452,7 +454,8 @@ void test_names_selection_settings()
               parsed.group_field == static_cast<int>(core::GroupField::Type), "settings.view");
     check(parsed.show_hidden && parsed.show_extensions && parsed.details_pane && !parsed.preview_pane,
           "settings.flags");
-    check(!parsed.show_nav_pane && parsed.compact_view && parsed.item_check_boxes, "settings.show_menu_flags");
+    check(!parsed.show_nav_pane && parsed.compact_view && parsed.item_check_boxes &&
+              parsed.context_menu_modern, "settings.show_menu_flags");
     check(parsed.nav_pane_width == 260 && parsed.pane_width == 340 && parsed.theme_mode == 2, "settings.metrics");
     check(core::settings_serialize(s).find(L"nav_pane_width=260") != std::wstring::npos, "settings.nav_key");
     check(core::settings_parse(L"nav_width=300\n").nav_pane_width == 300, "settings.nav_legacy_key");
@@ -1347,6 +1350,15 @@ void test_shell_menu_protocol()
               core::decode_shell_menu_request(invoke_bytes.data(), invoke_bytes.size(), invoke_back) &&
               invoke_back.type == core::ShellMenuRequestType::Invoke && invoke_back.command_id == 42,
           "shellmenu.request_roundtrip");
+    core::ShellMenuRequest submenu_req;
+    submenu_req.type = core::ShellMenuRequestType::EnumerateSubmenu;
+    submenu_req.submenu_path = { 5, 2 };
+    const auto submenu_bytes = core::encode_shell_menu_request(submenu_req);
+    core::ShellMenuRequest submenu_back;
+    check(core::decode_shell_menu_request(submenu_bytes.data(), submenu_bytes.size(), submenu_back) &&
+              submenu_back.type == core::ShellMenuRequestType::EnumerateSubmenu &&
+              submenu_back.submenu_path == submenu_req.submenu_path,
+          "shellmenu.submenu_request_roundtrip");
     const uint8_t bad_type[] = { 99 };
     core::ShellMenuRequest bad_req;
     check(!core::decode_shell_menu_request(bad_type, sizeof(bad_type), bad_req),
@@ -1356,6 +1368,7 @@ void test_shell_menu_protocol()
     open.label = L"Open";
     open.shortcut = L"Enter";
     open.command_id = 7;
+    open.menu_index = 5;
     open.icon_w = 2;
     open.icon_h = 1;
     open.icon_bgra = { 0xFF112233u, 0x80445566u };
@@ -1366,6 +1379,8 @@ void test_shell_menu_protocol()
     sub.enabled = false;
     sub.checked = true;
     sub.radio = true;
+    sub.has_submenu = true;
+    sub.menu_index = 2;
     core::ShellMenuEntry child;
     child.label = L"Notepad";
     child.command_id = 11;
@@ -1376,9 +1391,10 @@ void test_shell_menu_protocol()
     std::vector<core::ShellMenuEntry> back;
     const bool entries_ok = core::decode_shell_menu_entries(enc.data(), enc.size(), ok, back);
     check(entries_ok && ok && back.size() == 3 && back[0].label == L"Open" &&
-              back[0].shortcut == L"Enter" && back[0].command_id == 7 && back[0].icon_w == 2 &&
-              back[0].icon_h == 1 && back[0].icon_bgra == open.icon_bgra && back[1].separator &&
-              back[2].label == L"Open with" && !back[2].enabled && back[2].checked && back[2].radio &&
+              back[0].shortcut == L"Enter" && back[0].command_id == 7 && back[0].menu_index == 5 &&
+              back[0].icon_w == 2 && back[0].icon_h == 1 && back[0].icon_bgra == open.icon_bgra &&
+              back[1].separator && back[2].label == L"Open with" && !back[2].enabled &&
+              back[2].checked && back[2].radio && back[2].has_submenu && back[2].menu_index == 2 &&
               back[2].submenu.size() == 1 && back[2].submenu[0].label == L"Notepad" &&
               back[2].submenu[0].command_id == 11,
           "shellmenu.entries_roundtrip");
@@ -1391,13 +1407,35 @@ void test_shell_menu_protocol()
           "shellmenu.entries_reject_truncated_trailing");
     // Icon pixel count must match w*h (rejects corrupt/hostile payloads before allocation).
     std::vector<uint8_t> bad_icon = enc;
-    // header/first entry: ok(1) + count(4) + flags(1) + command(4) + label len(4)+"Open"(8) +
-    // shortcut len(4)+"Enter"(10) + icon_w(4)+icon_h(4)+pixels(4) -> patch pixels to 3.
-    const size_t pixel_count_off = 1 + 4 + 1 + 4 + 4 + 8 + 4 + 10 + 4 + 4;
+    // bytes before first entry's pixels field: ok(1) + count(4) + flags(1) + command(4) +
+    // menu_index(4) + label-len(4)+"Open"(8) + shortcut-len(4)+"Enter"(10) + icon_w(4)+icon_h(4).
+    const size_t pixel_count_off = 1 + 4 + 1 + 4 + 4 + 4 + 8 + 4 + 10 + 4 + 4;
     bad_icon[pixel_count_off] = 3;
     check(!core::decode_shell_menu_entries(bad_icon.data(), bad_icon.size(), fail_ok, fail_entries) &&
               !core::decode_shell_menu_invoke_reply(bad_type, sizeof(bad_type), fail_ok),
           "shellmenu.entries_reject_bad_icon");
+}
+
+void test_file_change()
+{
+    using core::FileChangeKind;
+    const std::wstring folder = L"C:\\Users\\Alex\\Music";
+    check(core::file_change_affects_folder(FileChangeKind::Delete, L"C:\\Users\\Alex\\Music\\a.mp3", L"", folder),
+          "filechange.delete_parent");
+    check(core::file_change_affects_folder(FileChangeKind::Create, L"c:/users/alex/music/b.mp3", L"", folder) &&
+              core::file_change_affects_folder(FileChangeKind::UpdateItem,
+                                               L"C:\\Users\\Alex\\Music\\sub\\c.mp3", L"", folder) == false,
+          "filechange.case_slash_and_subdir");
+    check(core::file_change_affects_folder(FileChangeKind::RenameItem, L"C:\\Users\\Alex\\Documents\\x.mp3",
+                                           L"C:\\Users\\Alex\\Music\\x.mp3", folder) &&
+              core::file_change_affects_folder(FileChangeKind::RenameFolder, L"C:\\Users\\Alex\\Music\\OldName",
+                                               L"C:\\Users\\Alex\\NewName", folder),
+          "filechange.rename_either_parent");
+    check(core::file_change_affects_folder(FileChangeKind::UpdateDir, L"C:\\Users\\Alex\\Music\\", L"", folder) &&
+              !core::file_change_affects_folder(FileChangeKind::UpdateDir, L"C:\\Users\\Alex\\Pictures", L"", folder) &&
+              !core::file_change_affects_folder(FileChangeKind::Delete, L"C:\\Users\\Alex\\Pictures\\x.mp3", L"", folder) &&
+              !core::file_change_affects_folder(FileChangeKind::Delete, L"C:\\Users\\Alex\\Music\\x.mp3", L"", L"::thispc"),
+          "filechange.update_dir_and_nonmatch");
 }
 
 void test_preview_formats()
@@ -1854,6 +1892,7 @@ int wmain()
     test_explorer_integration_cli();
     test_update_helpers();
     test_shell_menu_protocol();
+    test_file_change();
     test_preview_formats();
     test_zip_ooxml();
     if (g_fails > 0) {

@@ -337,6 +337,20 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
         t.menu_chevron = blend_color(t.menu_text, t.menu_bg, 0.36);
         t.menu_disabled = RGB(124, 124, 124);
         t.menu_shortcut = RGB(160, 160, 160);
+        t.menu_classic_bg = RGB(43, 43, 43);
+        t.menu_classic_border = RGB(58, 58, 58);
+        t.menu_classic_sep = RGB(58, 58, 58);
+        t.menu_classic_text = RGB(242, 242, 242);
+        t.menu_classic_hover = RGB(62, 62, 62);
+        t.menu_modern_bg = RGB(44, 44, 44);
+        t.menu_modern_border = RGB(58, 58, 58);
+        t.menu_modern_sep = RGB(58, 58, 58);
+        t.menu_modern_text = RGB(242, 242, 242);
+        t.menu_modern_shortcut = RGB(160, 160, 160);
+        t.menu_modern_hover = RGB(58, 58, 58);
+        t.menu_modern_bar_bg = RGB(39, 39, 39);
+        t.menu_modern_bar_divider = RGB(58, 58, 58);
+        t.menu_shadow_ink = RGB(0, 0, 0);
         t.menu_shadow_far = RGB(20, 20, 22);
         t.menu_shadow_outer = RGB(24, 24, 26);
         t.menu_shadow_inner = RGB(32, 33, 35);
@@ -481,6 +495,22 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
     t.menu_chevron = blend_color(t.menu_text, t.menu_bg, 0.30);
     t.menu_disabled = RGB(160, 160, 160);
     t.menu_shortcut = RGB(96, 96, 96);
+    // Reference captures (Win11 light): classic #F9F9F9/#E5E5E5/6px; modern acrylic #FCFCFC,
+    // rgba(0,0,0,.06) border, #EDEDED separators, #1A1A1A text, #605E5E shortcuts, #F6F6F6 bar.
+    t.menu_classic_bg = RGB(249, 249, 249);
+    t.menu_classic_border = RGB(229, 229, 229);
+    t.menu_classic_sep = RGB(229, 229, 229);
+    t.menu_classic_text = RGB(0, 0, 0);
+    t.menu_classic_hover = RGB(229, 229, 229);
+    t.menu_modern_bg = RGB(252, 252, 252);
+    t.menu_modern_border = RGB(237, 237, 237);
+    t.menu_modern_sep = RGB(237, 237, 237);
+    t.menu_modern_text = RGB(26, 26, 26);
+    t.menu_modern_shortcut = RGB(96, 94, 94);
+    t.menu_modern_hover = RGB(242, 242, 242);
+    t.menu_modern_bar_bg = RGB(246, 246, 246);
+    t.menu_modern_bar_divider = RGB(232, 232, 232);
+    t.menu_shadow_ink = RGB(0, 0, 0);
     t.menu_shadow_far = blend_color(blend_color(white, t.menu_text, 0.035), system_accent, 0.03);
     t.menu_shadow_outer = blend_color(blend_color(white, t.menu_text, 0.07), system_accent, 0.03);
     t.menu_shadow_inner = blend_color(blend_color(white, t.menu_text, 0.115), system_accent, 0.03);

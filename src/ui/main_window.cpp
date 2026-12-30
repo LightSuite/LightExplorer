@@ -4,10 +4,12 @@
 
 #include <oleacc.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <windowsx.h>
 
 #include "app_version.h"
+#include "core/file_change.h"
 #include "core/model.h"
 #include "core/ui_scale.h"
 #include "explorer_app.h"
@@ -35,6 +37,11 @@ constexpr UINT kCoalesceInvalidateMs = 15;  // batch async icon/thumbnail comple
 constexpr UINT_PTR kCaretTimerId = 6;
 constexpr UINT kCaretTimerMs = 50;           // centralized blink tick for all text edits
 constexpr UINT_PTR kPreviewTimerId = 7;      // debounced PDF/AI/Office vector re-render settle
+constexpr UINT kWmShellChange = WM_APP + 2;  // SHChangeNotifyRegister notifications
+constexpr UINT kWmFolderWatch = WM_APP + 3;  // ReadDirectoryChanges-style active folder watcher
+constexpr UINT_PTR kShellRefreshTimerId = 8;
+constexpr UINT kShellRefreshDebounceMs = 60; // coalesce shell event bursts
+constexpr UINT kShellRefreshDuringRenameMs = 200;  // defer while inline rename owns keys
 
 bool system_animations_enabled()
 {
@@ -320,6 +327,11 @@ MainWindow::MainWindow(HINSTANCE instance, bool dev, std::wstring start_path, in
 
 MainWindow::~MainWindow()
 {
+    stop_folder_watcher();
+    if (shell_notify_register_) {
+        SHChangeNotifyDeregister(shell_notify_register_);
+        shell_notify_register_ = 0;
+    }
     if (accessible_) {
         accessible_->Release();
         accessible_ = nullptr;
@@ -409,17 +421,8 @@ bool MainWindow::create()
     RECT client{};
     GetClientRect(hwnd_, &client);
     app_->set_size(std::max<int>(320, client.right - client.left), std::max<int>(240, client.bottom - client.top));
-    app_->set_invalidate_callback([this]() {
-        if (coalesce_timer_) {
-            KillTimer(hwnd_, kCoalesceInvalidateTimerId);
-            coalesce_timer_ = 0;
-        }
-        if (hwnd_)
-            InvalidateRect(hwnd_, nullptr, FALSE);
-        sync_animation_timer();
-        sync_caret_timer();
-        sync_preview_timer();
-    });
+    app_->set_invalidate_callback([this]() { invalidate_client(nullptr); });
+    app_->set_invalidate_rect_callback([this](const RECT& r) { invalidate_client(&r); });
     app_->set_taskbar_visibility_callback([this](bool visible) { apply_taskbar_visibility(visible); });
     app_->set_async_invalidate_callback([this]() {
         if (!hwnd_ || closing_)
@@ -548,7 +551,179 @@ bool MainWindow::create()
         app_->lightlink_tick();
         SetTimer(hwnd_, kLightLinkTimerId, kLightLinkIntervalMs, nullptr);
     }
+    register_shell_watch();
+    start_folder_watcher();
+    sync_folder_watch_path();
     return true;
+}
+
+void MainWindow::register_shell_watch()
+{
+    if (!hwnd_ || shell_notify_register_)
+        return;
+    PIDLIST_ABSOLUTE desktop = nullptr;
+    if (FAILED(SHGetSpecialFolderLocation(hwnd_, CSIDL_DESKTOP, &desktop)) || !desktop)
+        return;
+    SHChangeNotifyEntry entry{};
+    entry.pidl = desktop;
+    entry.fRecursive = TRUE;
+    shell_notify_register_ = SHChangeNotifyRegister(
+        hwnd_, SHCNRF_ShellLevel | SHCNRF_InterruptLevel | SHCNRF_NewDelivery, SHCNE_DISKEVENTS,
+        kWmShellChange, 1, &entry);
+    CoTaskMemFree(desktop);
+}
+
+void MainWindow::handle_shell_change(WPARAM wparam, LPARAM lparam)
+{
+    if (!app_ || closing_ || destroyed_ || !wparam || !lparam || app_->tab_count() == 0)
+        return;
+    // SHCNRF_NewDelivery: wParam is the shared-memory handle and lParam the sender process id;
+    // SHChangeNotification_Lock yields the two PIDLs and the actual event mask safely (using a
+    // hand-rolled SHNOTIFYSTRUCT pointer here crashed on real shell notifications).
+    LONG event_mask = 0;
+    PIDLIST_ABSOLUTE* pidls = nullptr;
+    const HANDLE lock = SHChangeNotification_Lock(reinterpret_cast<HANDLE>(wparam),
+                                                  static_cast<DWORD>(lparam), &pidls, &event_mask);
+    if (!lock || !pidls)
+        return;
+    std::wstring item1, item2;
+    wchar_t buf[MAX_PATH * 4]{};
+    if (pidls[0] && SHGetPathFromIDListW(pidls[0], buf))
+        item1 = buf;
+    if (pidls[1] && SHGetPathFromIDListW(pidls[1], buf))
+        item2 = buf;
+    SHChangeNotification_Unlock(lock);
+    const std::wstring folder = app_->tab().path;
+    if (folder.empty() || core::is_this_pc(folder))
+        return;
+    const uint32_t mask = static_cast<uint32_t>(event_mask);
+    struct BitKind {
+        decltype(SHCNE_DELETE) bit;
+        core::FileChangeKind kind;
+    };
+    static const BitKind kBits[] = {
+        { SHCNE_DELETE, core::FileChangeKind::Delete },
+        { SHCNE_CREATE, core::FileChangeKind::Create },
+        { SHCNE_MKDIR, core::FileChangeKind::Mkdir },
+        { SHCNE_RMDIR, core::FileChangeKind::Rmdir },
+        { SHCNE_UPDATEITEM, core::FileChangeKind::UpdateItem },
+        { SHCNE_ATTRIBUTES, core::FileChangeKind::Attributes },
+        { SHCNE_UPDATEDIR, core::FileChangeKind::UpdateDir },
+        { SHCNE_RENAMEITEM, core::FileChangeKind::RenameItem },
+        { SHCNE_RENAMEFOLDER, core::FileChangeKind::RenameFolder },
+    };
+    bool affects = false;
+    for (const BitKind& bk : kBits) {
+        if ((mask & static_cast<uint32_t>(bk.bit)) != 0 &&
+            core::file_change_affects_folder(bk.kind, item1, item2, folder)) {
+            affects = true;
+            break;
+        }
+    }
+    if (!affects)
+        return;
+    schedule_shell_refresh();
+}
+
+void MainWindow::schedule_shell_refresh()
+{
+    if (!hwnd_ || !app_ || closing_ || destroyed_ || app_->tab_count() == 0)
+        return;
+    shell_refresh_path_ = app_->tab().path;
+    // Restart the short debounce window so a burst (delete + update + directory change)
+    // triggers one refresh; never refresh while an inline rename owns the keyboard.
+    if (shell_refresh_timer_)
+        KillTimer(hwnd_, kShellRefreshTimerId);
+    const UINT delay = app_->rename_active() ? kShellRefreshDuringRenameMs : kShellRefreshDebounceMs;
+    shell_refresh_timer_ = SetTimer(hwnd_, kShellRefreshTimerId, delay, nullptr);
+}
+
+void MainWindow::sync_folder_watch_path()
+{
+    if (!app_ || app_->tab_count() == 0)
+        return;
+    std::wstring path = app_->tab().path;
+    if (path.empty() || core::is_this_pc(path) ||
+        (path.size() >= 2 && path[0] == L':' && path[1] == L':'))
+        path.clear();
+    std::lock_guard<std::mutex> lk(folder_watch_mu_);
+    if (folder_watch_path_ == path)
+        return;
+    folder_watch_path_ = std::move(path);
+    if (folder_watch_wake_)
+        SetEvent(folder_watch_wake_);
+}
+
+void MainWindow::start_folder_watcher()
+{
+    if (folder_watch_thread_.joinable())
+        return;
+    folder_watch_wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    folder_watch_stop_.store(false);
+    auto channel = channel_;
+    folder_watch_thread_ = std::thread([this, channel]() {
+        const DWORD kFilter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                              FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE |
+                              FILE_NOTIFY_CHANGE_ATTRIBUTES;
+        while (!folder_watch_stop_.load()) {
+            std::wstring path;
+            {
+                std::lock_guard<std::mutex> lk(folder_watch_mu_);
+                path = folder_watch_path_;
+            }
+            if (path.empty()) {
+                WaitForSingleObject(folder_watch_wake_, 500);
+                continue;
+            }
+            HANDLE change = FindFirstChangeNotificationW(path.c_str(), FALSE, kFilter);
+            if (change == INVALID_HANDLE_VALUE) {
+                WaitForSingleObject(folder_watch_wake_, 500);
+                continue;
+            }
+            while (!folder_watch_stop_.load()) {
+                {
+                    std::lock_guard<std::mutex> lk(folder_watch_mu_);
+                    if (folder_watch_path_ != path)
+                        break;
+                }
+                HANDLE handles[2] = { folder_watch_wake_, change };
+                const DWORD w = WaitForMultipleObjects(2, handles, FALSE, 400);
+                if (w == WAIT_OBJECT_0) {
+                    std::lock_guard<std::mutex> lk(folder_watch_mu_);
+                    if (folder_watch_path_ != path)
+                        break;
+                    continue;
+                }
+                if (w == WAIT_OBJECT_0 + 1 && !folder_watch_stop_.load()) {
+                    const HWND target = channel ? channel->load() : nullptr;
+                    if (target)
+                        PostMessageW(target, kWmFolderWatch, 0, 0);
+                    if (!FindNextChangeNotification(change))
+                        break;
+                }
+            }
+            FindCloseChangeNotification(change);
+        }
+    });
+}
+
+void MainWindow::stop_folder_watcher()
+{
+    if (!folder_watch_thread_.joinable()) {
+        if (folder_watch_wake_) {
+            CloseHandle(folder_watch_wake_);
+            folder_watch_wake_ = nullptr;
+        }
+        return;
+    }
+    folder_watch_stop_.store(true);
+    if (folder_watch_wake_)
+        SetEvent(folder_watch_wake_);
+    folder_watch_thread_.join();
+    if (folder_watch_wake_) {
+        CloseHandle(folder_watch_wake_);
+        folder_watch_wake_ = nullptr;
+    }
 }
 
 int MainWindow::run()
@@ -754,18 +929,42 @@ void MainWindow::sync_resolution_scale(int monitor_dpi, const RECT* suggested)
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void MainWindow::paint(HDC hdc)
+void MainWindow::invalidate_client(const RECT* rect)
+{
+    if (!hwnd_ || closing_)
+        return;
+    if (rect) {
+        if (rect->right <= rect->left || rect->bottom <= rect->top)
+            return;
+        InvalidateRect(hwnd_, rect, FALSE);
+    } else {
+        if (coalesce_timer_) {
+            KillTimer(hwnd_, kCoalesceInvalidateTimerId);
+            coalesce_timer_ = 0;
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    sync_animation_timer();
+    sync_caret_timer();
+    sync_preview_timer();
+}
+
+void MainWindow::paint(HDC hdc, const RECT& update)
 {
     if (!app_)
         return;
     RECT rc{};
     GetClientRect(hwnd_, &rc);
-    const int w = rc.right - rc.left;
-    const int h = rc.bottom - rc.top;
+    RECT dirty{};
+    if (!IntersectRect(&dirty, &rc, &update))
+        return;
+    const int w = dirty.right - dirty.left;
+    const int h = dirty.bottom - dirty.top;
     if (w <= 0 || h <= 0)
         return;
     if (app_->dpi() != dpi_)
         app_->set_dpi(dpi_);
+    sync_folder_watch_path();
     if (picker_mode_ == 0) {
         // Folder Options > "Display the full path in the title bar" (synced with navigation).
         const std::wstring title = app_->window_title();
@@ -774,11 +973,14 @@ void MainWindow::paint(HDC hdc)
             SetWindowTextW(hwnd_, title.c_str());
         }
     }
+    // Dirty-rect double buffer: ExplorerApp::paint fills the base itself, so the canvas only
+    // covers the update rect (Canvas origin keeps absolute client coordinates) and the initial
+    // full-surface clear is skipped (no redundant framebuffer clear per frame).
     Canvas canvas;
-    if (!canvas.begin(hdc, w, h, app_->theme().base, dpi_))
+    if (!canvas.begin(hdc, w, h, app_->theme().base, dpi_, dirty.left, dirty.top, false))
         return;
     app_->paint(canvas);
-    canvas.end(0, 0);
+    canvas.end(dirty.left, dirty.top);
 }
 
 LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -837,7 +1039,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_NCPAINT:
         return 0;
     case WM_ACTIVATE:
-        if (LOWORD(wparam) == WA_INACTIVE && app_ && picker_mode_ == 0)
+        if (LOWORD(wparam) == WA_INACTIVE && app_)
             app_->window_deactivated();
         return 0;
     case WM_NCACTIVATE:
@@ -894,11 +1096,17 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd_, &ps);
-        paint(hdc);
+        paint(hdc, ps.rcPaint);
         EndPaint(hwnd_, &ps);
         sync_preview_timer();
         return 0;
     }
+    case kWmShellChange:
+        handle_shell_change(wparam, lparam);
+        return 0;
+    case kWmFolderWatch:
+        schedule_shell_refresh();
+        return 0;
     case WM_SIZE: {
         if (app_) {
             const int w = LOWORD(lparam);
@@ -931,7 +1139,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_DPICHANGED: {
         sync_resolution_scale(HIWORD(wparam), reinterpret_cast<const RECT*>(lparam));
         apply_theme();
-        InvalidateRect(hwnd_, nullptr, TRUE);
+        InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
     case WM_SETCURSOR:
@@ -945,6 +1153,10 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
                     return TRUE;
                 }
+                if (app_->wants_ibeam_cursor()) {
+                    SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+                    return TRUE;
+                }
                 if (app_->wants_hand_cursor()) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
                     return TRUE;
@@ -955,6 +1167,26 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         }
         break;
     case WM_TIMER:
+        if (wparam == kShellRefreshTimerId) {
+            if (shell_refresh_timer_) {
+                KillTimer(hwnd_, kShellRefreshTimerId);
+                shell_refresh_timer_ = 0;
+            }
+            if (!app_ || closing_ || destroyed_ || app_->tab_count() == 0)
+                return 0;
+            if (!core::file_change_affects_folder(core::FileChangeKind::UpdateDir,
+                                                  shell_refresh_path_, L"", app_->tab().path))
+                return 0;
+            if (app_->rename_active()) {
+                shell_refresh_timer_ =
+                    SetTimer(hwnd_, kShellRefreshTimerId, kShellRefreshDuringRenameMs, nullptr);
+                return 0;
+            }
+            shell_refresh_path_.clear();
+            app_->refresh();
+            sync_accessible();
+            return 0;
+        }
         if (wparam == kAnimationTimerId) {
             if (app_)
                 app_->animation_tick();
@@ -972,7 +1204,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         }
         if (wparam == kCaretTimerId) {
             if (app_ && app_->caret_blinking())
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                app_->invalidate_caret();
             else {
                 KillTimer(hwnd_, kCaretTimerId);
                 caret_timer_ = 0;
@@ -1096,6 +1328,21 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (app_)
             app_->mouse_capture_lost();
         return 0;
+    case WM_MBUTTONDOWN:
+        if (app_)
+            app_->middle_click(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+        sync_accessible();
+        return 0;
+    case WM_XBUTTONDOWN:
+        if (app_) {
+            const WORD btn = GET_XBUTTON_WPARAM(wparam);
+            if (btn == XBUTTON1)
+                app_->go_back();
+            else if (btn == XBUTTON2)
+                app_->go_forward();
+        }
+        sync_accessible();
+        return TRUE;
     case WM_RBUTTONDOWN:
         if (app_) {
             app_->mouse_down(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), true,
@@ -1224,6 +1471,15 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     case WM_DESTROY:
         destroyed_ = true;
+        stop_folder_watcher();
+        if (shell_refresh_timer_) {
+            KillTimer(hwnd_, kShellRefreshTimerId);
+            shell_refresh_timer_ = 0;
+        }
+        if (shell_notify_register_) {
+            SHChangeNotifyDeregister(shell_notify_register_);
+            shell_notify_register_ = 0;
+        }
         if (animation_timer_) {
             KillTimer(hwnd_, kAnimationTimerId);
             animation_timer_ = 0;

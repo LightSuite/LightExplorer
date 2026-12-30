@@ -168,6 +168,13 @@ Hit ExplorerApp::hit_test(int x, int y) const
             const Menu& m = menus_[mi];
             if (!pt_in(m.rect, x, y))
                 continue;
+            if (m.command_bar && pt_in(m.command_bar_rect, x, y)) {
+                for (int bi = 0; bi < 5; ++bi) {
+                    if (pt_in(m.command_buttons[bi], x, y) && modern_context_bar_enabled(bi))
+                        return Hit{ Hit::Kind::MenuCmdBar, bi, static_cast<int>(mi) };
+                }
+                return Hit{};
+            }
             for (size_t i = 0; i < m.items.size(); ++i) {
                 const MenuItem& it = m.items[i];
                 if (it.kind == MenuItem::Kind::Item && pt_in(it.rect, x, y) && row_visible(m, it))
@@ -254,12 +261,14 @@ Hit ExplorerApp::hit_test(int x, int y) const
     // Navigation pane (divider hot zone wins over the row edge/content beside it).
     if (show_nav_pane_ && pt_in(layout_.nav_divider, x, y))
         return Hit{ Hit::Kind::NavDivider, -1 };
-    for (size_t i = 0; i < layout_.nav_rows.size(); ++i) {
-        const NavRow& row = layout_.nav_rows[i];
-        if (nav_hover_ && row.has_chevron && pt_in(row.chevron, x, y))
-            return Hit{ Hit::Kind::NavChevron, static_cast<int>(i) };
-        if (pt_in(row.rect, x, y))
-            return Hit{ Hit::Kind::NavRow, static_cast<int>(i) };
+    if (show_nav_pane_ && pt_in(layout_.nav_pane, x, y)) {
+        for (size_t i = 0; i < layout_.nav_rows.size(); ++i) {
+            const NavRow& row = layout_.nav_rows[i];
+            if (nav_hover_ && row.has_chevron && pt_in(row.chevron, x, y))
+                return Hit{ Hit::Kind::NavChevron, static_cast<int>(i) };
+            if (pt_in(row.rect, x, y))
+                return Hit{ Hit::Kind::NavRow, static_cast<int>(i) };
+        }
     }
 
     // Content/right pane divider (preview/details pane) wins over content/pane edges.
@@ -295,15 +304,8 @@ Hit ExplorerApp::hit_test(int x, int y) const
             }
             return Hit{};
         }
-        const int lx = x - vp.left;
-        const int ly = y - vp.top + t.scroll_y;
-        for (const auto& v : visuals_) {
-            if (v.header || v.item < 0)
-                continue;
-            if (lx >= v.rect.left && lx < v.rect.right && ly >= v.rect.top && ly < v.rect.bottom)
-                return Hit{ Hit::Kind::Item, v.item };
-        }
-        return Hit{};
+        const int idx = item_at(x, y);
+        return idx >= 0 ? Hit{ Hit::Kind::Item, idx } : Hit{};
     }
 
     // Right pane (preview) owns focus clicks; arrows are matched above.
@@ -736,9 +738,12 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
                             menus_.pop_back();
                         position_menus();
                         relayout();
+                        invalidate();  // popped submenu panel area needs a clean backdrop repaint
                     }
                 }
             }
+        } else if (h.kind == Hit::Kind::MenuCmdBar) {
+            pending_submenu_kind_ = MenuKind::None;
         } else if (h.kind == Hit::Kind::None) {
             bool inside_panel = false;
             for (const auto& m : menus_) {
@@ -753,6 +758,7 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
                     menus_.pop_back();
                 position_menus();
                 relayout();
+                invalidate();
             }
         }
         h = hit_test(x, y);
@@ -794,11 +800,10 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
             }
         }
     }
-    if (h.kind != hover_.kind || h.index != hover_.index) {
+    if (h.kind != hover_.kind || h.index != hover_.index || h.level != hover_.level) {
+        const Hit old = hover_;
         hover_ = h;
-        invalidate();
-    } else if (!menus_.empty()) {
-        invalidate();
+        invalidate_hit_change(old, h);
     }
 }
 
@@ -806,19 +811,21 @@ void ExplorerApp::mouse_leave()
 {
     mouse_ = { -1, -1 };
     Hit empty;
+    const Hit old = hover_;
     bool changed = hover_.kind != empty.kind || hover_.index != empty.index;
     hover_ = empty;
     hover_select_armed_ = false;
     if (nav_hover_) {
         nav_hover_ = false;
         changed = true;
+        invalidate_rect(layout_.nav_pane);
     }
     if (!tabs_.empty() && tab().hover_item != -1) {
         tab().hover_item = -1;
         changed = true;
     }
     if (changed)
-        invalidate();
+        invalidate_hit_change(old, empty);
 }
 
 void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click)
@@ -915,12 +922,54 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
     if (rename_active_) {
         const RECT edit = rename_edit_rect();
         if (pt_in(edit, x, y)) {
-            if (right)
+            if (right) {
                 open_edit_context_menu(x, y);
+                return;
+            }
+            const int text_left = static_cast<int>(edit.left) + S(6);
+            const int tx = std::max(0, x - text_left);
+            size_t best = 0;
+            int best_dist = tx;
+            for (size_t i = 1; i <= rename_text_.size(); ++i) {
+                const int w = static_cast<int>(text_measure(fonts_.item, rename_text_.substr(0, i)).cx);
+                const int dist = std::abs(w - tx);
+                if (dist <= best_dist) {
+                    best_dist = dist;
+                    best = i;
+                }
+            }
+            rename_cursor_ = best;
+            rename_replace_ = false;
+            rename_sel_len_ = 0;
+            reset_caret_clock();
+            invalidate_caret();
             return;
         }
-        commit_rename();
-        return;
+        // Commit and continue the same click (Explorer: clicking another control/item while
+        // renaming acts in one click instead of swallowing it to only dismiss the editor).
+        // If the edit actually renamed something, the reload is async: remember the clicked
+        // item so it becomes selected once the refreshed list lands (never a stray marquee).
+        std::wstring clicked_path;
+        if (!right && !tabs_.empty()) {
+            const Hit ch = hit_test(x, y);
+            if (ch.kind == Hit::Kind::Item && ch.index >= 0 &&
+                static_cast<size_t>(ch.index) < tab().arrangement.items.size()) {
+                const int ei = tab().arrangement.items[static_cast<size_t>(ch.index)].index;
+                if (ei >= 0 && static_cast<size_t>(ei) < tab().entries.size())
+                    clicked_path = tab().entries[static_cast<size_t>(ei)].path;
+            }
+        }
+        const bool reloaded = commit_rename();
+        if (reloaded) {
+            if (!clicked_path.empty()) {
+                pending_select_.clear();
+                pending_select_.push_back(clicked_path);
+            }
+            invalidate();
+            return;
+        }
+        if (tabs_.empty())
+            return;
     }
     if (!menus_.empty()) {
         if (right) {
@@ -938,6 +987,15 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             // item under the cursor; the click must never be swallowed.
         } else {
             const Hit h = hit_test(x, y);
+            if (h.kind == Hit::Kind::MenuCmdBar && h.index >= 0) {
+                if (!modern_context_bar_enabled(h.index))
+                    return;
+                pressed_ = h;
+                hover_ = h;
+                pending_submenu_kind_ = MenuKind::None;
+                invalidate();
+                return;
+            }
             if ((h.kind == Hit::Kind::MenuItem || h.kind == Hit::Kind::SubMenuItem) && h.index >= 0) {
                 const int level = h.kind == Hit::Kind::MenuItem ? 0 : h.level;
                 if (level >= 0 && static_cast<size_t>(level) < menus_.size() &&
@@ -1060,21 +1118,23 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             relayout();
         }
         const Hit h = hit_test(x, y);
+        if ((h.kind == Hit::Kind::Tab || h.kind == Hit::Kind::TabClose) && h.index >= 0 &&
+            static_cast<size_t>(h.index) < tabs_.size()) {
+            if (h.index != active_)
+                activate_tab(h.index);
+            tab_context_index_ = h.index;
+            open_menu(MenuKind::TabContext, POINT{ x, y }, true);
+            return;
+        }
         if (h.kind == Hit::Kind::NavRow && h.index >= 0 &&
             static_cast<size_t>(h.index) < layout_.nav_rows.size()) {
             const NavRow row = layout_.nav_rows[static_cast<size_t>(h.index)];
-            if (row.kind == NavRow::Kind::Quick && !row.path.empty()) {
+            if (!row.path.empty()) {
                 nav_context_path_ = row.path;
-                nav_context_is_quick_ = true;
+                nav_context_is_quick_ = row.kind == NavRow::Kind::Quick;
                 nav_context_is_file_ = row.is_file;
                 nav_context_is_default_ = row.folder_kind >= 0;
                 open_menu(MenuKind::NavContext, POINT{ x, y }, true);
-            } else {
-                nav_context_path_.clear();
-                nav_context_is_quick_ = false;
-                nav_context_is_file_ = false;
-                nav_context_is_default_ = false;
-                open_menu(MenuKind::NavRestoreContext, POINT{ x, y }, true);
             }
             return;
         }
@@ -1454,6 +1514,16 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
         invalidate();
         return;
     }
+    if (!right && pressed_.kind == Hit::Kind::MenuCmdBar) {
+        const Hit p = pressed_;
+        pressed_ = Hit{};
+        if (same_hit(hit_test(x, y), p)) {
+            activate_modern_context_bar(p.index);
+            return;
+        }
+        invalidate();
+        return;
+    }
     if (!right && (pressed_.kind == Hit::Kind::MenuItem || pressed_.kind == Hit::Kind::SubMenuItem)) {
         const Hit p = pressed_;
         pressed_ = Hit{};
@@ -1654,6 +1724,67 @@ void ExplorerApp::mouse_wheel(int delta, bool horizontal)
     }
 }
 
+void ExplorerApp::middle_click(int x, int y)
+{
+    if (tabs_.empty() || settings_active_ || columns_dialog_active_ || folder_options_active_)
+        return;
+    if (picker_mode_ != 0 && (picker_overwrite_active_ || picker_help_active_))
+        return;
+    if (!menus_.empty())
+        close_menus();
+    const Hit h = hit_test(x, y);
+    if (h.kind == Hit::Kind::Tab || h.kind == Hit::Kind::TabClose) {
+        if (h.index >= 0 && static_cast<size_t>(h.index) < tabs_.size())
+            close_tab(h.index);
+        return;
+    }
+    if (h.kind == Hit::Kind::Item && h.index >= 0 &&
+        static_cast<size_t>(h.index) < tab().arrangement.items.size()) {
+        const TabState& t = tab();
+        const int idx = t.arrangement.items[static_cast<size_t>(h.index)].index;
+        if (idx < 0 || static_cast<size_t>(idx) >= t.entries.size())
+            return;
+        const core::FileEntry entry = t.entries[static_cast<size_t>(idx)];
+        if (entry.is_dir && picker_mode_ == 0) {
+            open_in_new_tab(entry.path);
+        } else if (!entry.is_dir && picker_mode_ == 0) {
+            const core::OpResult r = platform_.open_path(entry.path);
+            if (!r.ok) {
+                report_operation_error(L"Unable to open item",
+                                       r.error.empty() ? L"Windows could not open this item." : r.error);
+            }
+        }
+        return;
+    }
+    if (h.kind == Hit::Kind::NavRow && h.index >= 0 && picker_mode_ == 0 &&
+        static_cast<size_t>(h.index) < layout_.nav_rows.size()) {
+        const NavRow row = layout_.nav_rows[static_cast<size_t>(h.index)];
+        switch (row.kind) {
+        case NavRow::Kind::Quick:
+            if (row.is_file) {
+                const core::OpResult r = platform_.open_path(row.path);
+                if (!r.ok) {
+                    report_operation_error(L"Unable to open item",
+                                           r.error.empty() ? L"Windows could not open this item." : r.error);
+                }
+            } else {
+                open_in_new_tab(row.path);
+            }
+            break;
+        case NavRow::Kind::Home:
+        case NavRow::Kind::Drive:
+        case NavRow::Kind::OneDrive:
+            open_in_new_tab(row.path);
+            break;
+        case NavRow::Kind::ThisPc:
+            open_in_new_tab(core::kThisPcPath);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
 {
     if (item_drag_pending_ || item_drag_active_) {
@@ -1779,6 +1910,42 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
             edit_copy_or_cut(true);
         else if ((ctrl && !alt && vk == 'V') || (shift && !ctrl && !alt && vk == VK_INSERT))
             paste_text_into_active_edit();
+        else if (!ctrl && !alt &&
+                 (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_HOME || vk == VK_END || vk == VK_DELETE)) {
+            const size_t len = rename_text_.size();
+            const size_t sel = rename_replace_ ? std::min(rename_sel_len_, len) : 0;
+            if (vk == VK_DELETE) {
+                if (sel > 0) {
+                    rename_text_.erase(0, sel);
+                    rename_replace_ = false;
+                    rename_sel_len_ = 0;
+                    rename_cursor_ = 0;
+                } else if (rename_cursor_ < len) {
+                    rename_text_.erase(rename_cursor_, 1);
+                }
+            } else if (vk == VK_HOME) {
+                rename_cursor_ = 0;
+                rename_replace_ = false;
+                rename_sel_len_ = 0;
+            } else if (vk == VK_END) {
+                rename_cursor_ = len;
+                rename_replace_ = false;
+                rename_sel_len_ = 0;
+            } else {
+                const bool left = vk == VK_LEFT;
+                if (sel > 0) {
+                    rename_cursor_ = left ? 0 : sel;
+                    rename_replace_ = false;
+                    rename_sel_len_ = 0;
+                } else if (left && rename_cursor_ > 0) {
+                    --rename_cursor_;
+                } else if (!left && rename_cursor_ < len) {
+                    ++rename_cursor_;
+                }
+            }
+            reset_caret_clock();
+            invalidate_caret();
+        }
         return true;
     }
     if (marquee_active_) {
@@ -1798,6 +1965,10 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         }
         if (vk == VK_DOWN || vk == VK_UP) {
             menu_move_focus(vk == VK_DOWN ? 1 : -1);
+            return true;
+        }
+        if (vk == VK_HOME || vk == VK_END) {
+            menu_move_focus(vk == VK_HOME ? -100000 : 100000);
             return true;
         }
         if (vk == VK_RIGHT) {
@@ -1930,8 +2101,55 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         return true;
     }
 
+    auto cycle_tab = [&](int delta) {
+        const int n = static_cast<int>(tabs_.size());
+        if (picker_mode_ != 0 || n < 2)
+            return;
+        activate_tab(((active_ + delta) % n + n) % n);
+    };
+    if (ctrl && !alt && shift) {
+        if (vk == 'N') {
+            cmd_new_folder();
+            return true;
+        }
+        if (vk == 'T') {
+            reopen_closed_tab();
+            return true;
+        }
+        if (vk == 'C') {
+            cmd_copy_path();
+            return true;
+        }
+        if (vk >= '1' && vk <= '8') {
+            static const core::ViewMode kViewByKey[] = {
+                core::ViewMode::ExtraLarge, core::ViewMode::Large, core::ViewMode::Medium,
+                core::ViewMode::Small, core::ViewMode::List, core::ViewMode::Details,
+                core::ViewMode::Tiles, core::ViewMode::Content,
+            };
+            set_view(kViewByKey[static_cast<size_t>(vk - '1')]);
+            return true;
+        }
+    }
     if (ctrl && !alt) {
+        if (vk == VK_TAB) {
+            cycle_tab(shift ? -1 : 1);
+            return true;
+        }
+        if (vk == VK_NEXT) {
+            cycle_tab(1);
+            return true;
+        }
+        if (vk == VK_PRIOR) {
+            cycle_tab(-1);
+            return true;
+        }
         switch (vk) {
+        case 'E':
+        case 'F': begin_search(); return true;
+        case 'Z':
+            if (platform_.can_undo_delete())
+                execute_command(Command::CtxUndoDelete, 0);
+            return true;
         case 'A': {
             TabState& t = tab();
             core::select_all_items(t.selected, static_cast<int>(t.arrangement.items.size()));
@@ -1946,7 +2164,10 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         case 'X': copy_selection(true); return true;
         case 'V': paste_clipboard(); return true;
         case 'L': begin_path_edit(); return true;
-        case 'F': begin_search(); return true;
+        case 'N':
+            if (picker_mode_ == 0)
+                platform_.open_new_window(tab().path);
+            return true;
         case 'T': if (picker_mode_ == 0) new_tab(); return true;
         case 'W': if (picker_mode_ == 0) close_tab(active_); return true;
         default: break;
@@ -1957,12 +2178,33 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         case VK_LEFT: go_back(); return true;
         case VK_RIGHT: go_forward(); return true;
         case VK_UP: go_up(); return true;
+        case VK_RETURN: properties_selected(); return true;
+        case 'D': begin_path_edit(); return true;
+        case 'P':
+            if (shift)
+                toggle_details_pane();
+            else
+                toggle_preview_pane();
+            return true;
         default: break;
         }
     }
     switch (vk) {
+    case VK_BACK:
+        if (picker_mode_ == 0)
+            go_back();
+        return true;
     case VK_F2: begin_rename(); return true;
+    case VK_F3: begin_search(); return true;
+    case VK_F4: begin_path_edit(); return true;
     case VK_F5: refresh(); return true;
+    case VK_SPACE: {
+        TabState& t = tab();
+        const int idx = t.anchor >= 0 ? t.anchor : core::first_selected(t.selected);
+        if (idx >= 0 && static_cast<size_t>(idx) < t.arrangement.items.size())
+            select_arrangement_item(idx, true, false);
+        return true;
+    }
     case VK_DELETE: request_delete(shift); return true;
     case VK_RETURN: open_selected(); return true;
     case VK_ESCAPE:
@@ -2038,17 +2280,30 @@ void ExplorerApp::char_input(wchar_t ch)
     if (rename_active_) {
         if (ch == L'\b') {
             if (rename_replace_) {
-                rename_text_.clear();
+                const size_t sel_len = std::min(rename_sel_len_, rename_text_.size());
+                rename_text_.erase(0, sel_len);
                 rename_replace_ = false;
-            } else if (!rename_text_.empty()) {
-                rename_text_.pop_back();
+                rename_sel_len_ = 0;
+                rename_cursor_ = 0;
+            } else if (rename_cursor_ > 0 && rename_cursor_ <= rename_text_.size()) {
+                rename_text_.erase(rename_cursor_ - 1, 1);
+                --rename_cursor_;
             }
         } else if (ch >= 32 && ch != 127) {
             if (rename_replace_) {
-                rename_text_.clear();
+                // Replace the selected prefix in place; a trailing extension stays after it.
+                const size_t sel_len = std::min(rename_sel_len_, rename_text_.size());
+                rename_text_.erase(0, sel_len);
+                rename_text_.insert(0, 1, ch);
                 rename_replace_ = false;
+                rename_sel_len_ = 0;
+                rename_cursor_ = 1;
+            } else {
+                if (rename_cursor_ > rename_text_.size())
+                    rename_cursor_ = rename_text_.size();
+                rename_text_.insert(rename_cursor_, 1, ch);
+                ++rename_cursor_;
             }
-            rename_text_.push_back(ch);
         }
         reset_caret_clock();
         invalidate();

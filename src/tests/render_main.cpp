@@ -354,7 +354,8 @@ bool is_known_screen(const std::wstring& screen)
 {
     static const wchar_t* const kAll[] = {
         L"thispc", L"folder", L"view_menu", L"sort_menu", L"pictures_preview", L"new_menu",
-        L"details", L"details_group", L"context", L"context_bg", L"more_menu",
+        L"details", L"details_group", L"context", L"context_bg", L"context_modern", L"context_modern_bg",
+        L"more_menu",
         L"submenu", L"show_sub", L"tiles", L"list", L"content", L"medium", L"small", L"xl", L"search",
         L"rename", L"group_grid", L"home", L"marquee", L"caption_hover", L"caption_hover_min",
         L"caption_hover_max", L"caption_hover_restore", L"sidebar_resized",
@@ -460,6 +461,21 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         menu_choose(app, app.layout().btn_sort, { L"Group by", L"Name" });
         return true;
     }
+    if (screen == L"context_modern" || screen == L"context_modern_bg") {
+        menu_choose(app, app.layout().btn_more, { L"Options", L"Windows 11 context menu" });
+        if (!app.context_menu_modern())
+            return false;
+        app.navigate(home + L"\\Documents");
+        if (screen == L"context_modern") {
+            click_item_by_name(app, L"Welcome.txt");
+            click_item_by_name(app, L"Welcome.txt", false, false, true);
+        } else {
+            const RECT vp = app.layout().content_viewport;
+            click(app, vp.left + 40, vp.bottom - 30, false, false, true);
+        }
+        return app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context &&
+               app.menus()[0].command_bar == (screen == L"context_modern");
+    }
     if (screen == L"context") {
         app.navigate(home + L"\\Documents");
         click_item_by_name(app, L"Welcome.txt");
@@ -483,7 +499,7 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         if (!send)
             return false;
         const RECT r = send->rect;
-        app.mouse_move(cx(r), cy(r));
+        click(app, cx(r), cy(r));  // opens the submenu immediately (hover dwell is timer-driven)
         return app.menus().size() == 2 && app.menus()[1].kind == MenuKind::SendToSub;
     }
     if (screen == L"more_menu") {
@@ -1089,6 +1105,59 @@ void flow_nav(FlowReport& r)
     r.check("forward_alt_right", app.tab().path == L"C:\\Users");
     app.key_down(VK_UP, false, false, true);
     r.check("up_alt_up", app.tab().path == L"C:\\");
+    {
+        // Standard Explorer shortcuts: Up selects the folder just left, Backspace goes back,
+        // Alt+D opens the address edit, Ctrl+E focuses search.
+        app.navigate(home + L"\\Documents");
+        app.key_down(VK_UP, false, false, true);
+        const int docs_idx = find_arr_index(app, L"Documents");
+        const bool up_selects = app.tab().path == home && docs_idx >= 0 &&
+                                static_cast<size_t>(docs_idx) < app.tab().selected.size() &&
+                                app.tab().selected[static_cast<size_t>(docs_idx)] != 0;
+        app.key_down(VK_BACK, false, false, false);
+        const bool back_navigates = app.tab().path == home + L"\\Documents";
+        app.key_down('D', false, false, true);
+        const bool alt_d_edit = app.path_edit_active();
+        app.key_down(VK_ESCAPE, false, false, false);
+        app.key_down('E', true, false, false);
+        const bool ctrl_e_search = app.search_focused();
+        app.key_down(VK_ESCAPE, false, false, false);
+        r.check("explorer_nav_shortcuts",
+                up_selects && back_navigates && alt_d_edit && ctrl_e_search && !app.path_edit_active() &&
+                    !app.search_focused());
+        // More standard Explorer shortcuts: F3 search, F4 address edit, Alt+P / Alt+Shift+P
+        // panes, Ctrl+Shift+1..8 views, Ctrl+Shift+C copy path, Ctrl+N new window.
+        app.key_down(VK_F3, false, false, false);
+        const bool f3_search = app.search_focused();
+        app.key_down(VK_ESCAPE, false, false, false);
+        app.key_down(VK_F4, false, false, false);
+        const bool f4_address = app.path_edit_active();
+        app.key_down(VK_ESCAPE, false, false, false);
+        const bool preview_was = app.preview_pane();
+        app.key_down('P', false, false, true);
+        const bool alt_p_preview = app.preview_pane() != preview_was;
+        app.key_down('P', false, false, true);
+        const bool details_was = app.details_pane();
+        app.key_down('P', false, true, true);
+        const bool alt_shift_p_details = app.details_pane() != details_was;
+        app.key_down('P', false, true, true);
+        app.key_down('6', true, true, false);
+        const bool view_details = app.tab().view == core::ViewMode::Details;
+        app.key_down('7', true, true, false);
+        const bool view_tiles = app.tab().view == core::ViewMode::Tiles;
+        const std::wstring docs_path = home + L"\\Documents";
+        app.key_down('C', true, true, false);
+        const bool copy_path = f.fake.clipboard_text == docs_path;
+        const int nw_before = count_fake_op(f.fake, L"new_window:");
+        app.key_down('N', true, false, false);
+        const bool ctrl_n = count_fake_op(f.fake, L"new_window:") == nw_before + 1;
+        r.check("explorer_more_shortcuts",
+                f3_search && f4_address && alt_p_preview && alt_shift_p_details && view_details &&
+                    view_tiles && copy_path && ctrl_n && !app.preview_pane() && !app.details_pane() &&
+                    !app.path_edit_active() && !app.search_focused());
+        f.fake.clipboard_text.clear();
+        app.navigate(L"C:\\");
+    }
 
     // Ctrl+L, type a path (replaces the selected text), Enter.
     app.key_down('L', true, false, false);
@@ -1321,6 +1390,8 @@ void flow_menus(FlowReport& r)
     if (!app.menus().empty()) {
         clock_ms += static_cast<uint64_t>(app.menus()[0].anim_duration_ms) + 1;
         r.check("menu_animation_settles", !app.menu_animating());
+        app.animation_tick();  // completion tick emits the final settled frame then stops the timer
+        r.check("menu_animation_completion_tick", app.menus().size() == 1 && !app.menus()[0].animating);
     }
     const bool labels_ok = app.menus().size() == 1 && app.menus()[0].items.size() >= 13 &&
                            app.menus()[0].items[0].label == L"Extra large icons" &&
@@ -1435,16 +1506,28 @@ void flow_menus(FlowReport& r)
     if (!app.menus().empty())
         click_menu_label(app, L"Group by");
     r.check("group_submenu_open", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::GroupSub &&
-                                      app.menus()[1].items.size() == 8 &&
+                                      app.menus()[1].items.size() == 9 &&
                                       app.menus()[1].items[0].label == L"Name" &&
+                                      app.menus()[1].items[0].radio && !app.menus()[1].items[0].checked &&
                                       app.menus()[1].items[4].label == L"Date created" &&
-                                      app.menus()[1].items[7].label == L"Title" && !app.menus()[1].items[7].enabled);
+                                      app.menus()[1].items[7].label == L"Title" && !app.menus()[1].items[7].enabled &&
+                                      app.menus()[1].items[8].label == L"(None)" && app.menus()[1].items[8].enabled &&
+                                      app.menus()[1].items[8].radio && app.menus()[1].items[8].checked);
     if (app.menus().size() == 2)
         click_menu_label(app, L"Type");
     r.check("group_by_type", app.tab().group == core::GroupField::Type && app.menus().empty() &&
                                  app.tab().arrangement.groups.size() == 3 &&
                                  app.tab().arrangement.groups[0] == L"File" &&
                                  app.tab().arrangement.groups[1] == L"File folder");
+    click_rect(app, app.layout().btn_sort);
+    click_menu_label(app, L"Group by");
+    const bool none_checked = app.menus().size() == 2 &&
+                              menu_item_by_label(app.menus()[1], L"Type")->checked &&
+                              !menu_item_by_label(app.menus()[1], L"(None)")->checked;
+    const bool ungrouped = none_checked && click_menu_label(app, L"(None)") &&
+                           app.tab().group == core::GroupField::None &&
+                           app.tab().arrangement.groups.empty() && app.menus().empty();
+    r.check("group_none_ungroups", ungrouped);
 
     // New menu on Documents.
     app.navigate(home + L"\\Documents");
@@ -1459,8 +1542,7 @@ void flow_menus(FlowReport& r)
         const MenuItem* bitmap = menu_item_by_label(m, L"Bitmap image");
         const MenuItem* archive = menu_item_by_label(m, L"LightCompressor Archive");
         r.check("new_menu_items", folder && folder->enabled && shortcut && shortcut->enabled && text &&
-                                      text->enabled && bitmap && bitmap->enabled && archive &&
-                                      !archive->enabled);
+                                      text->enabled && bitmap && bitmap->enabled && !archive);
     }
     // Click outside closes without activating anything behind the menu.
     click(app, static_cast<int>(app.layout().content_viewport.left + 40),
@@ -1472,7 +1554,8 @@ void flow_menus(FlowReport& r)
     const bool more_ok = app.menus().size() == 1 && app.menus()[0].kind == MenuKind::More &&
                          app.menus()[0].items.size() == 12 &&
                          app.menus()[0].items[0].label == L"Compress to ZIP file" &&
-                         app.menus()[0].items[1].label == L"Add to favorites" &&
+                         app.menus()[0].items[1].label == L"Unpin from Quick access" &&
+                         app.menus()[0].items[1].checked &&  // Documents is a pinned default
                          app.menus()[0].items[2].label == L"Copy path" &&
                          app.menus()[0].items[4].label == L"Select all" &&
                          app.menus()[0].items[5].label == L"Select none" &&
@@ -1481,7 +1564,7 @@ void flow_menus(FlowReport& r)
                          app.menus()[0].items[9].label == L"Options" &&
                          app.menus()[0].items[9].submenu == MenuKind::MoreOptions &&
                          app.menus()[0].items[10].kind == MenuItem::Kind::Separator &&
-                         app.menus()[0].items[11].label == L"Settings" &&
+                         app.menus()[0].items[11].label == L"About" &&
                          app.menus()[0].items[11].command == Command::MoreSettings &&
                          app.menus()[0].items[11].icon == IconId::MoreOptions &&
                          !app.menus()[0].items[0].enabled;  // nothing selected yet
@@ -1494,8 +1577,11 @@ void flow_menus(FlowReport& r)
         app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Show LightExplorer in taskbar") : nullptr;
     const MenuItem* opts_folder =
         app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Folder Options...") : nullptr;
+    const MenuItem* opts_modern =
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Windows 11 context menu") : nullptr;
     r.check("more_options_submenu", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::MoreOptions &&
-                                        app.menus()[1].items.size() == 8 && opts_folder && opts_taskbar &&
+                                        app.menus()[1].items.size() == 9 && opts_folder && opts_taskbar &&
+                                        opts_modern && opts_modern->toggle && !opts_modern->checked &&
                                         app.menus()[1].items[0].label == L"Folder Options..." &&
                                         app.menus()[1].items[1].kind == MenuItem::Kind::Separator &&
                                         opts_taskbar->checked && opts_taskbar->toggle);
@@ -1694,6 +1780,90 @@ void flow_tabs(FlowReport& r)
         r.check("tabs_overflow_fit_640", layout_ok(ta));
         ta.shutdown();
     }
+    {
+        // Ctrl+Tab / Ctrl+Shift+Tab cycle tabs; middle-click closes a tab and opens folders in
+        // a new tab from both the sidebar and the content view.
+        AppFixture f4;
+        boot(f4, 1200, 760, 96);
+        ExplorerApp& a = *f4.app;
+        a.navigate(pictures);
+        a.key_down('T', true, false, false);
+        a.key_down(VK_TAB, true, false, false);
+        const bool ctrl_tab = a.tab_count() == 2 && a.active_tab_index() == 0 &&
+                              a.tab().path == pictures;
+        a.key_down(VK_TAB, true, true, false);
+        const bool ctrl_shift_tab = a.active_tab_index() == 1;
+        const RECT tr1 = a.layout().tab_rects[1];
+        a.middle_click(cx(tr1), cy(tr1));
+        const bool tab_middle_close = a.tab_count() == 1 && a.tab().path == pictures;
+        a.key_down('T', true, true, false);  // Ctrl+Shift+T reopens the closed tab after active
+        const bool ctrl_shift_t_reopen = a.tab_count() == 2 && a.active_tab_index() == 1 &&
+                                         core::is_this_pc(a.tab().path);
+        a.close_tab(1);
+        bool sidebar_middle = false;
+        for (const auto& row : a.layout().nav_rows) {
+            if (row.kind == NavRow::Kind::Quick && row.label == L"Documents") {
+                a.middle_click(cx(row.rect), cy(row.rect));
+                sidebar_middle = a.tab_count() == 2 && a.active_tab_index() == 1 &&
+                                 a.tab().path == documents;
+                break;
+            }
+        }
+        a.navigate(home);
+        int px = 0, py = 0;
+        const int projects = find_arr_index(a, L"Projects");
+        const bool have_project = projects >= 0 && item_center(a, projects, px, py);
+        a.middle_click(px, py);
+        const bool content_middle = have_project && a.tab_count() == 3 &&
+                                    a.active_tab_index() == 2 &&
+                                    a.tab().path == home + L"\\Projects";
+        r.check("tabs_middle_click_and_ctrl_tab",
+                ctrl_tab && ctrl_shift_tab && tab_middle_close && ctrl_shift_t_reopen &&
+                    sidebar_middle && content_middle);
+        a.shutdown();
+    }
+
+    // Right-click tab menu: Duplicate tab, Close tabs to the right, Close other tabs, Reopen.
+    {
+        AppFixture tc;
+        boot(tc);
+        ExplorerApp& t = *tc.app;
+        const std::wstring home2 = L"C:\\Users\\Alex";
+        t.navigate(home2 + L"\\Documents");
+        t.new_tab();
+        t.navigate(home2 + L"\\Pictures");
+        t.new_tab();
+        t.navigate(home2 + L"\\Music");
+        const RECT r0 = t.layout().tab_rects[0];
+        click(t, cx(r0), cy(r0), false, false, true);
+        const Menu* tm = t.menus().size() == 1 ? &t.menus()[0] : nullptr;
+        const bool tab_menu = tm && tm->kind == MenuKind::TabContext && t.active_tab_index() == 0 &&
+                              t.tab_context_target() == 0 &&
+                              menu_item_by_label(*tm, L"Close tab") &&
+                              menu_item_by_label(*tm, L"Close other tabs") &&
+                              menu_item_by_label(*tm, L"Close tabs to the right") &&
+                              menu_item_by_label(*tm, L"Duplicate tab") &&
+                              menu_item_by_label(*tm, L"Reopen closed tab") &&
+                              !menu_item_by_label(*tm, L"Reopen closed tab")->enabled;
+        const bool dup_ok = tab_menu && click_menu_label(t, L"Duplicate tab") &&
+                            t.tab_count() == 4 && t.active_tab_index() == 1 &&
+                            t.tab().path == home2 + L"\\Documents";
+        const RECT r1 = t.layout().tab_rects[1];
+        click(t, cx(r1), cy(r1), false, false, true);
+        const bool close_right = click_menu_label(t, L"Close tabs to the right") &&
+                                 t.tab_count() == 2 && t.active_tab_index() == 1;
+        const RECT r0b = t.layout().tab_rects[0];
+        click(t, cx(r0b), cy(r0b), false, false, true);
+        const bool close_others = click_menu_label(t, L"Close other tabs") &&
+                                  t.tab_count() == 1 && t.active_tab_index() == 0 &&
+                                  t.tab().path == home2 + L"\\Documents";
+        t.key_down('T', true, true, false);
+        const bool reopen = t.tab_count() == 2 && t.active_tab_index() == 1 &&
+                            t.tab().path == home2 + L"\\Documents";
+        r.check("tab_context_menu_actions", tab_menu && dup_ok && close_right && close_others &&
+                                               reopen);
+        t.shutdown();
+    }
 }
 
 void flow_selection(FlowReport& r)
@@ -1715,6 +1885,11 @@ void flow_selection(FlowReport& r)
     r.check("ctrl_remove", core::selected_count(t.selected) == 4 && !t.selected[0]);
     click_item(app, 2);
     r.check("click_plain_resets", core::selected_count(t.selected) == 1 && t.selected[2] && t.anchor == 2);
+    app.key_down(VK_SPACE, false, false, false);
+    const bool space_off = core::selected_count(t.selected) == 0;
+    app.key_down(VK_SPACE, false, false, false);
+    const bool space_on = core::selected_count(t.selected) == 1 && t.selected[2];
+    r.check("space_toggles_item", space_off && space_on);
     app.key_down('A', true, false, false);
     r.check("ctrl_a", core::selected_count(t.selected) == 16);
     app.key_down(VK_HOME, false, false, false);
@@ -2001,8 +2176,13 @@ void flow_marquee(FlowReport& r)
         { L"Tiles", "view_tiles" },       { L"List", "view_list" },     { L"Details", "view_details" },
         { L"Content", "view_content" },   { L"Medium icons", "view_medium" },
     };
+    f.fake.put_file(L"C:\\Temp\\alpha.txt", 120, 134116992000000000ull);
+    f.fake.put_file(L"C:\\Temp\\beta.txt", 240, 134116992000000000ull);
     for (const auto& vc : views) {
         menu_choose(app, app.layout().btn_view, { vc.label });
+        // Content view rows are full-width 64 px rows; use a short folder so empty space exists.
+        if (std::string(vc.name) == "view_content")
+            app.navigate(L"C:\\Temp");
         const RECT v = app.layout().content_viewport;
         int vx = 0, vy = 0, vb = 0;
         const bool has_empty = empty_point(vx, vy, vb);
@@ -2028,6 +2208,8 @@ void flow_marquee(FlowReport& r)
         r.check(right_name.c_str(), has_empty && r_active && rmr.right > rmr.left &&
                                         rmr.bottom > rmr.top && r_menu && !app.marquee_active());
         app.key_down(VK_ESCAPE, false, false, false);
+        if (std::string(vc.name) == "view_content")
+            app.navigate(L"C:\\");
     }
     app.shutdown();
 }
@@ -2530,8 +2712,11 @@ void flow_fileops(FlowReport& r)
     };
 
     // New > Folder.
-    r.check("new_folder", menu_choose(app, app.layout().btn_new, { L"Folder" }) &&
-                              has_in(documents, L"New folder") && selected_name() == L"New folder");
+    const bool new_folder_made = menu_choose(app, app.layout().btn_new, { L"Folder" }) &&
+                                 has_in(documents, L"New folder") && selected_name() == L"New folder";
+    r.check("new_folder", new_folder_made);
+    r.check("new_folder_inline_rename", new_folder_made && app.rename_active() &&
+                                             app.rename_text() == L"New folder");
     // F2 inline rename, replacing the selected base name.
     app.key_down(VK_F2, false, false, false);
     r.check("rename_active", app.rename_active());
@@ -2745,17 +2930,20 @@ void flow_fileops(FlowReport& r)
     click_item_by_name(app, L"Projects", false, false, false, true);
     r.check("double_click_folder_navigates", app.tab().path == projects);
 
-    // Disabled LightCompressor entry + More menu integration toggles + DEV wall.
+    // Dead LightCompressor entry is not exposed + More menu pin toggle + DEV wall.
     app.navigate(documents);
     click_rect(app, app.layout().btn_new);
     const MenuItem* archive = app.menus().empty() ? nullptr : menu_item_by_label(app.menus()[0], L"LightCompressor Archive");
-    r.check("archive_disabled_without_cli", archive && !archive->enabled);
+    r.check("archive_entry_removed", archive == nullptr);
     app.key_down(VK_ESCAPE, false, false, false);
 
-    r.check("more_add_favorite", menu_choose(app, app.layout().btn_more, { L"Add to favorites" }) &&
-                                     std::any_of(app.pinned_folders().begin(), app.pinned_folders().end(),
-                                                 [&](const std::wstring& p) { return core::iequals(p, documents); }) &&
-                                     app.notice().find(L"favorites") != std::wstring::npos);
+    const bool unpin_more = menu_choose(app, app.layout().btn_more, { L"Unpin from Quick access" }) &&
+                            std::none_of(app.pinned_folders().begin(), app.pinned_folders().end(),
+                                         [&](const std::wstring& p) { return core::iequals(p, documents); });
+    r.check("more_pin_toggle", unpin_more &&
+                                   menu_choose(app, app.layout().btn_more, { L"Pin to Quick access" }) &&
+                                   std::any_of(app.pinned_folders().begin(), app.pinned_folders().end(),
+                                               [&](const std::wstring& p) { return core::iequals(p, documents); }));
     click_item_by_name(app, L"Welcome.txt");
     r.check("more_copy_path", menu_choose(app, app.layout().btn_more, { L"Copy path" }) &&
                                   fake.clipboard_text == documents + L"\\Welcome.txt");
@@ -2892,7 +3080,7 @@ void flow_fileops(FlowReport& r)
                     ra.rename_active() && new_wi > wi &&
                         ra.hit_test(0, 0).kind != Hit::Kind::TabClose);
             ra.key_down(VK_RETURN, false, false, false);
-            const std::wstring expect_op = L"rename:" + documents + L"\\Welcome.txt->WelcomeRenamed";
+            const std::wstring expect_op = L"rename:" + documents + L"\\Welcome.txt->WelcomeRenamed.txt";
             bool right_target = false;
             bool wrong_target = false;
             for (const auto& op : fk.ops_log) {
@@ -2903,7 +3091,7 @@ void flow_fileops(FlowReport& r)
             }
             r.check("rename_async_target_identity",
                     !ra.rename_active() && right_target && !wrong_target &&
-                        dir_has(fk, documents, L"WelcomeRenamed") && dir_has(fk, documents, L"AAA.txt"));
+                        dir_has(fk, documents, L"WelcomeRenamed.txt") && dir_has(fk, documents, L"AAA.txt"));
         }
 
         // L4: same-path navigation cancels an active rename and refreshes cleanly.
@@ -2927,13 +3115,13 @@ void flow_fileops(FlowReport& r)
         // Windows clipboard content (respecting copy vs cut effect).
         click_item_by_name(ra, L"Budget.xlsx");
         ra.key_down('C', true, false, false);
-        fk.clipboard = { documents + L"\\WelcomeRenamed" };
+        fk.clipboard = { documents + L"\\WelcomeRenamed.txt" };
         fk.clipboard_cut = false;
         ++fk.clipboard_seq;  // another app replaced the clipboard
         ra.navigate(home + L"\\Projects");
         ra.key_down('V', true, false, false);
         r.check("paste_uses_external_clipboard",
-                dir_has(fk, home + L"\\Projects", L"WelcomeRenamed") &&
+                dir_has(fk, home + L"\\Projects", L"WelcomeRenamed.txt") &&
                     !dir_has(fk, home + L"\\Projects", L"Budget.xlsx"));
         ra.navigate(documents);
         click_item_by_name(ra, L"Budget.xlsx");
@@ -2948,6 +3136,91 @@ void flow_fileops(FlowReport& r)
                     dir_has(fk, documents, L"Budget.xlsx") &&
                     !dir_has(fk, home + L"\\Projects", L"Budget.xlsx"));
         ra.shutdown();
+    }
+
+    // Explorer-standard inline rename: hidden extensions keep the extension on commit, shown
+    // extensions pre-select only the base name, and clicking another item while renaming
+    // commits the edit and activates the clicked target in the same click.
+    {
+        AppFixture rz;
+        boot(rz);
+        ExplorerApp& z = *rz.app;
+        tests::FakePlatform& zf = rz.fake;
+        const std::wstring docs = L"C:\\Users\\Alex\\Documents";
+        z.navigate(docs);
+        click_item_by_name(z, L"Welcome.txt");
+        z.key_down(VK_F2, false, false, false);
+        const bool hidden_base = z.rename_active() && z.rename_text() == L"Welcome";
+        type_text(z, L"Draft");
+        z.key_down(VK_RETURN, false, false, false);
+        const bool hidden_commit = !z.rename_active() && dir_has(zf, docs, L"Draft.txt") &&
+                                   !dir_has(zf, docs, L"Welcome.txt");
+        r.check("rename_hidden_extension_preserved", hidden_base && hidden_commit);
+
+        z.key_down('N', true, true, false);  // Ctrl+Shift+N -> inline rename on the new folder
+        const bool inline_new = z.rename_active() && z.rename_text() == L"New folder";
+        click_item_by_name(z, L"Notes.txt");  // one click commits rename and selects Notes
+        const bool click_through = !z.rename_active() && selected_name_for(z.tab()) == L"Notes.txt";
+        r.check("rename_click_through_new_folder", inline_new && click_through &&
+                                                       dir_has(zf, docs, L"New folder"));
+
+        // With extensions shown, F2 pre-selects the base ("Draft") and leaves ".txt".
+        menu_choose(z, z.layout().btn_view, { L"Show", L"File name extensions" });
+        click_item_by_name(z, L"Draft.txt");
+        z.key_down(VK_F2, false, false, false);
+        const bool shown_text = z.show_extensions() && z.rename_active() &&
+                                z.rename_text() == L"Draft.txt";
+        type_text(z, L"Final");
+        const bool shown_pending = z.rename_text() == L"Final.txt";
+        z.key_down(VK_RETURN, false, false, false);
+        const bool shown_commit = !z.rename_active() && dir_has(zf, docs, L"Final.txt") &&
+                                  !dir_has(zf, docs, L"Draft.txt");
+        r.check("rename_shown_extension_base_only", shown_text && shown_pending && shown_commit);
+
+        // Rename caret movement: End/Home place the insertion caret, Delete removes forward.
+        click_item_by_name(z, L"Final.txt");
+        z.key_down(VK_F2, false, false, false);
+        z.key_down(VK_END, false, false, false);
+        z.char_input(L'!');
+        z.key_down(VK_HOME, false, false, false);
+        z.char_input(L'!');
+        const bool caret_typing = z.rename_active() && z.rename_text() == L"!Final.txt!";
+        z.key_down(VK_DELETE, false, false, false);
+        const bool caret_delete = z.rename_text() == L"!inal.txt!";
+        z.key_down(VK_ESCAPE, false, false, false);
+        r.check("rename_caret_home_end_delete", caret_typing && caret_delete);
+
+        // Text fields advertise the I-beam cursor; empty clipboard disables Paste; deactivation
+        // closes open menus (and unsets the clicked rename target cleanly).
+        const RECT addr = z.layout().address;
+        z.mouse_move(cx(addr), cy(addr));
+        const bool ibeam = z.wants_ibeam_cursor();
+        z.mouse_move(cx(z.layout().content_viewport), cy(z.layout().content_viewport));
+        const bool no_ibeam_content = !z.wants_ibeam_cursor();
+        const RECT pb = z.layout().btn_paste;
+        const bool paste_disabled_empty = z.hit_test(cx(pb), cy(pb)).kind != Hit::Kind::CmdPaste;
+        zf.set_clipboard_files({ docs + L"\\Notes.txt" }, false);
+        const bool paste_enabled_files = z.hit_test(cx(pb), cy(pb)).kind == Hit::Kind::CmdPaste;
+        click_rect(z, z.layout().btn_more);
+        const bool menu_was_open = !z.menus().empty();
+        z.window_deactivated();
+        const bool deactivation_closes = menu_was_open && z.menus().empty();
+        r.check("cursor_paste_deactivation", ibeam && no_ibeam_content && paste_disabled_empty &&
+                                                paste_enabled_files && deactivation_closes);
+
+        // Enter on a multi-selection opens every selected file (not only the first).
+        z.key_down(VK_ESCAPE, false, false, false);
+        z.navigate(docs);
+        click_item_by_name(z, L"Final.txt");
+        click_item_by_name(z, L"Notes.txt", true);
+        zf.ops_log.clear();
+        z.key_down(VK_RETURN, false, false, false);
+        const bool opened_final = std::find(zf.ops_log.begin(), zf.ops_log.end(),
+                                            L"open:" + docs + L"\\Final.txt") != zf.ops_log.end();
+        const bool opened_notes = std::find(zf.ops_log.begin(), zf.ops_log.end(),
+                                            L"open:" + docs + L"\\Notes.txt") != zf.ops_log.end();
+        r.check("multi_selection_enter_opens_all", opened_final && opened_notes);
+        z.shutdown();
     }
 }
 
@@ -2990,8 +3263,9 @@ void flow_context(FlowReport& r)
                     menu_item_by_label(m, L"Undo Delete") == nullptr &&
                     m.items[0].submenu == MenuKind::View && m.items[1].submenu == MenuKind::Sort &&
                     m.items[2].submenu == MenuKind::GroupSub &&
-                    (m.rect.right - m.rect.left) == 239 && (m.rect.bottom - m.rect.top) == 200 &&
+                    (m.rect.right - m.rect.left) == 278 && (m.rect.bottom - m.rect.top) == 197 &&
                     (m.items[0].rect.bottom - m.items[0].rect.top) == 24 &&
+                    (m.items[4].rect.bottom - m.items[4].rect.top) == 7 &&
                     !m.anim_scale && m.anim_dy > 0 && app.menu_animating();
         }
         r.check("background_context_win11_layout", bg_ok);
@@ -3079,8 +3353,8 @@ void flow_context(FlowReport& r)
                               new_item->children.size() == 1 && new_item->children[0].label == L"Folder" &&
                               m.items[14].data == 45 &&
                               menu_item_by_label(m, L"Add a network location") == nullptr &&
-                              (m.rect.right - m.rect.left) == 239 &&
-                              (m.rect.bottom - m.rect.top) == 288 &&
+                              (m.rect.right - m.rect.left) == 278 &&
+                              (m.rect.bottom - m.rect.top) == 283 &&
                               (m.items[0].rect.bottom - m.items[0].rect.top) == 24;
             }
         }
@@ -3090,7 +3364,7 @@ void flow_context(FlowReport& r)
             click_menu_label(app, L"New");
             if (app.menus().size() == 2 && app.menus()[1].kind == MenuKind::ShellSub) {
                 const RECT sr = app.menus()[1].rect;
-                bg_sub = (sr.right - sr.left) == 239 && click_menu_label(app, L"Folder") &&
+                bg_sub = (sr.right - sr.left) == 278 && click_menu_label(app, L"Folder") &&
                          fake.shell_context_menu_invoked.size() == 1 &&
                          fake.shell_context_menu_invoked[0] == 44 && app.menus().empty();
             }
@@ -3128,11 +3402,11 @@ void flow_context(FlowReport& r)
         bool ok = false;
         if (app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context) {
             const Menu& m = app.menus()[0];
-            const wchar_t* expected[] = { L"Open", L"Edit in Notepad", L"Open with", nullptr,
-                                          L"Compress to ZIP file", L"Copy as path", L"Share",
-                                          L"Send to", nullptr, L"Cut", L"Copy", nullptr,
-                                          L"Create shortcut", nullptr, L"Delete", L"Rename", nullptr,
-                                          L"Properties" };
+            const wchar_t* expected[] = { L"Open", L"Pin to Quick access", L"Edit in Notepad",
+                                          L"Open with", nullptr, L"Compress to ZIP file",
+                                          L"Copy as path", L"Share", L"Send to", nullptr, L"Cut",
+                                          L"Copy", nullptr, L"Create shortcut", nullptr, L"Delete",
+                                          L"Rename", nullptr, L"Properties" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             ok = m.items.size() == count;
             for (size_t i = 0; ok && i < count; ++i) {
@@ -3144,11 +3418,12 @@ void flow_context(FlowReport& r)
                 }
             }
             ok = ok && m.items[0].bold && m.items[0].enabled &&
-                 m.items[1].command == Command::CtxEditNotepad &&
-                 m.items[2].submenu == MenuKind::OpenWithSub &&
-                 m.items[7].submenu == MenuKind::SendToSub &&
+                 m.items[1].command == Command::CtxPinFavorite &&
+                 m.items[2].command == Command::CtxEditNotepad &&
+                 m.items[3].submenu == MenuKind::OpenWithSub &&
+                 m.items[8].submenu == MenuKind::SendToSub &&
                  menu_item_by_label(m, L"Show more options") == nullptr &&
-                 (m.rect.right - m.rect.left) == 239 && !m.anim_scale && m.anim_dy > 0;
+                 (m.rect.right - m.rect.left) == 278 && !m.anim_scale && m.anim_dy > 0;
         }
         r.check("file_context_win11_structure", ok);
         bool ow_ok = false, st_ok = false;
@@ -3550,7 +3825,7 @@ void flow_context(FlowReport& r)
             const RECT r = app.menus()[0].rect;
             edge_ok = r.left >= 8 && r.top >= 8 && r.right <= 1200 - 8 && r.bottom <= 760 - 8 &&
                       r.right <= ex && r.bottom <= ey && r.left < ex && r.top < ey &&
-                      (r.right - r.left) == 239 && (r.bottom - r.top) == 200;
+                      (r.right - r.left) == 278 && (r.bottom - r.top) == 197;
         }
         r.check("context_flip_bottom_right", edge_ok);
 
@@ -3591,9 +3866,10 @@ void flow_context(FlowReport& r)
                                         : app.menus()[0].items[0].label;
         app.key_down(VK_DOWN, false, false, false);
         app.key_down(VK_DOWN, false, false, false);
-        const std::wstring hover3 = app.menus().empty() || app.menus()[0].items.size() < 3
+        app.key_down(VK_DOWN, false, false, false);
+        const std::wstring hover3 = app.menus().empty() || app.menus()[0].items.size() < 4
                                         ? std::wstring()
-                                        : app.menus()[0].items[2].label;
+                                        : app.menus()[0].items[3].label;
         app.key_down(VK_RIGHT, false, false, false);
         const bool sub_open = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::OpenWithSub &&
                               menu_item_by_label(app.menus()[1], L"Choose another app") != nullptr;
@@ -3640,6 +3916,88 @@ void flow_context(FlowReport& r)
         app.navigate(docs);
     }
     app.shutdown();
+
+    // Optional Windows 11 modern context menu (vs classic) selected from More > Options.
+    {
+        AppFixture mf;
+        boot(mf);
+        ExplorerApp& m = *mf.app;
+        const std::wstring docs_dir = L"C:\\Users\\Alex\\Documents";
+        m.navigate(docs_dir);
+        const bool toggled_on = menu_choose(m, m.layout().btn_more,
+                                            { L"Options", L"Windows 11 context menu" }) &&
+                                m.context_menu_modern() && mf.fake.settings.context_menu_modern;
+        click_item_by_name(m, L"Welcome.txt");
+        click_item_by_name(m, L"Welcome.txt", false, false, true);
+        bool modern_ok = false;
+        bool bar_copy_ok = false;
+        if (m.menus().size() == 1 && m.menus()[0].kind == MenuKind::Context) {
+            const Menu& cm = m.menus()[0];
+            const RECT r = cm.rect;
+            const bool bar_placed = cm.command_bar_top
+                ? (cm.command_bar_rect.top == r.top + 1 && cm.items[0].rect.top - r.top >= 60)
+                : (cm.command_bar_rect.bottom == r.bottom - 1 &&
+                   cm.items.back().rect.bottom <= cm.command_bar_rect.top - 4);
+            modern_ok = cm.command_bar && bar_placed && (r.right - r.left) == 326 &&
+                        (cm.items[0].rect.bottom - cm.items[0].rect.top) == 32 &&
+                        (cm.command_bar_rect.bottom - cm.command_bar_rect.top) == 58 &&
+                        (cm.command_buttons[0].left - r.left) == 1 &&
+                        cm.command_buttons[4].right <= r.right - 1 &&
+                        m.hit_test(cx(cm.command_buttons[1]), cy(cm.command_buttons[1])).kind ==
+                            Hit::Kind::MenuCmdBar;
+            const RECT copy_btn = cm.command_buttons[1];
+            click(m, cx(copy_btn), cy(copy_btn));
+            bar_copy_ok = m.has_clipboard() && m.clipboard_paths().size() == 1 && m.menus().empty();
+        }
+        // "Show more options" closes modern and reopens the classic variant in place.
+        click_item_by_name(m, L"Welcome.txt", false, false, true);
+        const bool classic_switch = m.menus().size() == 1 &&
+                                    menu_item_by_label(m.menus()[0], L"Show more options") != nullptr &&
+                                    click_menu_label(m, L"Show more options") && m.menus().size() == 1 &&
+                                    m.menus()[0].classic_style && !m.menus()[0].command_bar &&
+                                    (m.menus()[0].rect.right - m.menus()[0].rect.left) == 278;
+        m.key_down(VK_ESCAPE, false, false, false);
+        // Background menu stays modern-width with no command bar, ordered own items first,
+        // Properties shortcut Alt+Enter, icons, and Show more options last.
+        const RECT vp = m.layout().content_viewport;
+        click(m, vp.left + 40, vp.bottom - 30, false, false, true);
+        bool bg_modern = false;
+        if (m.menus().size() == 1) {
+            const Menu& cm = m.menus()[0];
+            const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr,
+                                          L"Paste", L"New", L"Properties", nullptr,
+                                          L"Show more options" };
+            const size_t count = sizeof(expected) / sizeof(expected[0]);
+            bool order_ok = cm.items.size() == count;
+            for (size_t i = 0; order_ok && i < count; ++i) {
+                if (!expected[i])
+                    order_ok = cm.items[i].kind == MenuItem::Kind::Separator;
+                else
+                    order_ok = cm.items[i].kind == MenuItem::Kind::Item &&
+                               cm.items[i].label == expected[i];
+            }
+            const MenuItem* props_item = menu_item_by_label(cm, L"Properties");
+            bool icons_ok = order_ok;
+            for (const MenuItem& it : cm.items)
+                if (it.kind == MenuItem::Kind::Item)
+                    icons_ok = icons_ok && it.icon != IconId::None;
+            bg_modern = (cm.rect.right - cm.rect.left) == 326 && !cm.command_bar && order_ok &&
+                        icons_ok && props_item && props_item->shortcut == L"Alt+Enter" &&
+                        menu_item_by_label(cm, L"Give access to") == nullptr;
+        }
+        m.key_down(VK_ESCAPE, false, false, false);
+        const bool toggled_off = menu_choose(m, m.layout().btn_more,
+                                             { L"Options", L"Windows 11 context menu" }) &&
+                                 !m.context_menu_modern() && !mf.fake.settings.context_menu_modern;
+        click_item_by_name(m, L"Welcome.txt");
+        click_item_by_name(m, L"Welcome.txt", false, false, true);
+        const bool classic_again = m.menus().size() == 1 && !m.menus()[0].command_bar &&
+                                   (m.menus()[0].rect.right - m.menus()[0].rect.left) == 278;
+        m.key_down(VK_ESCAPE, false, false, false);
+        r.check("context_menu_modern_option", toggled_on && modern_ok && bar_copy_ok && classic_switch &&
+                                                  bg_modern && toggled_off && classic_again);
+        m.shutdown();
+    }
 }
 
 void flow_delete(FlowReport& r)
@@ -3861,7 +4219,7 @@ void flow_state_machine(FlowReport& r)
         sa.key_down(VK_F2, false, false, false);
         sa.key_down(VK_DOWN, false, false, false);
         sa.key_down('A', true, false, false);
-        sa.key_down('X', true, false, false);
+        sa.key_down('C', true, false, false);
         const bool safe = sa.search_focused() && sa.tab().search == L"w" && !sa.rename_active() &&
                           sf.fake.delete_calls == del &&
                           core::selected_count(sa.tab().selected) == sel && !sa.has_clipboard();
@@ -4475,9 +4833,9 @@ void flow_settings(FlowReport& r)
     const std::wstring docs = L"C:\\Users\\Alex\\Documents";
     app.navigate(docs);
 
-    // More > Settings opens the modal overlay and closes the menu.
+    // More > About opens the modal overlay and closes the menu.
     click_rect(app, app.layout().btn_more);
-    click_menu_label(app, L"Settings");
+    click_menu_label(app, L"About");
     const bool opened = app.settings_active() && app.menus().empty() &&
                         app.layout().settings_rect.right > app.layout().settings_rect.left &&
                         app.layout().settings_card.bottom > app.layout().settings_card.top &&
@@ -4793,13 +5151,13 @@ void flow_columns(FlowReport& r)
         bool menu_ok = false;
         if (app.menus().size() == 1 && app.menus()[0].kind == MenuKind::ColumnHeader) {
             const auto& it = app.menus()[0].items;
-            menu_ok = it.size() == 15 && it[0].label == L"Size Column to Fit" &&
+            menu_ok = it.size() == 16 && it[0].label == L"Size Column to Fit" &&
                       it[1].label == L"Size All Columns to Fit" &&
                       it[2].label == L"Default (fit all columns)" &&
-                      it[3].kind == MenuItem::Kind::Separator && it[13].kind == MenuItem::Kind::Separator &&
+                      it[3].kind == MenuItem::Kind::Separator && it[14].kind == MenuItem::Kind::Separator &&
                       it[4].label == L"Name" && it[4].checked && !it[4].enabled &&
                       it[5].label == L"Type" && it[5].checked && it[5].enabled &&
-                      it[14].label == L"More\u2026" && app.menus()[0].rect.left == cx(col_rect(core::ColumnId::Type));
+                      it[15].label == L"More\u2026" && app.menus()[0].rect.left == cx(col_rect(core::ColumnId::Type));
         }
         const bool hide_click = click_menu_label(app, L"Type");
         bool toggle_widths_ok = app.columns().size() == before_toggle.size();
@@ -5688,17 +6046,18 @@ void flow_preview(FlowReport& r)
                                                           find_arr_index(app, L"Notes.txt"))] == 1 &&
                                                       app.active_preview_entry() != nullptr &&
                                                       app.active_preview_entry()->name == L"Notes.txt");
-        // Enter with multi-selection keeps existing behavior: opens the first selected item.
+        // Enter with multi-selection opens every selected item like Explorer.
         click_item_by_name(app, L"Notes.txt");
         click_item_by_name(app, L"Budget.xlsx", true, false);
         f.fake.ops_log.clear();
         app.key_down(VK_RETURN, false, false, false);
-        const int first_idx = core::first_selected(app.tab().selected);
-        const std::wstring first_path =
-            app.tab().entries[static_cast<size_t>(app.tab().arrangement.items[static_cast<size_t>(first_idx)].index)].path;
-        r.check("enter_opens_first_selected", f.fake.ops_log.size() == 1 &&
-                                                  f.fake.ops_log[0] == L"open:" + first_path &&
-                                                  first_path == home + L"\\Documents\\Budget.xlsx");
+        const std::wstring notes_sel = home + L"\\Documents\\Notes.txt";
+        const std::wstring budget_sel = home + L"\\Documents\\Budget.xlsx";
+        const bool opened_notes = std::find(f.fake.ops_log.begin(), f.fake.ops_log.end(),
+                                            L"open:" + notes_sel) != f.fake.ops_log.end();
+        const bool opened_budget = std::find(f.fake.ops_log.begin(), f.fake.ops_log.end(),
+                                             L"open:" + budget_sel) != f.fake.ops_log.end();
+        r.check("enter_opens_all_selected", f.fake.ops_log.size() == 2 && opened_notes && opened_budget);
     }
     // ---- Unsupported fallback resolves to a non-ok cache entry (paint shows fallback) ----
     {
@@ -6162,12 +6521,12 @@ void flow_edit_context(FlowReport& r)
         app.key_down(VK_ESCAPE, false, false, false);  // close menu, keep rename active
     const bool rename_still = app.rename_active();
     app.key_down('C', true, false, false);
-    const bool rename_copy = fake.clipboard_text == L"Welcome.txt" && rename_still;
+    const bool rename_copy = fake.clipboard_text == L"Welcome" && rename_still;
     app.key_down('A', true, false, false);
     app.key_down('X', true, false, false);
-    const bool rename_cut = app.rename_text().empty() && fake.clipboard_text == L"Welcome.txt";
+    const bool rename_cut = app.rename_text().empty() && fake.clipboard_text == L"Welcome";
     app.key_down(VK_INSERT, false, true, false);  // Shift+Insert
-    const bool rename_paste = app.rename_text() == L"Welcome.txt";
+    const bool rename_paste = app.rename_text() == L"Welcome";
     if (app.rename_active())
         app.key_down(VK_ESCAPE, false, false, false);
     r.check("rename_keyboard_edit", rename_copy && rename_cut && rename_paste);
@@ -6719,6 +7078,10 @@ void flow_quick_access(FlowReport& r)
         const Menu* m = a->menus().empty() ? nullptr : &a->menus()[0];
         const bool items_ok = m && m->kind == MenuKind::NavContext &&
                               menu_item_by_label(*m, L"Open") &&
+                              menu_item_by_label(*m, L"Open in new tab") &&
+                              menu_item_by_label(*m, L"Open in new window") &&
+                              menu_item_by_label(*m, L"Copy path") &&
+                              menu_item_by_label(*m, L"Properties") &&
                               menu_item_by_label(*m, L"Open file location") == nullptr &&
                               menu_item_by_label(*m, L"Unpin from Quick access");
         default_unpin = items_ok && click_menu_label(*a, L"Unpin from Quick access") &&
@@ -6750,7 +7113,10 @@ void flow_quick_access(FlowReport& r)
         const Menu* m = a->menus().empty() ? nullptr : &a->menus()[0];
         file_menu = m && m->kind == MenuKind::NavContext &&
                     menu_item_by_label(*m, L"Open") != nullptr &&
+                    menu_item_by_label(*m, L"Open in new tab") == nullptr &&
                     menu_item_by_label(*m, L"Open file location") != nullptr &&
+                    menu_item_by_label(*m, L"Copy path") != nullptr &&
+                    menu_item_by_label(*m, L"Properties") != nullptr &&
                     menu_item_by_label(*m, L"Unpin from Quick access") != nullptr;
         a->key_down(VK_ESCAPE, false, false, false);
     }
@@ -6776,6 +7142,21 @@ void flow_quick_access(FlowReport& r)
         click_menu_label(*a, L"Open file location");
     }
     r.check("pinned_file_open_location", core::iequals(a->tab().path, docs));
+    // Pinned file menu actions execute, not just paint: Copy path + Properties.
+    wrow = row_for(welcome);
+    bool copy_path_ok = false;
+    bool props_ok = false;
+    if (wrow) {
+        fake.clipboard_text.clear();
+        click(*a, cx(wrow->rect), cy(wrow->rect), false, false, true);
+        copy_path_ok = click_menu_label(*a, L"Copy path") && fake.clipboard_text == welcome;
+        click(*a, cx(wrow->rect), cy(wrow->rect), false, false, true);
+        fake.ops_log.clear();
+        props_ok = click_menu_label(*a, L"Properties") &&
+                   std::find(fake.ops_log.begin(), fake.ops_log.end(), L"properties:" + welcome) !=
+                       fake.ops_log.end();
+    }
+    r.check("pinned_file_context_actions", copy_path_ok && props_ok);
 
     // Unpin a pinned file; then unpin every default and restore them in default order via the
     // sidebar context menu / Folder Options action.
@@ -6800,16 +7181,27 @@ void flow_quick_access(FlowReport& r)
     for (const auto& def : { desktop, downloads, docs, pictures, music, videos })
         all_defaults_gone = all_defaults_gone && row_for(def) == nullptr;
     r.check("unpin_all_defaults", all_defaults_gone && a->quick_removed_defaults().size() == 6);
-    // Sidebar non-Quick right-click -> Restore Quick access defaults.
+    // Sidebar non-Quick row has its own menu (not Restore); empty pane background restores.
     const NavRow* non_quick = nullptr;
     for (const auto& row : a->layout().nav_rows)
         if (row.kind == NavRow::Kind::Home) {
             non_quick = &row;
             break;
         }
-    bool restored_all = false;
+    bool home_has_own_menu = false;
     if (non_quick) {
         click(*a, cx(non_quick->rect), cy(non_quick->rect), false, false, true);
+        home_has_own_menu = a->menus().size() == 1 && a->menus()[0].kind == MenuKind::NavContext &&
+                            menu_item_by_label(a->menus()[0], L"Open") != nullptr &&
+                            menu_item_by_label(a->menus()[0], L"Properties") != nullptr &&
+                            menu_item_by_label(a->menus()[0], L"Unpin from Quick access") == nullptr;
+        a->key_down(VK_ESCAPE, false, false, false);
+    }
+    r.check("sidebar_non_quick_context", home_has_own_menu);
+    bool restored_all = false;
+    {
+        const RECT nav = a->layout().nav_pane;
+        click(*a, cx(nav), static_cast<int>(nav.bottom) - 10, false, false, true);
         restored_all = a->menus().size() == 1 && a->menus()[0].kind == MenuKind::NavRestoreContext &&
                        menu_item_by_label(a->menus()[0], L"Restore Quick access defaults") != nullptr &&
                        click_menu_label(*a, L"Restore Quick access defaults");

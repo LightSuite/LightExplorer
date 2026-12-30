@@ -21,6 +21,7 @@ struct ExplorerCliFlags {
     bool off = false;
     bool silent = false;
     bool no_taskbar = false;
+    int folder_verb = -1;  // -1 follow on/off, 0 remove folder menu verb, 1 force it
 };
 
 // Returns true when `arg` is one of the explorer CLI flags and records it.

@@ -27,6 +27,7 @@ public:
 
     bool enumerate(uint64_t owner_hwnd, const std::vector<std::wstring>& paths,
                    const std::wstring& folder_path, std::vector<core::ShellMenuEntry>& out);
+    bool enumerate_submenu(const std::vector<uint32_t>& path, std::vector<core::ShellMenuEntry>& out);
     bool invoke(uint32_t command_id);
     void release();
 

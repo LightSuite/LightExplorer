@@ -2271,13 +2271,11 @@ void Win32Platform::open_in_notepad(const std::wstring& path)
 
 void Win32Platform::release_shell_menu()
 {
-    // Stops the hidden shell-menu helper process (if any): all third-party shell extensions,
-    // their threads/handles and the shell namespace providers they loaded die with it; this
-    // process never loaded them.
-    if (shell_menu_host_) {
+    // Mark the helper idle: it stays warm for a short idle window so rapid context menus reuse
+    // the already-loaded shell extensions; its reaper then kills the process (all third-party
+    // extensions/threads/handles die with it). This process never loaded them.
+    if (shell_menu_host_)
         shell_menu_host_->release();
-        shell_menu_host_.reset();
-    }
 }
 
 void Win32Platform::release_shell_context_menu()
@@ -2298,30 +2296,37 @@ bool Win32Platform::enumerate_shell_context_menu(const std::vector<std::wstring>
                                                   std::vector<core::ShellMenuEntry>& out)
 {
     out.clear();
-    release_shell_menu();
     // DEV never loads third-party shell extensions; the harness uses FakePlatform instead.
     if (dev_ || !owner_)
         return false;
     // The real IContextMenu session (COM in-proc shell extensions + namespace providers they
-    // load, their worker threads/handles/DLLs) lives in a short-lived helper process. This UI
-    // process only receives the bounded entry tree over a pipe and forwards the invoked id.
-    auto client = std::make_unique<ShellMenuHostClient>();
+    // load, their worker threads/handles/DLLs) lives in a helper process kept warm briefly
+    // between menus. This UI process only receives the top-level entry list over a pipe
+    // (submenus are fetched lazily on hover) and forwards the invoked id.
+    if (!shell_menu_host_)
+        shell_menu_host_ = std::make_unique<ShellMenuHostClient>();
     const uint64_t hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(owner_));
-    if (!client->enumerate(hwnd, paths, folder_path, out)) {
+    if (!shell_menu_host_->enumerate(hwnd, paths, folder_path, out)) {
         out.clear();
         return false;
     }
-    shell_menu_host_ = std::move(client);
     return true;
+}
+
+bool Win32Platform::enumerate_shell_context_submenu(const std::vector<uint32_t>& path,
+                                                     std::vector<core::ShellMenuEntry>& out)
+{
+    out.clear();
+    if (dev_ || !shell_menu_host_)
+        return false;
+    return shell_menu_host_->enumerate_submenu(path, out);
 }
 
 bool Win32Platform::invoke_shell_context_menu_command(uint32_t command_id)
 {
     if (dev_ || !shell_menu_host_)
         return false;
-    const bool ok = shell_menu_host_->invoke(command_id);
-    shell_menu_host_.reset();
-    return ok;
+    return shell_menu_host_->invoke(command_id);
 }
 
 core::OpResult Win32Platform::run_as_admin(const std::wstring& path)

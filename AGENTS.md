@@ -6,6 +6,13 @@ Read `docs/agents/memory.md` first and update it at task close.
 ## UI look (mandatory)
 
 **UI look**: read `windows_tools/UI-STANDARD.md` before any UI edit; it overrides older style wording.
+**Contours/shadow rule (hard, all in-window surfaces):** never use the old symmetric 3-step halo
+(`menu_shadow_far/outer/inner`) on menus, flyouts, dialogs or panels — zoomed Win11 comparisons
+show it as a hard gray band/double outline on the left/right edges. Every popup/dialog uses the
+diffuse downward shadow language: 0–1 px lateral spread, soft falloff below (menus: modern/classic
+layer arrays in `draw_menu_content`; dialogs: `draw_diffuse_panel_shadow` in `explorer_paint.cpp`).
+Keep a single helper/token source; when adding any new overlay, reuse it and inspect a 400% zoom
+render/capture of the left and bottom edges, not only the 1x screenshot.
 Known visual gaps (confirmed in code; fix only when that view is in scope):
 - Command bar glyphs are monochrome Segoe Fluent Icons where the capture shows two-tone system
   icons (View/Preview/Extract use the closest Fluent glyphs to the newer SVG icon set).

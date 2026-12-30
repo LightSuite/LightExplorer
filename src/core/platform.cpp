@@ -22,6 +22,14 @@ bool parse_explorer_cli_flag(const std::wstring& arg, ExplorerCliFlags& flags)
         flags.no_taskbar = true;
         return true;
     }
+    if (arg == L"--no-folder-verb") {
+        flags.folder_verb = 0;
+        return true;
+    }
+    if (arg == L"--folder-verb") {
+        flags.folder_verb = 1;
+        return true;
+    }
     return false;
 }
 
@@ -46,7 +54,8 @@ const wchar_t* explorer_desktop_shortcut_name()
     return L"LightExplorer.lnk";
 }
 
-IntegrationResult run_explorer_integration(Platform& platform, bool enable, bool taskbar)
+IntegrationResult run_explorer_integration(Platform& platform, bool enable, bool taskbar,
+                                           int folder_verb)
 {
     IntegrationResult result;
     if (platform.is_dev()) {
@@ -55,7 +64,8 @@ IntegrationResult run_explorer_integration(Platform& platform, bool enable, bool
         result.message = L"Explorer integration changes are blocked in the LightExplorer DEV sandbox.";
         return result;
     }
-    const OpResult op = platform.set_shell_integration(enable, enable);
+    const bool want_folder_verb = folder_verb < 0 ? enable : folder_verb != 0;
+    const OpResult op = platform.set_shell_integration(want_folder_verb, enable);
     if (!op.ok) {
         result.exit_code = kExplorerCliError;
         result.error = true;

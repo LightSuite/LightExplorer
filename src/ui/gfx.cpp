@@ -204,7 +204,7 @@ void Canvas::cleanup()
 }
 
 bool Canvas::begin(HDC target, int width, int height, COLORREF background, int dpi,
-                   int origin_x, int origin_y)
+                   int origin_x, int origin_y, bool clear)
 {
     if (width <= 0 || height <= 0)
         return false;
@@ -257,10 +257,12 @@ bool Canvas::begin(HDC target, int width, int height, COLORREF background, int d
         owns_surface_ = true;
     }
 
-    const uint32_t value = pixel_value(background);
-    for (int y = 0; y < height; ++y)
-        std::fill_n(pixels_ + static_cast<size_t>(y) * static_cast<size_t>(stride_),
-                    static_cast<size_t>(width), value);
+    if (clear) {
+        const uint32_t value = pixel_value(background);
+        for (int y = 0; y < height; ++y)
+            std::fill_n(pixels_ + static_cast<size_t>(y) * static_cast<size_t>(stride_),
+                        static_cast<size_t>(width), value);
+    }
     return true;
 }
 
@@ -366,6 +368,12 @@ void Canvas::fill_rect_alpha(int l, int t, int r, int b, COLORREF color, int alp
 
 void Canvas::round_fill(int l, int t, int r, int b, int radius, COLORREF color)
 {
+    round_fill_corners(l, t, r, b, radius, color, true, true, true, true);
+}
+
+void Canvas::round_fill_corners(int l, int t, int r, int b, int radius, COLORREF color,
+                                bool round_tl, bool round_tr, bool round_br, bool round_bl)
+{
     l -= ox_;
     t -= oy_;
     r -= ox_;
@@ -428,14 +436,22 @@ void Canvas::round_fill(int l, int t, int r, int b, int radius, COLORREF color)
             continue;
         }
         const int cy = top ? top_cy : bottom_cy;
-        const int mid_l = std::max(x0, left_cx);
-        const int mid_r = std::min(x1, right_cx);
-        if (mid_r > mid_l)
-            std::fill_n(row + mid_l, static_cast<size_t>(mid_r - mid_l), value);
-        for (int x = x0; x < std::min(x1, left_cx); ++x)
-            corner_pixel(row, x, y, left_cx, cy);
-        for (int x = std::max(x0, right_cx); x < x1; ++x)
-            corner_pixel(row, x, y, right_cx, cy);
+        const bool round_left = top ? round_tl : round_bl;
+        const bool round_right = top ? round_tr : round_br;
+        int span_l = x0;
+        int span_r = x1;
+        if (round_left) {
+            for (int x = x0; x < std::min(x1, left_cx); ++x)
+                corner_pixel(row, x, y, left_cx, cy);
+            span_l = std::max(span_l, left_cx);
+        }
+        if (round_right) {
+            for (int x = std::max(x0, right_cx); x < x1; ++x)
+                corner_pixel(row, x, y, right_cx, cy);
+            span_r = std::min(span_r, right_cx);
+        }
+        if (span_r > span_l)
+            std::fill_n(row + span_l, static_cast<size_t>(span_r - span_l), value);
     }
 }
 
@@ -777,6 +793,9 @@ void Canvas::blend_premul_rounded(int l, int t, int w, int h, const uint32_t* bg
         blend_premul(l, t, w, h, bgra_premul, src_stride_bytes);
         return;
     }
+    // Convert client coordinates to surface-local (dirty-rect surfaces carry an origin).
+    l -= ox_;
+    t -= oy_;
     const int left_cx = l + radius;
     const int right_cx = l + w - radius;
     const int top_cy = t + radius;

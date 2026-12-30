@@ -39,6 +39,7 @@ enum class MenuKind {
     EditContext,
     NavContext,
     NavRestoreContext,
+    TabContext,
 };
 
 enum class Command {
@@ -56,6 +57,7 @@ enum class Command {
     ToggleShowNavPane,
     ToggleCompactView,
     ToggleItemCheckBoxes,
+    ToggleContextMenuModern,
     ToggleShowHidden,
     ToggleShowExtensions,
     SortName,
@@ -80,7 +82,6 @@ enum class Command {
     NewExcel,
     NewZipFolder,
     NewText,
-    NewArchive,
     MoreCompressZip,
     MoreFavorite,
     MoreCopyPath,
@@ -105,7 +106,16 @@ enum class Command {
     CtxUnpinSelectedQuickAccess,
     CtxNavOpen,
     CtxNavOpenLocation,
-    CtxOpenFileLocation,
+    CtxNavOpenNewTab,
+    CtxNavOpenNewWindow,
+    CtxNavCopyPath,
+    CtxNavProperties,
+    CtxNavPinQuickAccess,
+    TabClose,
+    TabCloseOthers,
+    TabCloseRight,
+    TabDuplicate,
+    TabReopen,
     CtxRestoreQuickDefaults,
     CtxExtractAll,
     CtxCompressZip,
@@ -116,6 +126,7 @@ enum class Command {
     CtxCopy,
     CtxCut,
     CtxPaste,
+    CtxShowMoreOptions,
     CtxRename,
     CtxDelete,
     CtxShowInExplorer,
@@ -366,6 +377,7 @@ struct MenuItem {
     int shell_icon_w = 0;
     int shell_icon_h = 0;
     std::vector<uint32_t> shell_icon_bgra;  // premultiplied BGRA (real shell icon)
+    std::vector<uint32_t> shell_path;       // positional path for lazy shell submenu fetch
     std::vector<MenuItem> children;         // dynamic submenu items (shell IContextMenu)
 };
 
@@ -389,6 +401,18 @@ struct Menu {
     int scroll = 0;
     int content_h = 0;
     bool scrollable = false;
+    bool classic_style = false;  // "Show more options": render this context menu as classic
+    // Win11 modern context menu: horizontal command bar (Cut/Copy/Rename/Share/Delete).
+    bool command_bar = false;
+    bool command_bar_top = true;
+    RECT command_bar_rect{};
+    RECT command_buttons[5]{};
+    // Tall modern menus keep "Show more options" pinned above the bottom edge while the
+    // regular item list scrolls underneath.
+    bool footer_pinned = false;
+    RECT footer_sep_rect{};
+    RECT footer_rect{};
+    int max_scroll = 0;  // for footer-pinned menus (regular scrollable menus use content_h)
 };
 
 // Per-menu metrics derived from EXPLORER_UI_SPEC.md §11 (logical px).
@@ -412,6 +436,9 @@ struct MenuStyle {
     bool icons = false;
     bool accent_chevron = false;  // Win11 modern flyouts: thin accent-colored submenu chevrons
     bool flyout = true;           // command-bar dropdown: 14 px text, 14 px separators, radius 8
+    bool modern = false;          // Win11 modern context menu surface (vs classic shell popup)
+    int radius = 8;               // panel corner radius (logical px)
+    int shortcut_x = 0;           // >0: left-anchored shortcut column (modern context menu)
 };
 
 struct Hit {
@@ -425,7 +452,7 @@ struct Hit {
         NavChevron, NavRow, NavDivider, PaneDivider, PreviewPrev, PreviewNext, PreviewPane,
         DetailHeader, DetailDivider, DetailSelectAll, DetailHScroll, VScrollbar, Item,
         StatusDetails, StatusPreview,
-        MenuItem, SubMenuItem,
+        MenuItem, SubMenuItem, MenuCmdBar,
         ColumnDialogRow, ColumnDialogOk, ColumnDialogCancel,
         FolderOptionsTab, FolderOptionsRow, FolderOptionsOk, FolderOptionsApply, FolderOptionsCancel,
         FolderOptionsRestore, FolderOptionsImportPins, FolderOptionsRestoreQuick,
@@ -459,9 +486,14 @@ public:
     void relayout();
 
     void set_invalidate_callback(std::function<void()> cb) { on_invalidate_ = std::move(cb); }
+    // Optional dirty-rect invalidation (hover/caret): host repaints only that client rect.
+    // Falls back to full invalidate when the host provides no rect-aware callback.
+    void set_invalidate_rect_callback(std::function<void(const RECT&)> cb) { on_invalidate_rect_ = std::move(cb); }
     // Optional coalesced invalidation for async worker completions (icons/thumbnails). When set,
     // the host may batch them into one frame instead of repainting per completed item.
     void set_async_invalidate_callback(std::function<void()> cb) { on_invalidate_async_ = std::move(cb); }
+    // Repaints only the active edit field on caret blink ticks (no full-window repaint).
+    void invalidate_caret();
     void set_taskbar_visibility_callback(std::function<void(bool)> cb) { on_taskbar_visibility_ = std::move(cb); }
     bool show_in_taskbar() const { return show_in_taskbar_; }
     void set_close_callback(std::function<void()> cb) { on_close_ = std::move(cb); }
@@ -508,16 +540,19 @@ public:
     // `right` selects the right-button release path (held right-drag marquee then menu).
     void mouse_up(int x, int y, bool right = false);
     void mouse_wheel(int delta, bool horizontal = false);
+    void middle_click(int x, int y);
     bool key_down(int vk, bool ctrl, bool shift, bool alt);
     void char_input(wchar_t ch);
 
     // ---- user actions ----
-    void navigate(const std::wstring& path);
+    void navigate(const std::wstring& path, const std::wstring& select_path = {});
     void go_back();
     void go_forward();
     void go_up();
     void refresh();
     void new_tab();
+    void reopen_closed_tab();
+    void open_in_new_tab(const std::wstring& path);
     bool close_tab(int index);
     void activate_tab(int index);
     void open_item(int arrangement_index);
@@ -576,6 +611,7 @@ public:
     std::wstring window_title() const;
     // Pointer feedback (single-click mode): hand over actionable items and underlined item titles.
     bool wants_hand_cursor() const;
+    bool wants_ibeam_cursor() const;
     bool item_title_underlined(bool selected, bool hovered) const { return single_click_ && (selected || hovered); }
     bool hover_select_armed() const { return hover_select_armed_; }
     void window_deactivated();
@@ -598,6 +634,7 @@ public:
     // ---- accessors (tests / harness) ----
     size_t tab_count() const { return tabs_.size(); }
     int active_tab_index() const { return active_; }
+    int tab_context_target() const { return tab_context_index_; }
     TabState& tab() { return tabs_[static_cast<size_t>(active_)]; }
     const TabState& tab() const { return tabs_[static_cast<size_t>(active_)]; }
     const TabState& tab_at(size_t i) const { return tabs_[i]; }
@@ -712,6 +749,7 @@ public:
     bool show_nav_pane() const { return show_nav_pane_; }
     bool compact_view() const { return compact_view_; }
     bool item_check_boxes() const { return item_check_boxes_; }
+    bool context_menu_modern() const { return context_menu_modern_; }
     const std::vector<std::wstring>& pinned_folders() const { return pinned_; }
     const std::vector<std::wstring>& clipboard_paths() const { return clipboard_paths_; }
     bool clipboard_cut() const { return clipboard_cut_; }
@@ -732,7 +770,11 @@ private:
     bool cmd_selection_enabled() const;
     bool cmd_rename_enabled() const;
     bool cmd_paste_enabled() const;
-    static MenuStyle menu_style(MenuKind kind);
+    MenuStyle menu_style(MenuKind kind, bool force_classic = false) const;
+    bool modern_context_bar_applicable() const;
+    Command modern_context_bar_command(int index) const;
+    bool modern_context_bar_enabled(int index) const;
+    void activate_modern_context_bar(int index);
     void relayout_tabs();
     void relayout_nav_row();
     void relayout_command_bar();
@@ -863,7 +905,7 @@ private:
     void begin_search();
     void end_search_focus(bool clear_query);
     void begin_rename();
-    void commit_rename();
+    bool commit_rename();
     void cancel_rename();
     void request_delete(bool permanent);
     void perform_delete(const std::vector<std::wstring>& paths, bool permanent);
@@ -881,7 +923,6 @@ private:
     void cmd_new_bitmap();
     void cmd_new_shortcut();
     void cmd_new_zip_folder();
-    void cmd_new_archive();
     void cmd_compress_selected();
     void cmd_extract_selected();
     void cmd_extract_here();
@@ -920,6 +961,7 @@ private:
     void toggle_nav_pane();
     void toggle_compact_view();
     void toggle_item_check_boxes();
+    void toggle_context_menu_modern();
     void add_pinned_path(const std::wstring& path);
     void unpin_path(const std::wstring& path);
     int known_folder_kind_for_path(const std::wstring& path) const;
@@ -950,11 +992,19 @@ private:
     void menu_move_focus(int delta);
     bool menu_activate_hover();
     void close_menus();
-    std::vector<MenuItem> build_menu_items(MenuKind kind) const;
+    std::vector<MenuItem> build_menu_items(MenuKind kind, bool force_classic = false) const;
+    void convert_shell_menu_entries(const std::vector<core::ShellMenuEntry>& list,
+                                    std::vector<MenuItem>& dst,
+                                    const std::vector<uint32_t>& base_path) const;
     void position_menus();
     void execute_command(Command command, int data = -1);
     void invalidate();
+    void invalidate_rect(const RECT& rect);
+    void invalidate_menus_area();
     void invalidate_async();
+    bool hit_bounds(const Hit& h, RECT& out) const;
+    void invalidate_hit_change(const Hit& old_hit, const Hit& new_hit);
+    RECT caret_rect() const;
     void set_notice(const std::wstring& text, bool error = false);
     void clear_thumb_cache();
     void trim_thumb_cache();
@@ -997,6 +1047,7 @@ private:
     bool show_nav_pane_ = true;
     bool compact_view_ = false;
     bool item_check_boxes_ = false;
+    bool context_menu_modern_ = false;  // Win11 modern context menu (vs classic shell style)
     bool preview_pane_ = false;
     bool details_pane_ = false;
     bool show_in_taskbar_ = true;
@@ -1082,6 +1133,10 @@ private:
     std::wstring rename_original_;
     std::wstring rename_text_;
     bool rename_replace_ = false;
+    size_t rename_sel_len_ = 0;  // selected prefix length while rename_replace_ is true
+    size_t rename_cursor_ = 0;   // insertion caret offset in rename_text_
+    bool rename_target_is_dir_ = false;
+    std::wstring pending_new_rename_path_;  // newly created item that enters inline rename once listed
 
     bool nav_resize_active_ = false;
     int nav_resize_start_x_ = 0;
@@ -1114,6 +1169,8 @@ private:
     bool nav_context_is_file_ = false;
     bool nav_context_is_default_ = false;
     POINT context_anchor_{};  // client point where the open context menu was requested
+    bool context_classic_override_ = false;  // one-shot "Show more options" classic reopen
+    int tab_context_index_ = -1;  // tab targeted by the open TabContext menu
 
     // Details-view columns: one ordered persisted list { id, width_logical, visible }.
     std::vector<core::ColumnPref> columns_;
@@ -1172,6 +1229,16 @@ private:
     std::map<std::wstring, std::shared_ptr<core::CancelToken>> thumb_tokens_;
     std::set<std::wstring> icon_requested_;  // keys already asked from the icon provider
     std::vector<std::wstring> pending_select_;
+    struct ClosedTabRecord {
+        std::wstring path;
+        core::ViewMode view = core::ViewMode::Tiles;
+        core::SortField sort = core::SortField::Name;
+        core::SortDirection dir = core::SortDirection::Ascending;
+        core::GroupField group = core::GroupField::None;
+    };
+    std::vector<ClosedTabRecord> closed_tabs_;
+    mutable uint32_t paste_probe_seq_ = 0;
+    mutable bool paste_probe_ok_ = false;
 
     // Preview pane decode cache: bounded LRU keyed path|mtime|size|max_w x max_h.
     struct PreviewCacheSlot {
@@ -1212,6 +1279,7 @@ private:
     std::string lightlink_last_state_;
 
     std::function<void()> on_invalidate_;
+    std::function<void(const RECT&)> on_invalidate_rect_;
     std::function<void()> on_invalidate_async_;
     std::function<void(bool)> on_taskbar_visibility_;
     std::function<void()> on_close_;

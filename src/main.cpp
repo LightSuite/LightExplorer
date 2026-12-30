@@ -425,7 +425,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         {
             platform::Win32Platform integration_platform(dev_mode, {});
             result = core::run_explorer_integration(integration_platform, integration_flags.on,
-                                                    !integration_flags.no_taskbar);
+                                                    !integration_flags.no_taskbar,
+                                                    integration_flags.folder_verb);
         }
         if (SUCCEEDED(cli_com))
             CoUninitialize();

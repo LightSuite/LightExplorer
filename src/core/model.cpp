@@ -1327,6 +1327,7 @@ void merge_shared_settings(Settings& incoming, const Settings& disk)
     incoming.show_nav_pane = disk.show_nav_pane;
     incoming.compact_view = disk.compact_view;
     incoming.item_check_boxes = disk.item_check_boxes;
+    incoming.context_menu_modern = disk.context_menu_modern;
     incoming.details_pane = disk.details_pane;
     incoming.preview_pane = disk.preview_pane;
     incoming.show_in_taskbar = disk.show_in_taskbar;
@@ -1368,6 +1369,7 @@ Settings merge_settings_on_save(const Settings& incoming, const Settings& disk,
     pick_bool(&Settings::show_nav_pane);
     pick_bool(&Settings::compact_view);
     pick_bool(&Settings::item_check_boxes);
+    pick_bool(&Settings::context_menu_modern);
     pick_bool(&Settings::details_pane);
     pick_bool(&Settings::preview_pane);
     pick_bool(&Settings::show_in_taskbar);
@@ -1528,6 +1530,7 @@ std::wstring settings_serialize(const Settings& input)
     line(L"show_nav_pane", std::to_wstring(b(s.show_nav_pane)));
     line(L"compact_view", std::to_wstring(b(s.compact_view)));
     line(L"item_check_boxes", std::to_wstring(b(s.item_check_boxes)));
+    line(L"context_menu_modern", std::to_wstring(b(s.context_menu_modern)));
     line(L"details_pane", std::to_wstring(b(s.details_pane)));
     line(L"preview_pane", std::to_wstring(b(s.preview_pane)));
     line(L"show_in_taskbar", std::to_wstring(b(s.show_in_taskbar)));
@@ -1642,6 +1645,7 @@ Settings settings_parse(const std::wstring& text)
         else if (key == L"show_nav_pane") s.show_nav_pane = to_int(value, 1) != 0;
         else if (key == L"compact_view") s.compact_view = to_int(value, 0) != 0;
         else if (key == L"item_check_boxes") s.item_check_boxes = to_int(value, 0) != 0;
+        else if (key == L"context_menu_modern") s.context_menu_modern = to_int(value, 0) != 0;
         else if (key == L"details_pane") s.details_pane = to_int(value, 0) != 0;
         else if (key == L"preview_pane") s.preview_pane = to_int(value, 0) != 0;
         else if (key == L"show_in_taskbar") s.show_in_taskbar = to_int(value, 1) != 0;

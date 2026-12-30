@@ -1,5 +1,7 @@
 #include "core/shell_menu_protocol.h"
 
+#include <algorithm>
+
 namespace core {
 namespace {
 
@@ -132,8 +134,11 @@ void write_entries(Writer& w, const std::vector<ShellMenuEntry>& entries, int de
             flags |= 4;
         if (e.radio)
             flags |= 8;
+        if (e.has_submenu)
+            flags |= 16;
         w.u8(flags);
         w.u32(e.command_id);
+        w.u32(e.menu_index);
         w.wstr(e.label);
         w.wstr(e.shortcut);
         int iw = e.icon_w;
@@ -166,12 +171,14 @@ bool read_entries(Reader& r, std::vector<ShellMenuEntry>& out, int depth)
     for (uint32_t i = 0; i < count; ++i) {
         ShellMenuEntry e;
         uint8_t flags = 0;
-        if (!r.u8(flags) || !r.u32(e.command_id) || !r.wstr(e.label) || !r.wstr(e.shortcut))
+        if (!r.u8(flags) || !r.u32(e.command_id) || !r.u32(e.menu_index) || !r.wstr(e.label) ||
+            !r.wstr(e.shortcut))
             return false;
         e.separator = (flags & 1) != 0;
         e.enabled = (flags & 2) != 0;
         e.checked = (flags & 4) != 0;
         e.radio = (flags & 8) != 0;
+        e.has_submenu = (flags & 16) != 0;
         uint32_t iw = 0, ih = 0, pixels = 0;
         if (!r.u32(iw) || !r.u32(ih) || !r.u32(pixels))
             return false;
@@ -220,6 +227,13 @@ std::vector<uint8_t> encode_shell_menu_request(const ShellMenuRequest& request)
     }
     case ShellMenuRequestType::Invoke: w.u32(request.command_id); break;
     case ShellMenuRequestType::Quit: break;
+    case ShellMenuRequestType::EnumerateSubmenu: {
+        const size_t count = std::min<size_t>(request.submenu_path.size(), kMaxDepth + 1);
+        w.u32(static_cast<uint32_t>(count));
+        for (size_t i = 0; i < count; ++i)
+            w.u32(request.submenu_path[i]);
+        break;
+    }
     }
     return w.take();
 }
@@ -254,6 +268,18 @@ bool decode_shell_menu_request(const uint8_t* data, size_t size, ShellMenuReques
             return false;
         break;
     case ShellMenuRequestType::Quit: out.type = ShellMenuRequestType::Quit; break;
+    case ShellMenuRequestType::EnumerateSubmenu: {
+        out.type = ShellMenuRequestType::EnumerateSubmenu;
+        uint32_t count = 0;
+        if (!r.u32(count) || count == 0 || count > static_cast<uint32_t>(kMaxDepth + 1))
+            return false;
+        out.submenu_path.resize(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!r.u32(out.submenu_path[i]))
+                return false;
+        }
+        break;
+    }
     default: return false;
     }
     return r.pos() == r.size();

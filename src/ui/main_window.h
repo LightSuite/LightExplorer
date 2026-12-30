@@ -3,7 +3,9 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -45,10 +47,17 @@ private:
     void sync_animation_timer();
     void sync_preview_timer();
     void sync_caret_timer();
-    void paint(HDC hdc);
+    void paint(HDC hdc, const RECT& update);
+    void invalidate_client(const RECT* rect);
     void apply_theme();
     void apply_taskbar_visibility(bool visible);
     void sync_accessible(bool force = false);
+    void register_shell_watch();
+    void handle_shell_change(WPARAM wparam, LPARAM lparam);
+    void start_folder_watcher();
+    void stop_folder_watcher();
+    void sync_folder_watch_path();
+    void schedule_shell_refresh();
 
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -75,6 +84,14 @@ private:
     UINT_PTR coalesce_timer_ = 0;
     UINT_PTR caret_timer_ = 0;
     UINT_PTR preview_timer_ = 0;
+    UINT_PTR shell_refresh_timer_ = 0;
+    ULONG shell_notify_register_ = 0;
+    std::wstring shell_refresh_path_;
+    std::thread folder_watch_thread_;
+    std::mutex folder_watch_mu_;
+    std::wstring folder_watch_path_;
+    HANDLE folder_watch_wake_ = nullptr;
+    std::atomic<bool> folder_watch_stop_{ false };
     uint64_t last_async_paint_ms_ = 0;
     uint64_t close_fade_start_ = 0;
     bool closing_ = false;

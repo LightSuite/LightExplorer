@@ -1268,6 +1268,22 @@ bool FakePlatform::enumerate_shell_context_menu(const std::vector<std::wstring>&
     return true;
 }
 
+bool FakePlatform::enumerate_shell_context_submenu(const std::vector<uint32_t>& path,
+                                                    std::vector<core::ShellMenuEntry>& out)
+{
+    out.clear();
+    if (path.empty())
+        return false;
+    const std::vector<core::ShellMenuEntry>* level = &shell_context_menu_entries;
+    for (uint32_t idx : path) {
+        if (idx >= level->size())
+            return false;
+        level = &(*level)[idx].submenu;
+    }
+    out = *level;
+    return !out.empty();
+}
+
 bool FakePlatform::invoke_shell_context_menu_command(uint32_t command_id)
 {
     shell_context_menu_invoked.push_back(command_id);

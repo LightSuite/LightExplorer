@@ -156,6 +156,8 @@ struct ShellMenuEntry {
     bool enabled = true;
     bool checked = false;
     bool radio = false;
+    bool has_submenu = false;  // lazy shell submenu: children are fetched when it actually opens
+    uint32_t menu_index = 0;   // positional index in the native HMENU level (lazy path element)
     int icon_w = 0;
     int icon_h = 0;
     std::vector<uint32_t> icon_bgra;
@@ -269,6 +271,10 @@ public:
     virtual bool enumerate_shell_context_menu(const std::vector<std::wstring>& paths,
                                               const std::wstring& folder_path,
                                               std::vector<ShellMenuEntry>& out) = 0;
+    // Lazily populates one shell submenu identified by its positional path from the root popup
+    // (top-level item index, then child index, ...), matching Explorer's hover-time expansion.
+    virtual bool enumerate_shell_context_submenu(const std::vector<uint32_t>& path,
+                                                 std::vector<ShellMenuEntry>& out) = 0;
     virtual bool invoke_shell_context_menu_command(uint32_t command_id) = 0;
     // Releases the live shell IContextMenu session and unloads unused in-proc shell extensions
     // as soon as the popup closes/cancels or the folder/application goes away.
@@ -314,7 +320,8 @@ public:
 // Applies the CLI/menu Explorer integration toggle through the Platform seam. Enable registers
 // our verbs and selects LightExplorer as the default file manager; disable restores Windows
 // Explorer defaults and removes our verbs/default selection. DEV always returns exit code 3.
-IntegrationResult run_explorer_integration(Platform& platform, bool enable, bool taskbar = true);
+IntegrationResult run_explorer_integration(Platform& platform, bool enable, bool taskbar = true,
+                                           int folder_verb = -1);
 
 // Real shell icon provider contract (implemented in src/platform/shell_icons.cpp; tests use
 // nullptr to fall back to vector icons).

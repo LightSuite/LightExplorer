@@ -14,7 +14,43 @@ int ExplorerApp::S(int logical) const
     return MulDiv(logical, dpi_, 96);
 }
 
-MenuStyle ExplorerApp::menu_style(MenuKind kind)
+bool ExplorerApp::modern_context_bar_applicable() const
+{
+    return context_menu_modern_ && picker_mode_ == 0 && !tabs_.empty() &&
+           !core::is_this_pc(tab().path) && !selected_entries().empty();
+}
+
+Command ExplorerApp::modern_context_bar_command(int index) const
+{
+    switch (index) {
+    case 0: return Command::CtxCut;
+    case 1: return Command::CtxCopy;
+    case 2: return Command::CtxRename;
+    case 3: return Command::CtxShare;
+    case 4: return Command::CtxDelete;
+    default: return Command::None;
+    }
+}
+
+bool ExplorerApp::modern_context_bar_enabled(int index) const
+{
+    if (!modern_context_bar_applicable() || index < 0 || index >= 5)
+        return false;
+    if (index == 2)
+        return cmd_rename_enabled();
+    return cmd_selection_enabled();
+}
+
+void ExplorerApp::activate_modern_context_bar(int index)
+{
+    if (!modern_context_bar_enabled(index))
+        return;
+    const Command cmd = modern_context_bar_command(index);
+    close_menus();
+    execute_command(cmd, 0);
+}
+
+MenuStyle ExplorerApp::menu_style(MenuKind kind, bool force_classic) const
 {
     // Command-bar dropdowns (View/Sort/New/More and their submenus) are Win11 flyouts:
     // 32 px rows, 14 px text, 8 px radius, full-width 4 px separator blocks, 2 px top/bottom pad.
@@ -75,16 +111,28 @@ MenuStyle ExplorerApp::menu_style(MenuKind kind)
     case MenuKind::OpenWithSub:
     case MenuKind::SendToSub:
     case MenuKind::ShellSub:
-        // Real classic Win11 context menu measurements: 239 px minimum width, 24 px rows,
-        // 1 px separators inset 4 px, 4 px top/bottom padding, 13 px text at 37 px, 16 px
-        // icon slot centered at 19 px, thin neutral 4x7 chevron centered 18 px from the right.
-        // Applies to every context submenu (shell submenus included).
         s.flyout = false;
-        s.width = 239; s.row_h = 24; s.sep_h = 8; s.pad_y = 4;
-        s.pad_top = 4; s.pad_bottom = 4;
-        s.icon_x = 19; s.icon_size = 16;
-        s.text_x = 37; s.chevron_right = 18; s.sep_inset = 4;
-        s.full_sep = false; s.icons = true; s.accent_chevron = false;
+        if (context_menu_modern_ && !force_classic) {
+            // Windows 11 modern context menu (light reference: 326 px, 32 px rows,
+            // icon 16 at x16, text 14 at x42, shortcuts left column x243, chevron ~18 right,
+            // 9 px separator blocks, 8 px outer radius).
+            s.modern = true;
+            s.width = 326; s.row_h = 32; s.sep_h = 9; s.pad_y = 4;
+            s.pad_top = 4; s.pad_bottom = 4;
+            s.icon_x = 24; s.icon_size = 16;
+            s.text_x = 42; s.chevron_right = 20; s.sep_inset = 4;
+            s.shortcut_x = 243;
+            s.full_sep = false; s.icons = true; s.accent_chevron = false; s.radius = 8;
+        } else {
+            // Classic shell menu (Win11 "Show more options"): 278 px minimum, 24 px rows,
+            // 6 px radius, 1 px separators inset 5 px (7 px blocks), 16 px icon at x11,
+            // 12 px text at x37, thin neutral chevron ~18 px from right, no shortcut column.
+            s.width = 278; s.row_h = 24; s.sep_h = 7; s.pad_y = 4;
+            s.pad_top = 4; s.pad_bottom = 4;
+            s.icon_x = 19; s.icon_size = 16;
+            s.text_x = 37; s.chevron_right = 18; s.sep_inset = 5;
+            s.full_sep = false; s.icons = true; s.accent_chevron = false; s.radius = 6;
+        }
         break;
     default:
         break;
@@ -374,7 +422,19 @@ bool ExplorerApp::cmd_rename_enabled() const
 
 bool ExplorerApp::cmd_paste_enabled() const
 {
-    return !tabs_.empty() && !core::is_this_pc(tab().path);
+    if (tabs_.empty() || core::is_this_pc(tab().path))
+        return false;
+    const uint32_t seq = platform_.clipboard_sequence();
+    if (has_clipboard_ && seq == clipboard_seq_ && !clipboard_paths_.empty())
+        return true;
+    // Probe the OS clipboard at most once per clipboard sequence number (never per paint).
+    if (seq != paste_probe_seq_) {
+        std::vector<std::wstring> probe;
+        bool probe_cut = false;
+        paste_probe_ok_ = platform_.get_clipboard_files(probe, probe_cut) && !probe.empty();
+        paste_probe_seq_ = seq;
+    }
+    return paste_probe_ok_;
 }
 
 void ExplorerApp::relayout_command_bar()
@@ -1103,9 +1163,9 @@ void ExplorerApp::layout_settings()
     const int title_top = y;
     y += title_h + S(kSettingsCardGap);
     const int identity_top = y;
-    y += std::max(tile_s, identity_h) + S(8);
-    const int link_top = y;
-    y += body_h + S(kSettingsCardGap);
+    y += std::max(tile_s, identity_h);
+    const int link_top = y + S(4);
+    y = link_top + body_h + S(kSettingsCardGap);
     const int card_top = y;
 
     const int card_title_h = S(kAppSubtitleLine);
@@ -1137,9 +1197,8 @@ void ExplorerApp::layout_settings()
                              t + identity_top + name_h + caption_h };
     layout_.settings_tagline = { text_l, t + identity_top + name_h + caption_h, text_r,
                                  t + identity_top + name_h + caption_h + body_h };
-    const int link_w =
-        static_cast<int>(text_measure(fonts_.app_body, L"github.com/LightSuite/LightExplorer").cx) + S(8);
-    layout_.settings_link = { l + pad, t + link_top, l + pad + link_w, t + link_top + body_h };
+    // Link sits under the tagline, aligned with its text column (not the panel/title edge).
+    layout_.settings_link = { text_l, t + link_top, text_r, t + link_top + body_h };
     layout_.settings_card = { l + pad, t + card_top, l + w - pad, t + card_bottom };
     const int inner_l = layout_.settings_card.left + card_pad;
     const int inner_r = layout_.settings_card.right - card_pad;
@@ -1382,20 +1441,30 @@ void ExplorerApp::position_menus()
 
     for (size_t mi = 0; mi < menus_.size(); ++mi) {
         Menu& m = menus_[mi];
-        const MenuStyle st = menu_style(m.kind);
+        const MenuStyle st = menu_style(m.kind, m.classic_style);
         int w = S(st.width);
-        if (m.kind == MenuKind::Context || m.kind == MenuKind::OpenWithSub ||
-            m.kind == MenuKind::SendToSub || m.kind == MenuKind::ShellSub) {
-            // Fit text + shortcut/chevron with the context insets; keep the 239 logical floor.
+        if (m.kind == MenuKind::More) {
+            // Keep the command-bar flyout wide enough for the dynamic pin/unpin label.
             for (const auto& it : m.items) {
                 if (it.kind != MenuItem::Kind::Item)
                     continue;
-                const int tw = static_cast<int>(text_measure(fonts_.menu, it.label).cx);
+                const int tw = static_cast<int>(text_measure(fonts_.menu_flyout, it.label).cx);
                 const int right = S(it.submenu != MenuKind::None ? st.chevron_right + 10 : 12);
-                int extra = 0;
-                if (!it.shortcut.empty())
-                    extra = static_cast<int>(text_measure(fonts_.menu, it.shortcut).cx) + S(24);
-                w = std::max(w, S(st.text_x) + tw + extra + right + S(2));
+                w = std::max(w, S(st.text_x) + tw + right + S(2));
+            }
+        } else if (m.kind == MenuKind::Context || m.kind == MenuKind::OpenWithSub ||
+            m.kind == MenuKind::SendToSub || m.kind == MenuKind::ShellSub) {
+            // Modern Win11 menu keeps a fixed 326 px width (labels ellipsize); classic grows
+            // with its longest label from the 278 px floor.
+            if (!st.modern) {
+                const UiFont& mf = fonts_.menu_classic;
+                for (const auto& it : m.items) {
+                    if (it.kind != MenuItem::Kind::Item)
+                        continue;
+                    const int tw = static_cast<int>(text_measure(mf, it.label).cx);
+                    const int right = S(it.submenu != MenuKind::None ? st.chevron_right + 14 : 12);
+                    w = std::max(w, S(st.text_x) + tw + right);
+                }
             }
         } else if (m.kind == MenuKind::EditContext) {
             // Fit label + right-aligned shortcut hint so the edit menu never clips/ellipsizes.
@@ -1410,6 +1479,12 @@ void ExplorerApp::position_menus()
             }
         }
         w = std::min(w, avail_w);
+        const int border = std::max(1, S(1));
+        const int bar_divider = S(1);
+        const int bar_h = S(58);
+        const int bar_block = bar_h + border;
+        bool show_bar = mi == 0 && st.modern && m.kind == MenuKind::Context &&
+                        modern_context_bar_applicable();
         int y = S(st.pad_top);
         std::vector<int> rel_top;
         std::vector<int> rel_bottom;
@@ -1419,8 +1494,21 @@ void ExplorerApp::position_menus()
             rel_bottom.push_back(y + ih);
             y += ih;
         }
-        const int content_h = y + S(st.pad_bottom);
-        const bool scrollable = content_h > avail_h;
+        const int total_no_bar = y + S(st.pad_bottom);
+        int content_h = total_no_bar + (show_bar ? bar_block : 0);
+        bool scrollable = content_h > avail_h;
+        if (scrollable && show_bar) {
+            // Keep scrolling simple when a tall menu cannot fit: drop the bar block.
+            show_bar = false;
+            content_h = total_no_bar;
+            scrollable = content_h > avail_h;
+        }
+        bool footer_pinned = false;
+        if (scrollable && mi == 0 && st.modern && m.kind == MenuKind::Context &&
+            m.items.size() >= 2 && m.items[m.items.size() - 2].kind == MenuItem::Kind::Separator &&
+            core::iequals(m.items.back().label, L"Show more options")) {
+            footer_pinned = true;
+        }
         const int h = scrollable ? avail_h : content_h;
         m.content_h = content_h;
         m.scrollable = scrollable;
@@ -1431,10 +1519,12 @@ void ExplorerApp::position_menus()
 
         int left = 0;
         int top = 0;
+        bool open_up = false;
         if (mi == 0) {
             if (m.from_context) {
-                // Win11: open at the cursor; flip left/up when near the right/bottom edge, and
-                // only clamp when the flipped side cannot fit either.
+                // Win11: open at the cursor; choose the side with real room (down when it fits,
+                // otherwise up when it fits), and when neither side fits pick the roomier side
+                // instead of always bottom-clamping. Command-bar side follows this decision.
                 left = m.anchor.x;
                 if (left + w > bounds.right) {
                     const int flipped = m.anchor.x - w;
@@ -1442,10 +1532,20 @@ void ExplorerApp::position_menus()
                 }
                 left = std::clamp(left, static_cast<int>(bounds.left),
                                   std::max(static_cast<int>(bounds.left), static_cast<int>(bounds.right) - w));
-                top = m.anchor.y;
-                if (top + h > bounds.bottom) {
-                    const int flipped = m.anchor.y - h;
-                    top = flipped >= bounds.top ? flipped : static_cast<int>(bounds.bottom) - h;
+                const int space_below = static_cast<int>(bounds.bottom) - m.anchor.y;
+                const int space_above = m.anchor.y - static_cast<int>(bounds.top);
+                if (space_below >= h) {
+                    open_up = false;
+                    top = m.anchor.y;
+                } else if (space_above >= h) {
+                    open_up = true;
+                    top = m.anchor.y - h;
+                } else if (space_above > space_below) {
+                    open_up = true;
+                    top = static_cast<int>(bounds.top);
+                } else {
+                    open_up = false;
+                    top = static_cast<int>(bounds.bottom) - h;
                 }
                 top = std::clamp(top, static_cast<int>(bounds.top),
                                  std::max(static_cast<int>(bounds.top), static_cast<int>(bounds.bottom) - h));
@@ -1490,9 +1590,54 @@ void ExplorerApp::position_menus()
                                  std::max(static_cast<int>(bounds.top), static_cast<int>(bounds.bottom) - h));
             }
         }
+        bool bar_top = false;
+        if (show_bar) {
+            // Bar sits on the cursor-near side of the chosen direction: top when opening
+            // downward, bottom when opening upward (even if height clamping shifts the rect).
+            bar_top = !open_up;
+            if (bar_top) {
+                for (int& v : rel_top)
+                    v += bar_block;
+                for (int& v : rel_bottom)
+                    v += bar_block;
+            }
+        }
+        m.command_bar = show_bar;
+        m.command_bar_top = bar_top;
+        m.command_bar_rect = {};
+        for (RECT& br : m.command_buttons)
+            br = {};
+        m.footer_pinned = footer_pinned;
+        m.footer_sep_rect = {};
+        m.footer_rect = {};
         m.rect = { left, top, left + w, top + h };
+        if (show_bar) {
+            if (bar_top)
+                m.command_bar_rect = { left + border, top + border, left + w - border, top + border + bar_h };
+            else
+                m.command_bar_rect = { left + border, top + h - border - bar_h, left + w - border, top + h - border };
+            const int inner_w = std::max(1, w - 2 * border - 4 * bar_divider);
+            const int bw = std::max(1, inner_w / 5);
+            for (int bi = 0; bi < 5; ++bi) {
+                const int bl = left + border + bi * (bw + bar_divider);
+                m.command_buttons[bi] = { bl, m.command_bar_rect.top, bl + bw, m.command_bar_rect.bottom };
+            }
+        }
         for (size_t i = 0; i < m.items.size(); ++i) {
             auto& it = m.items[i];
+            if (footer_pinned && i + 2 == m.items.size()) {
+                const int row_bottom = top + h - S(st.pad_bottom);
+                it.rect = { left, row_bottom - S(st.row_h) - S(st.sep_h), left + w,
+                            row_bottom - S(st.row_h) };
+                m.footer_sep_rect = it.rect;
+                continue;
+            }
+            if (footer_pinned && i + 1 == m.items.size()) {
+                const int row_bottom = top + h - S(st.pad_bottom);
+                it.rect = { left, row_bottom - S(st.row_h), left + w, row_bottom };
+                m.footer_rect = it.rect;
+                continue;
+            }
             it.rect = { left, top + rel_top[i] - m.scroll, left + w, top + rel_bottom[i] - m.scroll };
         }
     }

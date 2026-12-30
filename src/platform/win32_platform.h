@@ -101,6 +101,8 @@ public:
     bool enumerate_shell_context_menu(const std::vector<std::wstring>& paths,
                                       const std::wstring& folder_path,
                                       std::vector<core::ShellMenuEntry>& out) override;
+    bool enumerate_shell_context_submenu(const std::vector<uint32_t>& path,
+                                         std::vector<core::ShellMenuEntry>& out) override;
     bool invoke_shell_context_menu_command(uint32_t command_id) override;
     void release_shell_context_menu() override;
     void open_in_notepad(const std::wstring& path) override;

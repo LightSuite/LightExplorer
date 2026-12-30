@@ -100,6 +100,22 @@ struct Theme {
     COLORREF menu_chevron = 0;
     COLORREF menu_disabled = 0;
     COLORREF menu_shortcut = 0;
+    // Classic shell context menu (Win11 "Show more options" style).
+    COLORREF menu_classic_bg = 0;
+    COLORREF menu_classic_border = 0;
+    COLORREF menu_classic_sep = 0;
+    COLORREF menu_classic_text = 0;
+    COLORREF menu_classic_hover = 0;
+    // Modern Windows 11 context menu (acrylic-like light surface + command bar).
+    COLORREF menu_modern_bg = 0;
+    COLORREF menu_modern_border = 0;
+    COLORREF menu_modern_sep = 0;
+    COLORREF menu_modern_text = 0;
+    COLORREF menu_modern_shortcut = 0;
+    COLORREF menu_modern_hover = 0;
+    COLORREF menu_modern_bar_bg = 0;
+    COLORREF menu_modern_bar_divider = 0;
+    COLORREF menu_shadow_ink = 0;  // diffuse modern drop-shadow ink (blended over window base)
     COLORREF menu_shadow_far = 0;
     COLORREF menu_shadow_outer = 0;
     COLORREF menu_shadow_inner = 0;

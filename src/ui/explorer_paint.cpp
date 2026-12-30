@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 #include "app_version.h"
 #include "metrics.h"
@@ -46,6 +47,29 @@ void stroke_rect(Canvas& c, const RECT& r, int th, COLORREF color)
     c.fill_rect(r.left, r.bottom - th, r.right, r.bottom, color);
     c.fill_rect(r.left, r.top, r.left + th, r.bottom, color);
     c.fill_rect(r.right - th, r.top, r.right, r.bottom, color);
+}
+
+// One shadow language for every in-window popup/dialog: diffuse downward falloff, 0-1 px
+// lateral spread. Never draw the old symmetric 3-step halo: it reads as a hard gray band/double
+// outline on the left/right edges (zoomed Win11 comparisons).
+void draw_diffuse_panel_shadow(Canvas& c, const Theme& th, const RECT& r, int radius_px, int unit)
+{
+    struct Layer {
+        int side;
+        int bottom;
+        double alpha;
+    };
+    static const Layer kLayers[] = {
+        { 1, 20, 0.011 }, { 1, 16, 0.018 }, { 0, 13, 0.027 },
+        { 0, 10, 0.037 }, { 0, 7, 0.047 },  { 0, 4, 0.057 },
+    };
+    const double strength = th.dark ? 1.6 : 1.0;
+    for (const Layer& l : kLayers) {
+        const COLORREF col = blend_color(th.base, th.menu_shadow_ink,
+                                         std::min(0.35, l.alpha * strength));
+        c.round_fill(r.left - l.side * unit, r.top, r.right + l.side * unit,
+                     r.bottom + l.bottom * unit, radius_px + l.side * unit, col);
+    }
 }
 
 // Selection/hover plate shared by tiles, grid cells, rows and drive cards.
@@ -218,9 +242,11 @@ void ExplorerApp::paint(Canvas& c)
         if (t.loading && t.entries_dirty) {
             t.entries_dirty = false;
             rebuild_items(active_, true, true);
+            relayout();
         }
     }
-    relayout();
+    // Geometry is recomputed by state changes (relayout); paint only reads the current layout
+    // so hover/caret dirty-rect frames do not repeat a full column/nav/visuals layout pass.
     // Window base / content area (#FFFFFF in light, #202020 in dark).
     c.fill_rect(0, 0, client_w_, client_h_, theme_.base);
 
@@ -2072,14 +2098,26 @@ void ExplorerApp::paint_rename_overlay(Canvas& c)
     const RECT tr{ edit.left + S(6), edit.top, edit.right - S(6), edit.bottom };
     const int tw = static_cast<int>(text_measure(fonts_.item, rename_text_).cx);
     const int avail = rect_w(tr);
-    if (rename_replace_ && !rename_text_.empty()) {
-        const int sel_w = std::max(S(4), std::min(tw, avail));
-        c.fill_rect(tr.left - S(2), edit.top + S(3), tr.left + sel_w + S(2), edit.bottom - S(3),
+    if (rename_replace_ && rename_sel_len_ > 0 && !rename_text_.empty()) {
+        const size_t sel_len = std::min(rename_sel_len_, rename_text_.size());
+        const std::wstring selected = rename_text_.substr(0, sel_len);
+        const std::wstring rest = rename_text_.substr(sel_len);
+        const int sel_w = static_cast<int>(text_measure(fonts_.item, selected).cx);
+        const int fill_w = std::max(S(4), std::min(sel_w, avail));
+        c.fill_rect(tr.left - S(2), edit.top + S(3), tr.left + fill_w + S(2), edit.bottom - S(3),
                     theme_.edit_selection);
-        c.text(fonts_.item, rename_text_, tr, DT_LEFT | DT_END_ELLIPSIS, theme_.edit_selection_text);
+        c.text(fonts_.item, selected, tr, DT_LEFT | DT_END_ELLIPSIS, theme_.edit_selection_text);
+        if (!rest.empty() && sel_w < avail) {
+            RECT rr{ tr.left + sel_w, tr.top, tr.right, tr.bottom };
+            c.text(fonts_.item, rest, rr, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
+        }
     } else {
         c.text(fonts_.item, rename_text_, tr, DT_LEFT | DT_END_ELLIPSIS, theme_.text);
-        const int caret_x = tr.left + std::min(std::max(0, tw + S(1)), std::max(0, avail - S(1)));
+        const size_t cur = std::min(rename_cursor_, rename_text_.size());
+        const int prefix_w = cur > 0
+            ? static_cast<int>(text_measure(fonts_.item, rename_text_.substr(0, cur)).cx)
+            : 0;
+        const int caret_x = tr.left + std::min(std::max(0, prefix_w + S(1)), std::max(0, avail - S(1)));
         if ((rename_text_.empty() || tw <= avail) && caret_visible())
             c.fill_rect(caret_x, edit.top + S(5), caret_x + std::max(1, S(1)), edit.bottom - S(5), theme_.text);
     }
@@ -2095,7 +2133,7 @@ void ExplorerApp::draw_menu(Canvas& c, const Menu& menu, int level)
     // Render the settled popup into a layer, pre-filled with the destination backdrop, then
     // alpha-blend/scale/slide it for this frame (no flicker, no opaque corner ghosting).
     const RECT r = menu.rect;
-    const int pad = S(9);
+    const int pad = S(24);
     const int layer_l = r.left - pad;
     const int layer_t = r.top - pad;
     const int layer_w = rect_w(r) + pad * 2;
@@ -2129,47 +2167,123 @@ void ExplorerApp::draw_menu(Canvas& c, const Menu& menu, int level)
 void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, int level)
 {
     const RECT r = menu.rect;
-    const MenuStyle st = menu_style(menu.kind);
-    const int radius = S(kMenuRadius);
+    const MenuStyle st = menu_style(menu.kind, menu.classic_style);
+    const bool modern = st.modern;
+    const bool classic_ctx = !st.flyout && !modern &&
+                             (menu.kind == MenuKind::Context || menu.kind == MenuKind::OpenWithSub ||
+                              menu.kind == MenuKind::SendToSub || menu.kind == MenuKind::ShellSub);
+    const int radius = S(st.radius);
     const int border = std::max(1, S(1));  // 1 px logical hairline outline (native Win11 flyout)
-    // Soft subtle elevation shadow (small 3-step halo, no heavy double ring).
-    c.round_fill(r.left - S(4), r.top - S(1), r.right + S(4), r.bottom + S(5), S(kMenuRadius + 3),
-                 theme_.menu_shadow_far);
-    c.round_fill(r.left - S(2), r.top, r.right + S(2), r.bottom + S(3), S(kMenuRadius + 2),
-                 theme_.menu_shadow_outer);
-    c.round_fill(r.left - S(1), r.top + S(1), r.right + S(1), r.bottom + S(2), S(kMenuRadius + 1),
-                 theme_.menu_shadow_inner);
-    // Hairline subtle border + flat near-white (light) / dark native surface.
-    c.round_fill(r.left, r.top, r.right, r.bottom, radius, theme_.menu_border);
-    c.round_fill_vertical(r.left + border, r.top + border, r.right - border, r.bottom - border,
-                          std::max(0, radius - border), theme_.menu_bg_top, theme_.menu_bg_bottom);
+    {
+        // Diffuse downward drop shadow for ALL menus (modern, classic and command-bar
+        // flyouts like View/Sort/New/More): 0-1 px lateral spread only so there is never a
+        // hard halo/gray band on the left/right edge; the shadow reads as a soft drop below.
+        struct ShadowLayer {
+            int side;
+            int bottom;
+            double alpha;
+        };
+        static const ShadowLayer kModernLayers[] = {
+            { 1, 18, 0.010 }, { 1, 15, 0.016 }, { 0, 12, 0.025 },
+            { 0, 9, 0.034 },  { 0, 6, 0.043 },  { 0, 4, 0.052 },
+        };
+        static const ShadowLayer kClassicLayers[] = {
+            { 1, 13, 0.008 }, { 0, 10, 0.016 }, { 0, 7, 0.024 }, { 0, 4, 0.032 },
+        };
+        static const ShadowLayer kFlyoutLayers[] = {
+            { 1, 13, 0.008 }, { 0, 10, 0.016 }, { 0, 7, 0.024 }, { 0, 4, 0.032 },
+        };
+        const ShadowLayer* layers = modern ? kModernLayers
+                                   : classic_ctx ? kClassicLayers : kFlyoutLayers;
+        const size_t layer_count = modern ? std::size(kModernLayers)
+                                    : classic_ctx ? std::size(kClassicLayers)
+                                                  : std::size(kFlyoutLayers);
+        const double strength = theme_.dark ? (modern ? 1.7 : 1.45) : 1.0;
+        for (size_t li = 0; li < layer_count; ++li) {
+            const ShadowLayer& sl = layers[li];
+            const COLORREF col = blend_color(theme_.base, theme_.menu_shadow_ink,
+                                             std::min(0.35, sl.alpha * strength));
+            c.round_fill(r.left - S(sl.side), r.top, r.right + S(sl.side), r.bottom + S(sl.bottom),
+                         S(st.radius + sl.side), col);
+        }
+    }
+    const COLORREF panel_border = modern ? theme_.menu_modern_border
+                                   : classic_ctx ? theme_.menu_classic_border : theme_.menu_border;
+    c.round_fill(r.left, r.top, r.right, r.bottom, radius, panel_border);
+    if (modern)
+        c.round_fill(r.left + border, r.top + border, r.right - border, r.bottom - border,
+                     std::max(0, radius - border), theme_.menu_modern_bg);
+    else if (classic_ctx)
+        c.round_fill(r.left + border, r.top + border, r.right - border, r.bottom - border,
+                     std::max(0, radius - border), theme_.menu_classic_bg);
+    else
+        c.round_fill_vertical(r.left + border, r.top + border, r.right - border, r.bottom - border,
+                              std::max(0, radius - border), theme_.menu_bg_top, theme_.menu_bg_bottom);
+
+    // Win11 modern context menu: horizontal Cut/Copy/Rename/Share/Delete bar on the cursor-near
+    // edge, slightly darker surface, 1 px divider, 5 equal columns + 4 vertical 36 px dividers.
+    if (modern && menu.command_bar && !rect_empty(menu.command_bar_rect)) {
+        const RECT br = menu.command_bar_rect;
+        const int cr = std::max(0, radius - border);
+        c.round_fill_corners(br.left, br.top, br.right, br.bottom, cr, theme_.menu_modern_bar_bg,
+                             menu.command_bar_top, menu.command_bar_top,
+                             !menu.command_bar_top, !menu.command_bar_top);
+        const int line_y = menu.command_bar_top ? br.bottom : br.top - border;
+        c.fill_rect(r.left + border, line_y, r.right - border, line_y + border,
+                    theme_.menu_modern_bar_divider);
+        for (int bi = 1; bi < 5; ++bi) {
+            const int x = menu.command_buttons[bi].left - border;
+            c.fill_rect(x, br.top + S(11), x + border, br.top + S(47), theme_.menu_modern_bar_divider);
+        }
+        static const wchar_t kBarGlyphs[5] = { glyph::Cut, glyph::Copy, glyph::Rename, glyph::Share,
+                                               glyph::Delete };
+        static const wchar_t* kBarLabels[5] = { L"Cut", L"Copy", L"Rename", L"Share", L"Delete" };
+        for (int bi = 0; bi < 5; ++bi) {
+            const RECT btn = menu.command_buttons[bi];
+            const bool enabled = modern_context_bar_enabled(bi);
+            const bool hot = hover_.kind == Hit::Kind::MenuCmdBar && hover_.index == bi;
+            const bool pressed = pressed_.kind == Hit::Kind::MenuCmdBar && pressed_.index == bi && hot;
+            if ((hot || pressed) && enabled) {
+                // Win11 modern command-bar hover is clearly visible (not the subtle list-row tint).
+                const COLORREF hover_fill = blend_color(theme_.menu_modern_bar_bg, theme_.menu_modern_text,
+                                                        pressed ? 0.10 : 0.065);
+                c.round_fill(btn.left + S(2), btn.top + S(2), btn.right - S(2), btn.bottom - S(2), S(4),
+                             hover_fill);
+            }
+            const COLORREF col = enabled ? theme_.menu_modern_text : theme_.menu_disabled;
+            const int isz = S(16);
+            const int cx = (btn.left + btn.right) / 2;
+            draw_glyph(c, fonts_.glyph, kBarGlyphs[bi],
+                       RECT{ cx - isz / 2, br.top + S(12), cx + isz / 2, br.top + S(12) + isz }, col);
+            c.text(fonts_.body, kBarLabels[bi],
+                   RECT{ btn.left, br.top + S(30), btn.right, br.top + S(56) },
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, col);
+        }
+    }
 
     // Rows are clipped to the panel; when the menu is taller than the usable area it scrolls
     // and shows small chevrons at the clipped edge.
     const RECT clip{ r.left, r.top + border, r.right, r.bottom - border };
-    if (menu.scrollable) {
-        const int arrow_w = S(24);
-        const int ax = (r.left + r.right) / 2 - arrow_w / 2;
-        if (menu.scroll > 0) {
-            const RECT up{ ax, r.top + border + S(1), ax + arrow_w, r.top + border + S(17) };
-            draw_glyph(c, fonts_.glyph_small, glyph::ChevronUp, up, theme_.menu_chevron);
-        }
-        if (menu.scroll + rect_h(r) < menu.content_h) {
-            const RECT down{ ax, r.bottom - border - S(17), ax + arrow_w, r.bottom - border - S(1) };
-            draw_glyph(c, fonts_.glyph_small, glyph::ChevronDown, down, theme_.menu_chevron);
-        }
-    }
+    const COLORREF menu_chev = modern ? theme_.menu_modern_shortcut : theme_.menu_chevron;
+    // Tall menus scroll with the wheel/arrow keys; no stray scroll-chevron indicator is painted
+    // over the last row (it read as an unexplained dropdown arrow in the context menu).
 
     for (size_t i = 0; i < menu.items.size(); ++i) {
         const MenuItem& it = menu.items[i];
-        if (it.rect.top < clip.top || it.rect.bottom > clip.bottom)
+        const bool footer_item = menu.footer_pinned && i + 2 >= menu.items.size();
+        const int row_clip_bottom = menu.footer_pinned && !footer_item ? menu.footer_sep_rect.top
+                                                                      : clip.bottom;
+        if (it.rect.top < clip.top || it.rect.bottom > row_clip_bottom)
             continue;  // partially scrolled-out rows are not painted
         if (it.kind == MenuItem::Kind::Separator) {
-            const int mid = (it.rect.top + it.rect.bottom) / 2;
+            const int th = std::max(1, S(1));
+            const int mid = static_cast<int>(it.rect.top) + (rect_h(it.rect) - th) / 2;
             const int inset = S(st.sep_inset);
-            const COLORREF sep_col = st.flyout ? blend_color(theme_.menu_bg, theme_.menu_border, 0.45)
-                                               : theme_.menu_sep;
-            c.fill_rect(it.rect.left + inset, mid, it.rect.right - inset, mid + std::max(1, S(1)), sep_col);
+            const COLORREF sep_col = modern ? theme_.menu_modern_sep
+                                     : classic_ctx ? theme_.menu_classic_sep
+                                     : st.flyout ? blend_color(theme_.menu_bg, theme_.menu_border, 0.45)
+                                                 : theme_.menu_sep;
+            c.fill_rect(it.rect.left + inset, mid, it.rect.right - inset, mid + th, sep_col);
             continue;
         }
         const bool current =
@@ -2187,12 +2301,25 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, int level)
                                    menus_.size() > static_cast<size_t>(level + 1) &&
                                    menus_[static_cast<size_t>(level + 1)].parent_row == static_cast<int>(i);
         const bool hovered = it.enabled && (current || parent_active);
-        const int hy = S(st.row_h >= 30 ? 3 : 0);
-        if (hovered)
-            c.round_fill(it.rect.left + S(4), it.rect.top + hy, it.rect.right - S(4), it.rect.bottom - hy, S(4),
-                         st.flyout ? theme_.menu_hover : theme_.menu_hover_classic);
+        if (hovered) {
+            if (modern)
+                c.round_fill(it.rect.left + S(4), it.rect.top + S(2), it.rect.right - S(4),
+                             it.rect.bottom - S(2), S(4), theme_.menu_modern_hover);
+            else if (classic_ctx)
+                c.round_fill(it.rect.left + S(4), it.rect.top, it.rect.right - S(4), it.rect.bottom, S(2),
+                             theme_.menu_classic_hover);
+            else {
+                const int hy = S(st.row_h >= 30 ? 3 : 0);
+                c.round_fill(it.rect.left + S(4), it.rect.top + hy, it.rect.right - S(4),
+                             it.rect.bottom - hy, S(4),
+                             st.flyout ? theme_.menu_hover : theme_.menu_hover_classic);
+            }
+        }
         const int cy = (it.rect.top + it.rect.bottom) / 2;
-        const COLORREF text_col = it.enabled ? theme_.menu_text : theme_.menu_disabled;
+        const COLORREF text_col = it.enabled
+            ? (modern ? theme_.menu_modern_text
+                      : classic_ctx ? theme_.menu_classic_text : theme_.menu_text)
+            : theme_.menu_disabled;
         const COLORREF accent_col = it.enabled ? theme_.accent : theme_.menu_disabled;
 
         if (st.mark_x > 0 && it.checked) {
@@ -2217,11 +2344,21 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, int level)
             const int ix = it.rect.left + S(st.icon_x) - isz / 2;
             draw_icon(c, it.icon, ix, cy - isz / 2, isz, text_col, accent_col, &fonts_);
         }
-        const UiFont& menu_font = st.flyout ? fonts_.menu_flyout : fonts_.menu;
+        const UiFont& menu_font = (st.flyout || modern) ? fonts_.menu_flyout
+                                 : classic_ctx ? fonts_.menu_classic : fonts_.menu;
         const int label_l = it.rect.left + S(st.text_x);
         const int short_r = it.rect.right - S(it.submenu != MenuKind::None ? st.chevron_right + 10 : 12);
         int label_r = short_r;
-        if (!it.shortcut.empty()) {
+        if (modern) {
+            if (!it.shortcut.empty()) {
+                const int sx = it.rect.left + S(st.shortcut_x);
+                c.text(fonts_.body, it.shortcut, RECT{ sx, it.rect.top, it.rect.right - S(12), it.rect.bottom },
+                       DT_LEFT | DT_END_ELLIPSIS,
+                       it.enabled ? theme_.menu_modern_shortcut : theme_.menu_disabled);
+                label_r = std::min(label_r, sx - S(8));
+            }
+        } else if (!classic_ctx && !it.shortcut.empty()) {
+            // Classic shell menus do not render keyboard shortcuts; flyouts/column/edit menus do.
             const int sw = static_cast<int>(text_measure(menu_font, it.shortcut).cx);
             c.text(menu_font, it.shortcut, RECT{ label_l, it.rect.top, short_r, it.rect.bottom },
                    DT_RIGHT | DT_END_ELLIPSIS,
@@ -2229,18 +2366,18 @@ void ExplorerApp::draw_menu_content(Canvas& c, const Menu& menu, int level)
             label_r = std::max(label_l, short_r - sw - S(16));
         }
         UiFont f = menu_font;
-        if (it.bold)
+        if (it.bold && !modern)
             f.weight = 600;
+        label_r = std::max(label_l, label_r);
         c.text(f, it.label, RECT{ label_l, it.rect.top, label_r, it.rect.bottom }, DT_LEFT | DT_END_ELLIPSIS, text_col);
         if (it.submenu != MenuKind::None) {
-            // Command-bar flyouts: thin ~8 px neutral chevron; classic context menus/submenus:
-            // 4x7 thin gray chevron centered 18 px from the panel right edge.
+            // Thin neutral chevron: modern ~18 px from right at y-center; classic same 4x7 shape.
             const int ccx = it.rect.right - S(st.chevron_right);
-            const int half_h = S(st.flyout ? 4 : 3);
+            const int half_h = S(st.flyout || modern ? 4 : 3);
             const int half_w = S(2);
             const int stroke = std::max(1, S(1));
             const COLORREF chev_col = !it.enabled ? theme_.menu_disabled
-                                                  : (st.accent_chevron ? theme_.accent : theme_.menu_chevron);
+                                                  : (st.accent_chevron ? theme_.accent : menu_chev);
             c.line(ccx - half_w, cy - half_h, ccx + half_w, cy, stroke, chev_col);
             c.line(ccx + half_w, cy, ccx - half_w, cy + half_h, stroke, chev_col);
         }
@@ -2266,13 +2403,8 @@ void ExplorerApp::paint_columns_dialog(Canvas& c)
     const RECT r = layout_.col_dialog_rect;
     if (rect_empty(r))
         return;
-    // Native dialog elevation + 1 px hairline surface (shared language with Folder Options).
-    c.round_fill(r.left - S(4), r.top - S(1), r.right + S(4), r.bottom + S(5), S(kSettingsRadius + 3),
-                 theme_.menu_shadow_far);
-    c.round_fill(r.left - S(2), r.top, r.right + S(2), r.bottom + S(3), S(kSettingsRadius + 2),
-                 theme_.menu_shadow_outer);
-    c.round_fill(r.left - S(1), r.top + S(1), r.right + S(1), r.bottom + S(2), S(kSettingsRadius + 1),
-                 theme_.menu_shadow_inner);
+    // Native dialog elevation + 1 px hairline surface (shared diffuse shadow language).
+    draw_diffuse_panel_shadow(c, theme_, r, S(kSettingsRadius), S(1));
     c.boxed(r.left, r.top, r.right, r.bottom, S(kSettingsRadius), theme_.dialog_bg, theme_.menu_border);
 
     const int pad = S(16);
@@ -2341,13 +2473,8 @@ void ExplorerApp::paint_folder_options(Canvas& c)
     const RECT r = layout_.fo_rect;
     if (rect_empty(r))
         return;
-    // Soft flyout elevation + 1 px hairline dialog surface (same language as Settings).
-    c.round_fill(r.left - S(4), r.top - S(1), r.right + S(4), r.bottom + S(5), S(kSettingsRadius + 3),
-                 theme_.menu_shadow_far);
-    c.round_fill(r.left - S(2), r.top, r.right + S(2), r.bottom + S(3), S(kSettingsRadius + 2),
-                 theme_.menu_shadow_outer);
-    c.round_fill(r.left - S(1), r.top + S(1), r.right + S(1), r.bottom + S(2), S(kSettingsRadius + 1),
-                 theme_.menu_shadow_inner);
+    // Soft flyout elevation + 1 px hairline dialog surface (shared diffuse shadow language).
+    draw_diffuse_panel_shadow(c, theme_, r, S(kSettingsRadius), S(1));
     c.boxed(r.left, r.top, r.right, r.bottom, S(kSettingsRadius), theme_.dialog_bg, theme_.menu_border);
 
     const int pad = S(16);
@@ -2513,13 +2640,8 @@ void ExplorerApp::paint_settings(Canvas& c)
     const RECT r = layout_.settings_rect;
     if (rect_empty(r))
         return;
-    // Soft flyout elevation (same tokens as menus) + 1 px hairline dialog surface.
-    c.round_fill(r.left - S(4), r.top - S(1), r.right + S(4), r.bottom + S(5), S(kSettingsRadius + 3),
-                 theme_.menu_shadow_far);
-    c.round_fill(r.left - S(2), r.top, r.right + S(2), r.bottom + S(3), S(kSettingsRadius + 2),
-                 theme_.menu_shadow_outer);
-    c.round_fill(r.left - S(1), r.top + S(1), r.right + S(1), r.bottom + S(2), S(kSettingsRadius + 1),
-                 theme_.menu_shadow_inner);
+    // Soft flyout elevation + 1 px hairline dialog surface (shared diffuse shadow language).
+    draw_diffuse_panel_shadow(c, theme_, r, S(kSettingsRadius), S(1));
     c.boxed(r.left, r.top, r.right, r.bottom, S(kSettingsRadius), theme_.dialog_bg, theme_.menu_border);
 
     const int pad = S(kSettingsPad);
@@ -2532,8 +2654,9 @@ void ExplorerApp::paint_settings(Canvas& c)
                     focus_w, theme_.accent);
     };
 
-    // Header: title 28/36 semibold + dismiss X (32x32).
-    c.text(fonts_.app_title, L"Settings",
+    // Header: title 28/36 semibold + dismiss X (32x32). This overlay is the About page
+    // (app identity, credits, GitHub link, updates).
+    c.text(fonts_.app_title, L"About",
            RECT{ r.left + pad, title.top, layout_.settings_close.left - S(8), title.bottom },
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
     if (!rect_empty(layout_.settings_close)) {
@@ -2554,26 +2677,18 @@ void ExplorerApp::paint_settings(Canvas& c)
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
     c.text(fonts_.app_caption, L"Version " LIGHTEXPLORER_VERSION_WIDE, layout_.settings_sub,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
-    c.text(fonts_.app_body, L"Native Windows 11 file manager", layout_.settings_tagline,
+    c.text(fonts_.app_body, L"Native Windows 11 file manager \u00b7 Created by Daniel Khadour",
+           layout_.settings_tagline,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text_secondary);
 
     // GitHub link (clickable/focusable).
     const RECT link = layout_.settings_link;
     const bool link_focus = settings_focus_ == 1 && settings_focus_visible_;
-    const bool link_hot = hover_.kind == Hit::Kind::SettingsLink || link_focus;
-    if (hover_.kind == Hit::Kind::SettingsLink && !rect_empty(link))
-        c.round_fill(link.left - S(4), link.top, link.right + S(4), link.bottom, S(4),
-                     blend_color(theme_.accent, theme_.dialog_bg, 0.9));
     if (!rect_empty(link)) {
+        // Plain accent link: no hover pill/background and no underline; keyboard focus keeps
+        // only the thin focus ring for accessibility.
         c.text(fonts_.app_body, L"github.com/LightSuite/LightExplorer", link,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.accent);
-        if (link_hot) {
-            const int tw = static_cast<int>(
-                text_measure(fonts_.app_body, L"github.com/LightSuite/LightExplorer").cx);
-            c.fill_rect(link.left, link.bottom - S(4),
-                        std::min(static_cast<int>(link.right), static_cast<int>(link.left) + tw),
-                        link.bottom - S(3), theme_.accent);
-        }
         if (link_focus)
             focus_ring(link);
     }
