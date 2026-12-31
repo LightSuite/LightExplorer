@@ -208,6 +208,16 @@ void clean_legacy_hook_files(const std::wstring& dir)
 {
     if (dir.empty())
         return;
+    // Only remove old hook EXEs and DLLs that are NOT the current named hook DLLs.
+    // LightExplorerHook.dll and LightExplorerFileHook.dll are the active shell extensions.
+    static const wchar_t* const kKeep[] = {
+        L"LightExplorerHook.dll", L"LightExplorerFileHook.dll"
+    };
+    auto is_current = [](const wchar_t* name) {
+        for (const auto* k : kKeep)
+            if (_wcsicmp(name, k) == 0) return true;
+        return false;
+    };
     static const wchar_t* const kPatterns[] = { L"LightExplorerHook*.dll", L"LightExplorerHook*.exe" };
     for (const wchar_t* pattern : kPatterns) {
         WIN32_FIND_DATAW fd{};
@@ -215,7 +225,7 @@ void clean_legacy_hook_files(const std::wstring& dir)
         if (find == INVALID_HANDLE_VALUE)
             continue;
         do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !is_current(fd.cFileName))
                 DeleteFileW(join(dir, fd.cFileName).c_str());
         } while (FindNextFileW(find, &fd));
         FindClose(find);
@@ -658,6 +668,24 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     if (!written)
         return fail(L"write_exe",
                     L"Could not write LightExplorer.exe. Close any running LightExplorer and try again.", 3);
+
+    // Copy shell extension DLLs alongside the main exe.
+    // These are side-by-side with the exe; setup.cpp is compiled alongside them in build\.
+    {
+        wchar_t self_buf[32768]{};
+        GetModuleFileNameW(nullptr, self_buf, static_cast<DWORD>(std::size(self_buf)));
+        std::wstring self_dir;
+        const std::wstring self_str(self_buf);
+        const size_t sl = self_str.find_last_of(L"\\/");
+        if (sl != std::wstring::npos)
+            self_dir = self_str.substr(0, sl);
+        for (const wchar_t* dll : { L"LightExplorerHook.dll", L"LightExplorerFileHook.dll" }) {
+            const std::wstring src = self_dir.empty() ? std::wstring(dll) : join(self_dir, dll);
+            const std::wstring dst = join(o.dir, dll);
+            if (file_exists(src))
+                CopyFileW(src.c_str(), dst.c_str(), FALSE);
+        }
+    }
     clean_legacy_hook_files(o.dir);
 
     std::wstring warnings;

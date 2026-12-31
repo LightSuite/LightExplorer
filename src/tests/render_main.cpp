@@ -3,6 +3,7 @@
 // files, the registry, the clipboard or the shell.
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
@@ -1110,6 +1111,40 @@ void flow_nav(FlowReport& r)
     r.check("thispc_start", core::is_this_pc(app.tab().path));
     r.check("thispc_drives", app.tab().entries.size() == 4 && app.visuals().size() == 4);
 
+    // Explorer `/select,<path>` launches the parent folder and selects the requested item.
+    {
+        AppFixture reveal_fixture;
+        boot(reveal_fixture);
+        ExplorerApp& reveal_app = *reveal_fixture.app;
+        const std::wstring reveal_folder = home + L"\\RevealMany";
+        reveal_fixture.fake.put_dir(reveal_folder, 1);
+        for (int i = 0; i < 1000; ++i)
+            reveal_fixture.fake.put_file(reveal_folder + L"\\item" + std::to_wstring(i) + L".txt",
+                                         64 + i, 100 + i);
+        const std::wstring reveal_file = reveal_folder + L"\\item700.txt";
+        reveal_app.set_size(900, 500);
+        reveal_app.navigate(reveal_folder, reveal_file);
+        const int reveal_idx = find_arr_index_by_path(reveal_app, reveal_file);
+        const bool reveal_selected = reveal_idx >= 0 &&
+                                     static_cast<size_t>(reveal_idx) < reveal_app.tab().selected.size() &&
+                                     reveal_app.tab().selected[static_cast<size_t>(reveal_idx)] != 0;
+        int reveal_center_delta = 100000;
+        for (const Visual& v : reveal_app.visuals()) {
+            if (!v.header && v.item == reveal_idx) {
+                const int item_center = static_cast<int>(reveal_app.layout().content_viewport.top +
+                                                         (v.rect.top + v.rect.bottom) / 2 -
+                                                         reveal_app.tab().scroll_y);
+                const int viewport_center = static_cast<int>((reveal_app.layout().content_viewport.top +
+                                                              reveal_app.layout().content_viewport.bottom) / 2);
+                reveal_center_delta = std::abs(item_center - viewport_center);
+                break;
+            }
+        }
+        r.check("navigate_parent_selects_reveal_target",
+                reveal_app.tab().path == reveal_folder && reveal_selected && reveal_app.tab().scroll_y > 0 &&
+                    reveal_center_delta <= 2);
+    }
+
     // Double-click the C: drive card -> navigate into the drive root.
     const int drive_idx = find_arr_index_by_path(app, L"C:\\");
     r.check("drive_card_found", drive_idx >= 0);
@@ -1319,6 +1354,26 @@ void flow_nav(FlowReport& r)
                                            core::selected_count(app.tab().selected) == 1 &&
                                            app.tab().entries.size() == 6);
     r.check("pictures_status_ready", core::first_selected(app.tab().selected) == 0);
+
+    // A shell notification can re-enumerate the folder after a context-menu action. Keep the
+    // same viewport and selected path instead of returning the user to the first row.
+    const std::wstring many = home + L"\\Many";
+    f.fake.put_dir(many, 1);
+    for (int i = 0; i < 80; ++i)
+        f.fake.put_file(many + L"\\item" + std::to_wstring(i) + L".txt", 64 + i, 100 + i);
+    app.set_size(640, 340);
+    app.navigate(many);
+    for (int i = 0; i < 5; ++i)
+        app.mouse_wheel(-120, false);
+    const int before_refresh_scroll = app.tab().scroll_y;
+    if (!app.tab().selected.empty())
+        app.tab().selected[0] = 1;
+    app.refresh();
+    r.check("same_folder_refresh_keeps_viewport_and_selection",
+            before_refresh_scroll > 0 && app.tab().scroll_y == before_refresh_scroll &&
+                core::selected_count(app.tab().selected) == 1);
+    app.set_size(1200, 760);
+    app.navigate(home + L"\\Pictures");
 
     // Disabled command-bar actions are dimmed and never show hover; enabled ones do.
     {

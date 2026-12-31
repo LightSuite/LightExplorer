@@ -167,6 +167,24 @@ if (Test-NeedsLink $appExe $appInputs) {
     Write-Host 'app up to date'
 }
 
+# ---- 4b. Shell hook DLLs (desktop context menu + IFileDialog intercept) ----
+$hookSrc    = 'src\shell_hook\light_explorer_hook.cpp'
+$hookDll    = Join-Path $Build 'LightExplorerHook.dll'
+$fdlgSrc    = 'src\shell_hook\file_dialog_hook.cpp'
+$fdlgDll    = Join-Path $Build 'LightExplorerFileHook.dll'
+$dllFlags   = @('-std=c++17','-O2','-shared','-municode','-static',"-specs=$specs",'-DUNICODE','-D_UNICODE','-D_WIN32_WINNT=0x0A00','-DWINVER=0x0A00')
+$dllLibs    = @('-lshell32','-lshlwapi','-lole32','-loleaut32','-luuid','-lcomctl32')
+if ((Test-Path $hookSrc) -and (!(Test-Path $hookDll) -or ((Get-Item $hookSrc).LastWriteTime -gt (Get-Item $hookDll).LastWriteTime))) {
+    Write-Host '  LINK build\LightExplorerHook.dll'
+    & g++ @dllFlags $hookSrc -o $hookDll @dllLibs
+    if ($LASTEXITCODE -ne 0) { throw 'hook DLL link failed' }
+} else { Write-Host 'LightExplorerHook.dll up to date' }
+if ((Test-Path $fdlgSrc) -and (!(Test-Path $fdlgDll) -or ((Get-Item $fdlgSrc).LastWriteTime -gt (Get-Item $fdlgDll).LastWriteTime))) {
+    Write-Host '  LINK build\LightExplorerFileHook.dll'
+    & g++ @dllFlags $fdlgSrc -o $fdlgDll @dllLibs
+    if ($LASTEXITCODE -ne 0) { throw 'file dialog hook DLL link failed' }
+} else { Write-Host 'LightExplorerFileHook.dll up to date' }
+
 $devExe = Join-Path $Build 'LightExplorer-DEV.exe'
 try {
     Copy-Item -LiteralPath $appExe -Destination $devExe -Force -ErrorAction Stop

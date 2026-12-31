@@ -925,12 +925,21 @@ void scenario_revisit(const std::filesystem::path& root, int runs, int timeout_m
         host.install_app(s);
         host.app->initialize();
         host.pump_boot_settle(8000);
+        const size_t first_count = host.app->tab().all_entries.size();
         PhaseStats warm;
         host.run_phase(warm, 3000, [&]() { host.app->navigate(empty); });
         host.drain_pending(8000);
         PhaseStats stats;
         host.run_phase(stats, timeout_ms, [&]() { host.app->navigate(mixed); });
         host.drain_pending(8000);
+        const size_t revisit_count = host.app->tab().all_entries.size();
+        if (revisit_count != first_count) {
+            std::printf("BENCH_FAIL enum_cache_revisit first=%zu revisit=%zu\n", first_count,
+                        revisit_count);
+            ++g_failures;
+        } else {
+            std::printf("ENUM_CACHE_OK entries=%zu\n", revisit_count);
+        }
         row.agg.runs.push_back(stats);
     }
     rows.push_back(std::move(row));
@@ -938,7 +947,7 @@ void scenario_revisit(const std::filesystem::path& root, int runs, int timeout_m
 
 void print_usage()
 {
-    std::printf("usage: LightExplorerBench <fixtures_dir> [--runs N] [--out file] [--quick] [--focus]\n");
+    std::printf("usage: LightExplorerBench <fixtures_dir> [--runs N] [--out file] [--quick] [--focus] [--enum-cache]\n");
 }
 
 }  // namespace
@@ -953,6 +962,7 @@ int wmain(int argc, wchar_t** argv)
     int runs = 3;
     bool quick = false;
     bool focus = false;
+    bool enum_cache_probe = false;
     std::wstring out_path;
     for (int i = 2; i < argc; ++i) {
         const std::wstring a = argv[i];
@@ -964,6 +974,8 @@ int wmain(int argc, wchar_t** argv)
             quick = true;
         else if (a == L"--focus")
             focus = true;
+        else if (a == L"--enum-cache")
+            enum_cache_probe = true;
         else {
             print_usage();
             return 1;
@@ -982,9 +994,13 @@ int wmain(int argc, wchar_t** argv)
     const int timeout = 4000;
     const int view_runs = std::max(1, std::min(runs, 2));
 
-    scenario_app_open(root, L"app_open_mixed", L"mixed", core::ViewMode::Tiles, runs, timeout, rows);
-    scenario_app_open(root, L"app_open_photos", L"photos", core::ViewMode::Large, runs, timeout, rows);
-    if (!quick && focus) {
+    if (enum_cache_probe) {
+        scenario_revisit(root, runs, timeout, rows);
+    } else {
+        scenario_app_open(root, L"app_open_mixed", L"mixed", core::ViewMode::Tiles, runs, timeout, rows);
+        scenario_app_open(root, L"app_open_photos", L"photos", core::ViewMode::Large, runs, timeout, rows);
+    }
+    if (!quick && focus && !enum_cache_probe) {
         scenario_folder_open(root, L"many-300", core::ViewMode::Tiles, runs, timeout, rows);
         scenario_folder_open(root, L"many-1500", core::ViewMode::Tiles, runs, timeout, rows);
         scenario_folder_open(root, L"mixed", core::ViewMode::Tiles, runs, timeout, rows);
@@ -995,7 +1011,7 @@ int wmain(int argc, wchar_t** argv)
         scenario_view_switches(root, std::max(1, view_runs), 1500, rows);
         scenario_cancel_thumbs(root, runs, timeout, rows);
         scenario_revisit(root, runs, timeout, rows);
-    } else if (!quick) {
+    } else if (!quick && !enum_cache_probe) {
         scenario_folder_open(root, L"empty", core::ViewMode::Tiles, runs, timeout, rows);
         scenario_folder_open(root, L"few", core::ViewMode::Tiles, runs, timeout, rows);
         scenario_folder_open(root, L"many-300", core::ViewMode::Tiles, runs, timeout, rows);

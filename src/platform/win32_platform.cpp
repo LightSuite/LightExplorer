@@ -151,6 +151,34 @@ std::wstring shell_known_folder(REFKNOWNFOLDERID id)
     return out;
 }
 
+// The shell's Known Folder API can synchronously wait on profile/redirected-folder providers.
+// Window startup needs these common paths before the first frame, so read the same per-user
+// locations from the already-populated User Shell Folders registry key instead.
+std::wstring startup_user_folder(const wchar_t* value_name, const std::wstring& fallback)
+{
+    wchar_t raw[32768]{};
+    DWORD bytes = sizeof(raw);
+    DWORD type = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+                     value_name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, &type, raw, &bytes) != ERROR_SUCCESS ||
+        raw[0] == L'\0')
+        return fallback;
+
+    wchar_t expanded[32768]{};
+    const DWORD count = ExpandEnvironmentStringsW(raw, expanded, static_cast<DWORD>(std::size(expanded)));
+    if (count == 0 || count > std::size(expanded))
+        return raw;
+    return expanded;
+}
+
+std::wstring startup_environment_path(const wchar_t* name)
+{
+    wchar_t value[32768]{};
+    const DWORD count = GetEnvironmentVariableW(name, value, static_cast<DWORD>(std::size(value)));
+    return count > 0 && count < std::size(value) ? std::wstring(value, count) : std::wstring();
+}
+
 bool read_file_bytes(const std::wstring& path, std::vector<unsigned char>& out, size_t max_bytes,
                      bool& too_large)
 {
@@ -813,6 +841,8 @@ bool run_tar(const std::vector<std::wstring>& args)
     return waited == WAIT_OBJECT_0 && code == 0;
 }
 
+const wchar_t* kDesktopVerbKey =
+    L"Software\\Classes\\DesktopBackground\\shell\\LightExplorer.Open";
 const wchar_t* kFolderVerbKey = L"Software\\Classes\\Directory\\shell\\LightExplorer";
 const wchar_t* kFolderVerbBgKey = L"Software\\Classes\\Directory\\Background\\shell\\LightExplorer";
 const wchar_t* kDriveVerbKey = L"Software\\Classes\\Drive\\shell\\LightExplorer";
@@ -1009,9 +1039,15 @@ struct Win32Platform::EnumWorker {
                 continue;
             }
             auto shared_copy = shared;
+            // enumerate_impl streams early batches to the UI and returns only the final batch.
+            // The cache must retain the full snapshot, or a later cache hit makes earlier rows
+            // disappear until the next explicit refresh invalidates this entry.
+            std::vector<core::FileEntry> cache_entries;
             auto progress = [&](std::vector<core::FileEntry> batch) {
                 if (!req.token || req.token->cancelled.load())
                     return;
+                if (cache && stamp != 0)
+                    cache_entries.insert(cache_entries.end(), batch.begin(), batch.end());
                 core::EnumResult partial;
                 partial.generation = req.generation;
                 partial.path = req.path;
@@ -1032,8 +1068,10 @@ struct Win32Platform::EnumWorker {
                                            result.cancelled, progress);
             if (req.token && req.token->cancelled.load())
                 result.cancelled = true;
-            if (!result.cancelled && result.error.empty() && cache && stamp != 0)
-                cache->store(req.path, req.show_hidden, stamp, result.entries);
+            if (!result.cancelled && result.error.empty() && cache && stamp != 0) {
+                cache_entries.insert(cache_entries.end(), result.entries.begin(), result.entries.end());
+                cache->store(req.path, req.show_hidden, stamp, std::move(cache_entries));
+            }
             post(std::move(result), req.done);
             lk.lock();
         }
@@ -1049,31 +1087,28 @@ Win32Platform::Win32Platform(bool dev, Dispatch dispatch)
     enum_cache_ = std::make_unique<EnumCache>();
     enum_worker_ = std::make_unique<EnumWorker>();
     enum_worker_->start(shared_, enum_cache_.get());
-    local_app_ = shell_known_folder(FOLDERID_LocalAppData);
-    if (local_app_.empty()) {
-        wchar_t buf[MAX_PATH * 2]{};
-        const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
-        if (n > 0 && n < std::size(buf))
-            local_app_ = std::wstring(buf, n);
-    }
+    // Avoid serial SHGetKnownFolderPath calls on every new process. They can take seconds
+    // after login when a known folder is redirected or its shell provider is still waking up.
+    home_ = startup_environment_path(L"USERPROFILE");
+    if (home_.empty())
+        home_ = startup_user_folder(L"Personal", L"");
+    local_app_ = startup_environment_path(L"LOCALAPPDATA");
+    if (local_app_.empty())
+        local_app_ = core::join_path(home_, L"AppData\\Local");
     data_dir_ = core::join_path(local_app_, id_.data_leaf);
-    home_ = shell_known_folder(FOLDERID_Profile);
-    if (home_.empty()) {
-        wchar_t buf[MAX_PATH * 2]{};
-        const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", buf, static_cast<DWORD>(std::size(buf)));
-        if (n > 0 && n < std::size(buf))
-            home_ = std::wstring(buf, n);
-    }
-    static const KNOWNFOLDERID* const kIds[] = { &FOLDERID_Desktop, &FOLDERID_Downloads,
-                                                  &FOLDERID_Documents, &FOLDERID_Pictures,
-                                                  &FOLDERID_Music, &FOLDERID_Videos };
-    static const wchar_t* const kFallback[] = { L"Desktop", L"Downloads", L"Documents",
-                                                 L"Pictures", L"Music", L"Videos" };
-    for (int i = 0; i < static_cast<int>(core::KnownFolder::Count); ++i) {
-        known_[i] = shell_known_folder(*kIds[i]);
-        if (known_[i].empty())
-            known_[i] = core::join_path(home_, kFallback[i]);
-    }
+
+    static const wchar_t* const kValues[] = {
+        L"Desktop",
+        L"{374DE290-123F-4565-9164-39C4925E467B}",
+        L"Personal",
+        L"My Pictures",
+        L"My Music",
+        L"My Video",
+    };
+    static const wchar_t* const kFallback[] = {
+        L"Desktop", L"Downloads", L"Documents", L"Pictures", L"Music", L"Videos"};
+    for (int i = 0; i < static_cast<int>(core::KnownFolder::Count); ++i)
+        known_[i] = startup_user_folder(kValues[i], core::join_path(home_, kFallback[i]));
     paths_valid_ = !dev_ || core::dev_data_dir_is_isolated(data_dir_, local_app_);
 }
 
@@ -2757,7 +2792,14 @@ HWND select_file_in_matching_explorer(IShellWindows* windows, const std::wstring
                     _wcsicmp(location, folder_url.c_str()) == 0) {
                     SHANDLE_PTR wh = 0;
                     IDispatch* doc_disp = nullptr;
-                    if (SUCCEEDED(browser->get_HWND(&wh)) && wh &&
+                    if (SUCCEEDED(browser->get_HWND(&wh)) && wh) {
+                        wchar_t cls[64]{};
+                        const HWND cand = reinterpret_cast<HWND>(wh);
+                        if (GetClassNameW(cand, cls, static_cast<int>(std::size(cls))) == 0 ||
+                            _wcsicmp(cls, L"CabinetWClass") != 0)
+                            wh = 0;
+                    }
+                    if (wh &&
                         SUCCEEDED(browser->get_Document(&doc_disp)) && doc_disp) {
                         IShellFolderViewDual* view = nullptr;
                         if (SUCCEEDED(doc_disp->QueryInterface(
@@ -3283,6 +3325,7 @@ bool Win32Platform::shell_default_manager() const
     };
     const std::wstring dir_verb = std::wstring(kClassesDirShellKey) + L"\\" + kDefaultManagerVerb;
     const std::wstring drive_verb = std::wstring(kClassesDriveShellKey) + L"\\" + kDefaultManagerVerb;
+    const std::wstring desktop_cmd = quoted + L" \"%V\"";
     const std::wstring wine_open =
         std::wstring(kWinEHomeClsidKey) + L"\\shell\\opennewwindow";
     const std::wstring thispc = kThisPcClsidKey;
@@ -3298,6 +3341,8 @@ bool Win32Platform::shell_default_manager() const
            verb_ok(thispc_open, thispc_cmd) &&
            reg_get_string(HKEY_CURRENT_USER, (user + L"\\shell").c_str(), nullptr) == L"open" &&
            verb_ok(user_open, user_cmd) &&
+           reg_get_string(HKEY_CURRENT_USER, (std::wstring(kDesktopVerbKey) + L"\\command").c_str(),
+                          nullptr) == desktop_cmd &&
            reg_get_string(HKEY_CURRENT_USER, kAppPathsExplorerKey, nullptr) == quoted;
 }
 
@@ -3513,10 +3558,66 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         ok = ok && reg_set_string(HKEY_CURRENT_USER, kAppPathsExplorerKey, nullptr, quoted.c_str());
         if (!exe_dir.empty())
             ok = ok && reg_set_string(HKEY_CURRENT_USER, kAppPathsExplorerKey, L"Path", exe_dir.c_str());
+        // Desktop right-click: Win11 serves that menu from explorer.exe, so a registry verb can
+        // only ADD "Open in LightExplorer" (classic/"Show more options"); replacing the modern
+        // menu would need a packaged IExplorerCommand DLL. %V is the Desktop folder path here.
+        {
+            const std::wstring desktop_cmd_key = std::wstring(kDesktopVerbKey) + L"\\command";
+            ok = ok && reg_set_string(HKEY_CURRENT_USER, kDesktopVerbKey, nullptr,
+                                      L"Open in LightExplorer");
+            ok = ok && reg_set_string(HKEY_CURRENT_USER, kDesktopVerbKey, L"Icon",
+                                      (quoted + L",0").c_str());
+            ok = ok && reg_set_string(HKEY_CURRENT_USER, desktop_cmd_key.c_str(), nullptr,
+                                      (quoted + L" \"%V\"").c_str());
+        }
+        // Desktop shell extension: IContextMenu DLL loaded in-proc by explorer.exe.
+        // Subclasses SHELLDLL_DefView to intercept right-click on empty desktop area and
+        // show our own popup (suppresses Explorer's modern menu for the desktop background).
+        // Registered HKCU-only — no elevation required.
+        if (!exe_dir.empty()) {
+            const std::wstring hook_dll = exe_dir + L"\\LightExplorerHook.dll";
+            const std::wstring clsid_key =
+                L"Software\\Classes\\CLSID\\{B3E7C9A2-4F51-4D8B-9E26-7A5C1F0D2846}";
+            const std::wstring inproc_key = clsid_key + L"\\InprocServer32";
+            const std::wstring handler_key =
+                L"Software\\Classes\\DesktopBackground\\shellex\\ContextMenuHandlers\\LightExplorer";
+            reg_set_string(HKEY_CURRENT_USER, inproc_key.c_str(), nullptr, hook_dll.c_str());
+            reg_set_string(HKEY_CURRENT_USER, inproc_key.c_str(), L"ThreadingModel", L"Apartment");
+            reg_set_string(HKEY_CURRENT_USER, handler_key.c_str(), nullptr,
+                           L"{B3E7C9A2-4F51-4D8B-9E26-7A5C1F0D2846}");
+        }
+        // IFileDialog hook: intercepts CoCreateInstance for Open/Save dialogs in every app,
+        // replacing the compact Windows picker with LightExplorer in picker mode.
+        // Registered per-user (HKCU) — overrides the system HKLM registration.
+        if (!exe_dir.empty()) {
+            const std::wstring fdlg_dll = exe_dir + L"\\LightExplorerFileHook.dll";
+            // CLSID_FileOpenDialog = {DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}
+            const std::wstring open_clsid =
+                L"Software\\Classes\\CLSID\\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}";
+            // CLSID_FileSaveDialog = {C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}
+            const std::wstring save_clsid =
+                L"Software\\Classes\\CLSID\\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}";
+            for (const auto& ck : { open_clsid, save_clsid }) {
+                const std::wstring ip = ck + L"\\InprocServer32";
+                reg_set_string(HKEY_CURRENT_USER, ip.c_str(), nullptr, fdlg_dll.c_str());
+                reg_set_string(HKEY_CURRENT_USER, ip.c_str(), L"ThreadingModel", L"Apartment");
+            }
+        }
     } else {
         ok = ok && backup_restore();
         remove_ours_verb(dir_def_verb.c_str());
         remove_ours_verb(drive_def_verb.c_str());
+        remove_ours_verb(kDesktopVerbKey);
+        // Remove desktop shell extension
+        RegDeleteTreeW(HKEY_CURRENT_USER,
+            L"Software\\Classes\\CLSID\\{B3E7C9A2-4F51-4D8B-9E26-7A5C1F0D2846}");
+        RegDeleteKeyW(HKEY_CURRENT_USER,
+            L"Software\\Classes\\DesktopBackground\\shellex\\ContextMenuHandlers\\LightExplorer");
+        // Remove IFileDialog hooks
+        RegDeleteTreeW(HKEY_CURRENT_USER,
+            L"Software\\Classes\\CLSID\\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}");
+        RegDeleteTreeW(HKEY_CURRENT_USER,
+            L"Software\\Classes\\CLSID\\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}");
     }
     cleanup_old_layout();
     if (ok && default_manager && !shell_default_manager())

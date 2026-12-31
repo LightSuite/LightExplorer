@@ -20,6 +20,7 @@
 #include "core/platform.h"
 
 namespace platform {
+class ShellWindowsHost;
 class Win32Platform;
 }
 
@@ -33,7 +34,7 @@ class MainWindow {
 public:
     MainWindow(HINSTANCE instance, bool dev, std::wstring start_path, int picker_mode = 0,
                std::wstring picker_out = {}, bool secondary_instance = false, bool activate_on_show = false,
-               bool explicit_new_window = false);
+               bool explicit_new_window = false, std::wstring start_select_path = {});
     ~MainWindow();
 
     bool create();
@@ -58,6 +59,7 @@ private:
     void start_folder_watcher();
     void stop_folder_watcher();
     void sync_folder_watch_path();
+    void sync_shell_window_path();
     void schedule_shell_refresh();
 
     HINSTANCE instance_ = nullptr;
@@ -67,11 +69,13 @@ private:
     bool activate_on_show_ = false;
     bool explicit_new_window_ = false;
     std::wstring start_path_;
+    std::wstring start_select_path_;
     int picker_mode_ = 0;
     std::wstring picker_out_;
     std::unique_ptr<platform::Win32Platform> platform_;
     std::unique_ptr<core::IconProvider> icons_;
     std::unique_ptr<ui::ExplorerApp> app_;
+    std::unique_ptr<platform::ShellWindowsHost> shell_windows_;
     // Shared with worker threads: the window handle tasks are posted to (null once destroyed).
     std::shared_ptr<std::atomic<HWND>> channel_;
     // Real monitor DPI for native frame metrics; effective UI DPI for layout/fonts/canvas.

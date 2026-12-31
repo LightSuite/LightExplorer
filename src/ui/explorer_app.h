@@ -186,6 +186,7 @@ struct TabState {
     core::GroupField group = core::GroupField::None;
     std::wstring search;
     int scroll_y = 0;
+    int restore_scroll_y = -1;  // retained across a same-folder re-enumeration
 
     // Recursive async search state (cached folder index on workers; streaming batches).
     std::vector<core::FileEntry> search_results;
@@ -485,7 +486,7 @@ class ExplorerApp {
 public:
     ExplorerApp(core::Platform& platform, core::IconProvider* icons = nullptr);
 
-    void initialize(bool fresh_window = false);
+    void initialize(bool fresh_window = false, const core::Settings* startup_settings = nullptr);
     void set_dpi(int dpi);
     void set_size(int width, int height);
     int dpi() const { return dpi_; }
@@ -563,6 +564,10 @@ public:
 
     // ---- user actions ----
     void navigate(const std::wstring& path, const std::wstring& select_path = {});
+    // External shell reveal/select (IShellWindows / SHOpenFolderAndSelectItems / /select).
+    // Reuses an already-loaded matching tab/folder without re-enumerating from disk.
+    void reveal_items(const std::wstring& folder, const std::vector<std::wstring>& item_paths,
+                      bool deselect_others = true);
     void go_back();
     void go_forward();
     void go_up();
@@ -577,6 +582,7 @@ public:
     void activate_tab(int index);
     void open_item(int arrangement_index);
     void system_theme_changed();
+    void wallpaper_tint_ready();
     // Popup animation clock/tick (host timer drives animation_tick while menu_animating()).
     void set_animation_clock(std::function<uint64_t()> clock) { animation_clock_ = std::move(clock); }
     void set_animations_enabled(bool enabled) { animations_enabled_ = enabled; }
@@ -891,9 +897,10 @@ private:
     // data / state helpers
     TabState* active_tab();
     const TabState* active_tab() const;
-    void load_tab(int tab_index);
+    void load_tab(int tab_index, bool preserve_scroll = false);
     void on_enum_done(int tab_index, uint64_t generation, core::EnumResult result);
     void on_drives_done(int tab_index, uint64_t generation, std::vector<core::DriveInfo> drives);
+    void reveal_pending_path();
     void rebuild_items(int tab_index, bool keep_selection, bool partial = false);
     void update_preview_text();
     void step_preview_internal(int delta);
@@ -1296,6 +1303,8 @@ private:
     std::map<std::wstring, std::shared_ptr<core::CancelToken>> thumb_tokens_;
     std::set<std::wstring> icon_requested_;  // keys already asked from the icon provider
     std::vector<std::wstring> pending_select_;
+    std::wstring pending_reveal_path_;
+    std::vector<std::wstring> pending_reveal_paths_;
     struct ClosedTabRecord {
         std::wstring path;
         core::ViewMode view = core::ViewMode::Tiles;

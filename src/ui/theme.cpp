@@ -570,10 +570,11 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
     return t;
 }
 
-Theme load_theme(int theme_mode, bool refresh_system)
+Theme load_theme(int theme_mode, bool refresh_system, bool sample_wallpaper)
 {
     const bool dark = theme_mode == 2 ? true : theme_mode == 1 ? false : !system_uses_light_theme();
-    return make_theme(dark, system_accent_color(), system_title_tint(refresh_system));
+    const TitleTint tint = sample_wallpaper ? system_title_tint(refresh_system) : TitleTint{};
+    return make_theme(dark, system_accent_color(), tint);
 }
 
 void apply_window_theme(HWND hwnd, const Theme& theme)

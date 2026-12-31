@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -183,6 +184,20 @@ void register_jump_list_tasks(const std::wstring& exe, const wchar_t* aumid)
     dest->Release();
 }
 
+void register_jump_list_tasks_async(std::wstring exe, std::wstring aumid)
+{
+    // Shell destination-list COM calls can wait on Explorer/Shell state during a cold logon.
+    // Keep them off the path that creates and first-paints the main window.
+    std::thread([exe = std::move(exe), aumid = std::move(aumid)]() {
+        Sleep(250);  // let the first-frame and 150 ms open transition finish before shell work
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if (SUCCEEDED(hr)) {
+            register_jump_list_tasks(exe, aumid.empty() ? nullptr : aumid.c_str());
+            CoUninitialize();
+        }
+    }).detach();
+}
+
 bool launch_real_explorer(const std::wstring& arg)
 {
     wchar_t windir[MAX_PATH]{};
@@ -278,6 +293,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     uintptr_t shell_menu_out = 0;
     core::ExplorerCliFlags integration_flags;
     std::wstring start_path;
+    std::wstring start_select_path;
     std::wstring navigate_path;
     int picker_mode = 0;
     std::wstring picker_out;
@@ -348,10 +364,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                     target = target.substr(1, target.size() - 2);
                 if (select && !target.empty()) {
                     const DWORD attrs = GetFileAttributesW(target.c_str());
-                    if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                    if (attrs != INVALID_FILE_ATTRIBUTES) {
+                        start_select_path = target;
                         const size_t slash = target.find_last_of(L"\\/");
-                        if (slash != std::wstring::npos && slash > 2)
-                            target = target.substr(0, slash);
+                        if (slash != std::wstring::npos) {
+                            if (slash == 2 && target.size() > 3 && target[1] == L':')
+                                target = target.substr(0, 3);  // C:\file.txt -> C:\ (keep backslash)
+                            else if (slash > 2)
+                                target = target.substr(0, slash);
+                        }
                     }
                 }
                 if (!target.empty())
@@ -497,12 +518,39 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     // button without starting a process, and a bare second launch (no --new-window) still behaves
     // like a Windows taskbar button click: inactive/minimized -> restore and foreground;
     // already foreground -> minimize. --navigate is forwarded before the mutex check.
+    // Forward /select,<file> directly to an existing window so rapid "Reveal in Explorer" calls
+    // never spawn a storm of processes or stall waiting on startup/COM initialization.
+    if (!start_select_path.empty() && !new_window && !dev_mode) {
+        if (HWND existing = FindWindowW(identity.window_class, nullptr)) {
+            if (start_path.size() + start_select_path.size() < 32000) {
+                std::wstring payload;
+                payload.reserve(start_path.size() + start_select_path.size() + 2);
+                payload.append(start_path);
+                payload.push_back(L'\0');
+                payload.append(start_select_path);
+                payload.push_back(L'\0');
+                COPYDATASTRUCT cds{};
+                cds.dwData = 0x4C45534CUL;  // 'LESL'
+                cds.cbData = static_cast<DWORD>(payload.size() * sizeof(wchar_t));
+                cds.lpData = const_cast<wchar_t*>(payload.data());
+                DWORD_PTR result = 0;
+                if (SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                        SMTO_ABORTIFHUNG, 500, &result) &&
+                    result) {
+                    ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
+                    SetForegroundWindow(existing);
+                    return 0;
+                }
+            }
+        }
+    }
+
     if (already_running && !new_window) {
         HWND existing = FindWindowW(identity.window_class, nullptr);
         bool hung = existing && IsHungAppWindow(existing);
         if (existing && !hung) {
             DWORD_PTR ping = 0;
-            if (!SendMessageTimeoutW(existing, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 600, &ping))
+            if (!SendMessageTimeoutW(existing, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2500, &ping))
                 hung = true;
         }
         if (hung) {
@@ -565,10 +613,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         RegisterApplicationRestart(nullptr, 0);
 
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (!dev_mode && !picker_launch && !explorer_pin_identity && SUCCEEDED(com)) {
+    if (!dev_mode && !picker_launch && !explorer_pin_identity) {
         wchar_t self[MAX_PATH * 2]{};
         if (GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self))) > 0)
-            register_jump_list_tasks(self, explicit_aumid ? identity.aumid : nullptr);
+            register_jump_list_tasks_async(self, explicit_aumid ? identity.aumid : L"");
     }
     if (!text_init()) {
         if (SUCCEEDED(com))
@@ -581,7 +629,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     int exit_code = 0;
     {
         MainWindow window(instance, dev_mode, start_path, picker_mode, picker_out, already_running,
-                          already_running || new_window || !start_path.empty(), new_window);
+                          already_running || new_window || !start_path.empty(), new_window,
+                          start_select_path);
         if (window.create())
             exit_code = window.run();
         else

@@ -48,6 +48,21 @@ bool ends_with_ci(const std::wstring& text, const std::wstring& suffix)
     return core::iequals(text.substr(text.size() - suffix.size()), suffix);
 }
 
+std::wstring reveal_comparison_path(const std::wstring& path)
+{
+    std::wstring normalized = core::normalize_path_lexical(path);
+    if (normalized.size() >= 8 && core::iequals(normalized.substr(0, 8), L"\\\\?\\UNC\\"))
+        normalized = L"\\\\" + normalized.substr(8);
+    else if (normalized.size() >= 4 && core::iequals(normalized.substr(0, 4), L"\\\\?\\"))
+        normalized.erase(0, 4);
+    return normalized;
+}
+
+bool same_reveal_path(const std::wstring& a, const std::wstring& b)
+{
+    return core::iequals(reveal_comparison_path(a), reveal_comparison_path(b));
+}
+
 }  // namespace
 
 ExplorerApp::ExplorerApp(core::Platform& platform, core::IconProvider* icons)
@@ -70,9 +85,9 @@ bool ExplorerApp::selection_inactive() const
     return !menus_.empty() || path_edit_active_ || search_focus_;
 }
 
-void ExplorerApp::initialize(bool fresh_window)
+void ExplorerApp::initialize(bool fresh_window, const core::Settings* startup_settings)
 {
-    core::Settings s = platform_.load_settings();
+    core::Settings s = startup_settings ? *startup_settings : platform_.load_settings();
     core::settings_clamp(s);
     window_x_ = s.window_x;
     window_y_ = s.window_y;
@@ -80,7 +95,8 @@ void ExplorerApp::initialize(bool fresh_window)
     window_h_ = s.window_h;
     window_maximized_ = s.maximized;
     theme_mode_ = s.theme_mode;
-    theme_ = load_theme(theme_mode_);
+    // Wallpaper decoding is deferred by the Win32 host so a cold disk cannot delay first paint.
+    theme_ = load_theme(theme_mode_, false, false);
     nav_font_size_ = std::clamp(s.nav_font_size, 12, 14);
     main_font_size_ = std::clamp(s.main_font_size, 12, 15);
     menu_font_size_ = std::clamp(s.menu_font_size, 13, 15);
@@ -163,8 +179,6 @@ void ExplorerApp::initialize(bool fresh_window)
             TabState t;
             apply_defaults(t);
             std::wstring p = core::is_this_pc(path) ? std::wstring(core::kThisPcPath) : core::normalize_path_lexical(path);
-            if (!core::is_this_pc(p) && !platform_.dir_exists(p))
-                p = core::kThisPcPath;
             t.path = p;
             tabs_.push_back(std::move(t));
         }
@@ -228,6 +242,12 @@ void ExplorerApp::set_size(int width, int height)
 void ExplorerApp::system_theme_changed()
 {
     theme_ = load_theme(theme_mode_, true);
+    invalidate();
+}
+
+void ExplorerApp::wallpaper_tint_ready()
+{
+    theme_ = load_theme(theme_mode_, false);
     invalidate();
 }
 
@@ -812,11 +832,12 @@ void ExplorerApp::report_operation_error(const std::wstring& title, const std::w
 
 // ---- data / state ----
 
-void ExplorerApp::load_tab(int tab_index)
+void ExplorerApp::load_tab(int tab_index, bool preserve_scroll)
 {
     if (tab_index < 0 || static_cast<size_t>(tab_index) >= tabs_.size())
         return;
     TabState& t = tabs_[static_cast<size_t>(tab_index)];
+    t.restore_scroll_y = preserve_scroll ? t.scroll_y : -1;
     if (tab_index == active_) {
         rename_active_ = false;
         rename_item_ = -1;
@@ -871,12 +892,9 @@ void ExplorerApp::load_tab(int tab_index)
         platform_.request_drives([this, tab_index, gen](std::vector<core::DriveInfo> d) {
             on_drives_done(tab_index, gen, std::move(d));
         });
-    } else if (!platform_.dir_exists(t.path)) {
-        t.loading = false;
-        t.loaded = true;
-        t.enum_error = L"Path not found";
-        rebuild_items(tab_index, false);
     } else {
+        // Let the enum worker validate restored paths. Probing every saved tab here can block
+        // first paint on cold/network storage; only the active tab is enumerated at startup.
         t.enum_token = platform_.request_enum(gen, t.path, show_hidden_,
                                               [this, tab_index, gen](core::EnumResult r) {
                                                   on_enum_done(tab_index, gen, std::move(r));
@@ -908,6 +926,10 @@ void ExplorerApp::on_enum_done(int tab_index, uint64_t generation, core::EnumRes
         invalidate_async();
         return;
     }
+    if (t.restore_scroll_y >= 0) {
+        t.scroll_y = t.restore_scroll_y;
+        t.restore_scroll_y = -1;
+    }
     t.loading = false;
     t.loaded = true;
     t.entries_dirty = false;
@@ -921,6 +943,57 @@ void ExplorerApp::on_enum_done(int tab_index, uint64_t generation, core::EnumRes
     }
     const bool use_pending = tab_index == active_ && !pending_select_.empty();
     rebuild_items(tab_index, !use_pending, false);
+    if (tab_index == active_ && !pending_reveal_path_.empty())
+        reveal_pending_path();
+}
+
+void ExplorerApp::reveal_pending_path()
+{
+    if (tabs_.empty() || (pending_reveal_path_.empty() && pending_reveal_paths_.empty()))
+        return;
+    std::vector<std::wstring> targets = pending_reveal_paths_;
+    if (targets.empty() && !pending_reveal_path_.empty())
+        targets.push_back(pending_reveal_path_);
+    TabState& t = tab();
+    std::vector<int> matched;
+    for (size_t i = 0; i < t.arrangement.items.size(); ++i) {
+        const int entry_index = t.arrangement.items[i].index;
+        if (entry_index < 0 || static_cast<size_t>(entry_index) >= t.entries.size())
+            continue;
+        const std::wstring& ep = t.entries[static_cast<size_t>(entry_index)].path;
+        for (const auto& target : targets) {
+            if (same_reveal_path(ep, target)) {
+                matched.push_back(static_cast<int>(i));
+                break;
+            }
+        }
+    }
+    if (matched.empty())
+        return;
+    pending_reveal_path_.clear();
+    pending_reveal_paths_.clear();
+
+    std::fill(t.selected.begin(), t.selected.end(), 0);
+    for (int idx : matched) {
+        if (idx >= 0 && static_cast<size_t>(idx) < t.selected.size())
+            t.selected[static_cast<size_t>(idx)] = 1;
+    }
+    const int primary = matched.front();
+    t.anchor = primary;
+    update_preview_text();
+    const Visual* visual = visual_for(primary);
+    if (!visual) {
+        relayout();
+        visual = visual_for(primary);
+    }
+    if (visual) {
+        const int viewport_h = std::max(0, static_cast<int>(layout_.content_viewport.bottom -
+                                                           layout_.content_viewport.top));
+        const int center = static_cast<int>((visual->rect.top + visual->rect.bottom) / 2);
+        t.scroll_y = std::clamp(center - viewport_h / 2, 0, std::max(0, scroll_max_));
+    }
+    relayout();
+    invalidate();
 }
 
 void ExplorerApp::on_drives_done(int tab_index, uint64_t generation, std::vector<core::DriveInfo> drives)
@@ -930,6 +1003,10 @@ void ExplorerApp::on_drives_done(int tab_index, uint64_t generation, std::vector
     TabState& t = tabs_[static_cast<size_t>(tab_index)];
     if (t.generation != generation)
         return;
+    if (t.restore_scroll_y >= 0) {
+        t.scroll_y = t.restore_scroll_y;
+        t.restore_scroll_y = -1;
+    }
     t.drives = drives;
     drives_ = std::move(drives);
     t.all_entries.clear();
@@ -946,10 +1023,13 @@ void ExplorerApp::on_drives_done(int tab_index, uint64_t generation, std::vector
     t.loading = false;
     t.loaded = true;
     t.enum_error.clear();
-    if (tab_index == active_)
+    if (tab_index == active_) {
         rebuild_items(tab_index, false);
-    else
+        if (!pending_reveal_path_.empty())
+            reveal_pending_path();
+    } else {
         invalidate();
+    }
 }
 
 void ExplorerApp::rebuild_items(int tab_index, bool keep_selection, bool partial)
@@ -971,9 +1051,11 @@ void ExplorerApp::rebuild_items(int tab_index, bool keep_selection, bool partial
     std::vector<core::FileEntry> filtered;
     filtered.reserve(source.size());
     for (const auto& e : source) {
-        if (!show_hidden_ && e.is_hidden)
+        const bool reveal_target = !pending_reveal_path_.empty() &&
+                                   same_reveal_path(e.path, pending_reveal_path_);
+        if (!show_hidden_ && e.is_hidden && !reveal_target)
             continue;
-        if (hide_os_files_ && (e.attrs & FILE_ATTRIBUTE_SYSTEM) != 0)
+        if (hide_os_files_ && (e.attrs & FILE_ATTRIBUTE_SYSTEM) != 0 && !reveal_target)
             continue;
         if (picker_mode_ == static_cast<int>(core::PickerMode::PickFolder) && !e.is_dir)
             continue;
@@ -1447,7 +1529,9 @@ void ExplorerApp::refresh_with_selection()
         return;
     prepare_navigation();
     pending_select_ = selected_paths();
-    load_tab(active_);
+    // Shell notifications and explicit refreshes rebuild the same folder. Preserve the user's
+    // viewport while the new enumeration is in flight, then clamp it against the new content.
+    load_tab(active_, true);
 }
 
 void ExplorerApp::open_folder_target(const std::wstring& path)
@@ -1670,8 +1754,28 @@ void ExplorerApp::navigate(const std::wstring& path, const std::wstring& select_
         set_notice(L"Windows cannot find that path. Check the spelling and try again.", true);
         return;
     }
+    pending_reveal_path_ = select_path.empty() ? std::wstring() : core::normalize_path_lexical(select_path);
+    pending_reveal_paths_.clear();
+    if (!pending_reveal_path_.empty())
+        pending_reveal_paths_.push_back(pending_reveal_path_);
     if (core::iequals(t.path, target)) {
-        refresh_with_selection();
+        if (!pending_reveal_path_.empty()) {
+            prepare_navigation();
+            if (t.loaded && !t.loading) {
+                // Fast path: folder is already loaded — select and center immediately without
+                // re-enumerating from disk (prevents stalls/flicker on rapid Reveal in Explorer).
+                reveal_pending_path();
+                if (pending_reveal_path_.empty())
+                    return;
+            } else if (t.loading) {
+                pending_select_.assign(1, pending_reveal_path_);
+                return;
+            }
+            pending_select_.assign(1, pending_reveal_path_);
+            load_tab(active_, true);
+        } else {
+            refresh_with_selection();
+        }
         return;
     }
     prepare_navigation();
@@ -1690,6 +1794,131 @@ void ExplorerApp::navigate(const std::wstring& path, const std::wstring& select_
         picker_field_focus_ = false;
         picker_field_replace_ = false;
     }
+    load_tab(active_);
+    if (picker_mode_ != 0)
+        picker_navigate_field();
+}
+
+void ExplorerApp::reveal_items(const std::wstring& folder, const std::vector<std::wstring>& item_paths,
+                               bool deselect_others)
+{
+    if (tabs_.empty())
+        return;
+    if (folder_options_active_)
+        close_folder_options();
+    if (settings_active_)
+        close_settings();
+    if (columns_dialog_active_)
+        close_columns_dialog();
+    prepare_navigation();
+
+    const std::wstring target = (folder.empty() || core::is_this_pc(folder))
+                                    ? std::wstring(core::kThisPcPath)
+                                    : core::normalize_path_lexical(folder);
+    // Do NOT call dir_exists() here — it blocks the UI thread (can hold the message pump
+    // for hundreds of ms on cold/network paths) and causes rapid reveal calls from VS Code
+    // and other tools to time out and spawn extra windows. The enum worker validates the
+    // path; a bad path produces an enum error shown in the content area, which is fine.
+
+    std::vector<std::wstring> normalized_items;
+    normalized_items.reserve(item_paths.size());
+    for (const auto& p : item_paths) {
+        if (!p.empty())
+            normalized_items.push_back(core::normalize_path_lexical(p));
+    }
+
+    // If another open tab already displays this folder, switch straight to it.
+    if (!core::iequals(tab().path, target)) {
+        for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
+            if (core::iequals(tabs_[static_cast<size_t>(i)].path, target)) {
+                activate_tab(i);
+                break;
+            }
+        }
+    }
+
+    // Keep prior selection when SHOpenFolderAndSelectItems adds items (no SVSI_DESELECTOTHERS).
+    if (!deselect_others && !normalized_items.empty() && core::iequals(tab().path, target)) {
+        TabState& t = tab();
+        if (t.loaded && !t.loading) {
+            int first_added = -1;
+            for (const auto& ip : normalized_items) {
+                for (size_t i = 0; i < t.arrangement.items.size(); ++i) {
+                    const int entry_index = t.arrangement.items[i].index;
+                    if (entry_index >= 0 && static_cast<size_t>(entry_index) < t.entries.size() &&
+                        same_reveal_path(t.entries[static_cast<size_t>(entry_index)].path, ip)) {
+                        if (i < t.selected.size())
+                            t.selected[i] = 1;
+                        if (first_added < 0)
+                            first_added = static_cast<int>(i);
+                        break;
+                    }
+                }
+            }
+            if (first_added >= 0) {
+                t.anchor = first_added;
+                update_preview_text();
+                relayout();
+                invalidate();
+                return;
+            }
+        } else {
+            // Folder is loading — append to pending so on_enum_done handles them.
+            for (const auto& ip : normalized_items) {
+                pending_reveal_paths_.push_back(ip);
+                pending_select_.push_back(ip);
+            }
+            if (!normalized_items.empty())
+                pending_reveal_path_ = normalized_items.front();  // always use latest item
+            return;
+        }
+    }
+
+    if (normalized_items.empty()) {
+        if (!core::iequals(tab().path, target))
+            navigate(target);
+        return;
+    }
+
+    // Always overwrite pending with the latest request — the last reveal wins.
+    pending_reveal_path_ = normalized_items.front();
+    pending_reveal_paths_ = normalized_items;
+    pending_select_ = normalized_items;
+
+    if (core::iequals(tab().path, target)) {
+        TabState& t = tab();
+        if (t.loaded && !t.loading) {
+            reveal_pending_path();
+            if (pending_reveal_path_.empty())
+                return;
+            // Item not yet visible (hidden/system or newly created) — reload with bypass.
+            load_tab(active_, true);
+            return;
+        }
+        // t.loading or not yet loaded: pending_* set above, on_enum_done will handle them.
+        return;
+    }
+    // Different folder: navigate directly without dir_exists() on the UI thread.
+    // dir_exists() can block for hundreds of ms on cold/network paths and prevents
+    // rapid reveal calls from forwarding correctly via SendMessageTimeout.
+    // The enum worker validates the path; a missing folder produces an enum error.
+    if (folder_options_active_)
+        close_folder_options();
+    if (settings_active_)
+        close_settings();
+    if (columns_dialog_active_)
+        close_columns_dialog();
+    TabState& t2 = tab();
+    prepare_navigation();
+    t2.back.push_back(t2.path);
+    if (t2.back.size() > 64)
+        t2.back.erase(t2.back.begin());
+    t2.forward.clear();
+    t2.path = target;
+    t2.search.clear();
+    notice_.clear();
+    notice_error_ = false;
+    // pending_* already set above before this branch
     load_tab(active_);
     if (picker_mode_ != 0)
         picker_navigate_field();
@@ -1719,7 +1948,6 @@ void ExplorerApp::go_back()
     if (picker_mode_ != 0)
         picker_navigate_field();
 }
-
 void ExplorerApp::go_forward()
 {
     if (tabs_.empty())
@@ -1744,7 +1972,6 @@ void ExplorerApp::go_forward()
     if (picker_mode_ != 0)
         picker_navigate_field();
 }
-
 void ExplorerApp::go_up()
 {
     if (tabs_.empty())

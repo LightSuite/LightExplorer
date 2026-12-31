@@ -17,12 +17,14 @@
 #include "icons.h"
 #include "metrics.h"
 #include "platform/shell_icons.h"
+#include "platform/shell_windows_host.h"
 #include "platform/win32_platform.h"
 #include "theme.h"
 
 namespace {
 
 constexpr UINT kWmTask = WM_APP + 1;
+constexpr UINT kWmWallpaperTintReady = WM_APP + 4;
 constexpr UINT_PTR kAnimationTimerId = 1;
 constexpr UINT kAnimationFrameMs = 15;  // ~66 fps for the 150 ms popup open animation
 constexpr UINT_PTR kCloseFadeTimerId = 2;
@@ -348,15 +350,20 @@ private:
 
 MainWindow::MainWindow(HINSTANCE instance, bool dev, std::wstring start_path, int picker_mode,
                        std::wstring picker_out, bool secondary_instance, bool activate_on_show,
-                       bool explicit_new_window)
+                       bool explicit_new_window, std::wstring start_select_path)
     : instance_(instance), dev_(dev), secondary_instance_(secondary_instance),
       activate_on_show_(activate_on_show), explicit_new_window_(explicit_new_window),
-      start_path_(std::move(start_path)), picker_mode_(picker_mode), picker_out_(std::move(picker_out))
+      start_path_(std::move(start_path)), start_select_path_(std::move(start_select_path)),
+      picker_mode_(picker_mode), picker_out_(std::move(picker_out))
 {
 }
 
 MainWindow::~MainWindow()
 {
+    if (shell_windows_) {
+        shell_windows_->shutdown();
+        shell_windows_.reset();
+    }
     stop_folder_watcher();
     if (shell_notify_register_) {
         SHChangeNotifyDeregister(shell_notify_register_);
@@ -495,13 +502,39 @@ bool MainWindow::create()
     // Fresh launch restores the persisted session (when enabled); explicit new windows,
     // pickers and path launches stay single-tab (This PC / requested path).
     const bool fresh_window = picker_mode_ != 0 || explicit_new_window_ || !start_path_.empty();
-    app_->initialize(fresh_window);
+    app_->initialize(fresh_window, &saved);
     if (picker_mode_ != 0)
         app_->set_picker_mode(picker_mode_, picker_out_);
+    if (!picker && !dev_) {
+        shell_windows_ = std::make_unique<platform::ShellWindowsHost>();
+        std::shared_ptr<std::atomic<HWND>> sw_channel = channel_;
+        shell_windows_->initialize(
+            hwnd_,
+            [this, sw_channel](const std::wstring& folder, const std::wstring& item_path,
+                               unsigned int svsif_flags) {
+                const bool deselect_others = (svsif_flags & 0x00000004u) != 0;  // SVSI_DESELECTOTHERS
+                auto* task = new std::function<void()>(
+                    [this, folder, item_path, deselect_others]() {
+                        if (!app_ || closing_ || destroyed_)
+                            return;
+                        if (!item_path.empty())
+                            app_->reveal_items(folder, { item_path }, deselect_others);
+                        else
+                            app_->reveal_items(folder, {}, deselect_others);
+                        sync_folder_watch_path();
+                        sync_shell_window_path();
+                        force_foreground_window(hwnd_);
+                    });
+                const HWND target = sw_channel ? sw_channel->load() : nullptr;
+                if (!target || !PostMessageW(target, kWmTask, 0, reinterpret_cast<LPARAM>(task)))
+                    delete task;
+            });
+    }
     if (!picker && !start_path_.empty()) {
-        app_->navigate(start_path_);
+        app_->navigate(start_path_, start_select_path_);
         sync_folder_watch_path();
     }
+    sync_shell_window_path();
     // Shell-menu helper pre-warm is lazy (first user interaction in ExplorerApp); launching an
     // idle window no longer spawns a helper process that loads every shell extension.
     if (picker) {
@@ -590,6 +623,21 @@ bool MainWindow::create()
             if (ex & WS_EX_LAYERED)
                 SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
         }
+    }
+    if (!picker) {
+        // Decode/sample wallpaper after the first visible frame. WIC can block on a cold
+        // profile or a wallpaper on slower storage; only the title tint waits for it.
+        const std::shared_ptr<std::atomic<HWND>> tint_channel = channel_;
+        std::thread([tint_channel]() {
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            if (SUCCEEDED(hr)) {
+                (void)system_title_tint(true);
+                CoUninitialize();
+                const HWND target = tint_channel ? tint_channel->load() : nullptr;
+                if (target)
+                    PostMessageW(target, kWmWallpaperTintReady, 0, 0);
+            }
+        }).detach();
     }
     if (!picker) {
         app_->lightlink_tick();
@@ -682,8 +730,16 @@ void MainWindow::schedule_shell_refresh()
     shell_refresh_timer_ = SetTimer(hwnd_, kShellRefreshTimerId, delay, nullptr);
 }
 
+void MainWindow::sync_shell_window_path()
+{
+    if (!shell_windows_ || !app_ || app_->tab_count() == 0 || closing_ || destroyed_)
+        return;
+    shell_windows_->set_folder(app_->tab().path);
+}
+
 void MainWindow::sync_folder_watch_path()
 {
+    sync_shell_window_path();
     if (!app_ || app_->tab_count() == 0)
         return;
     std::wstring path = app_->tab().path;
@@ -1452,14 +1508,59 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     case WM_COPYDATA: {
         const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
-        if (cds && cds->dwData == 0x4C454E41UL && cds->lpData && cds->cbData >= sizeof(wchar_t) &&
-            app_) {
-            const std::wstring path(static_cast<const wchar_t*>(cds->lpData));
-            if (!path.empty()) {
-                app_->navigate(path);
-                sync_folder_watch_path();
+        if (!cds || !cds->lpData || !app_)
+            return FALSE;
+        if (cds->dwData == 0x4C454E41UL && cds->cbData >= sizeof(wchar_t)) {  // 'LENA'
+            // Copy path and defer processing via kWmTask so this handler returns immediately.
+            // If SendMessageTimeout is used by the caller, returning fast prevents timeouts
+            // even if the enum worker mutex is briefly held.
+            const std::wstring path(static_cast<const wchar_t*>(cds->lpData),
+                                    cds->cbData / sizeof(wchar_t));
+            const std::wstring path_clean = path.substr(0, path.find(L'\0'));
+            if (!path_clean.empty()) {
+                auto* task = new std::function<void()>([this, path_clean]() {
+                    if (!app_ || closing_ || destroyed_)
+                        return;
+                    app_->reveal_items(path_clean, {}, true);
+                    sync_folder_watch_path();
+                    sync_shell_window_path();
+                });
+                if (!PostMessageW(hwnd_, kWmTask, 0, reinterpret_cast<LPARAM>(task)))
+                    delete task;
             }
             return TRUE;
+        }
+        if (cds->dwData == 0x4C45534CUL && cds->cbData >= sizeof(wchar_t) * 2) {  // 'LESL'
+            const wchar_t* data = static_cast<const wchar_t*>(cds->lpData);
+            const size_t total_chars = cds->cbData / sizeof(wchar_t);
+            const size_t first_len = wcsnlen(data, total_chars);
+            if (first_len < total_chars) {
+                const std::wstring folder(data, first_len);
+                const wchar_t* second = data + first_len + 1;
+                const size_t rem = total_chars - (first_len + 1);
+                const size_t second_len = wcsnlen(second, rem);
+                const std::wstring select_item(second, second_len);
+                if (!folder.empty()) {
+                    // Post async so we return TRUE immediately — the sender (another LightExplorer
+                    // process or any tool calling ShellExecute explorer /select) is blocked in
+                    // SendMessageTimeout until we return. Deferring via kWmTask lets rapid bursts
+                    // of reveal calls all forward without timing out or spawning extra windows.
+                    auto* task = new std::function<void()>([this, folder, select_item]() {
+                        if (!app_ || closing_ || destroyed_)
+                            return;
+                        if (!select_item.empty())
+                            app_->reveal_items(folder, { select_item }, true);
+                        else
+                            app_->reveal_items(folder, {}, true);
+                        sync_folder_watch_path();
+                        sync_shell_window_path();
+                        force_foreground_window(hwnd_);
+                    });
+                    if (!PostMessageW(hwnd_, kWmTask, 0, reinterpret_cast<LPARAM>(task)))
+                        delete task;
+                }
+                return TRUE;
+            }
         }
         return FALSE;
     }
@@ -1497,6 +1598,12 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         }
         return 0;
     }
+    case kWmWallpaperTintReady:
+        if (app_) {
+            app_->wallpaper_tint_ready();
+            apply_theme();
+        }
+        return 0;
     case WM_CLOSE:
         if (closing_)
             return 0;
@@ -1533,6 +1640,10 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     case WM_DESTROY:
         destroyed_ = true;
+        if (shell_windows_) {
+            shell_windows_->shutdown();
+            shell_windows_.reset();
+        }
         stop_folder_watcher();
         if (shell_refresh_timer_) {
             KillTimer(hwnd_, kShellRefreshTimerId);
