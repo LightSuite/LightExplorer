@@ -183,6 +183,20 @@ void register_jump_list_tasks(const std::wstring& exe, const wchar_t* aumid)
     dest->Release();
 }
 
+// Jump List COM calls can wait on the Shell/Explorer state during a cold logon.
+// Run them on a background thread so the main window reaches first paint unblocked.
+static void register_jump_list_tasks_async(std::wstring exe, std::wstring aumid)
+{
+    std::thread([exe = std::move(exe), aumid = std::move(aumid)]() {
+        Sleep(400);  // let first frame and open animation finish
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if (SUCCEEDED(hr)) {
+            register_jump_list_tasks(exe, aumid.empty() ? nullptr : aumid.c_str());
+            CoUninitialize();
+        }
+    }).detach();
+}
+
 bool launch_real_explorer(const std::wstring& arg)
 {
     wchar_t windir[MAX_PATH]{};
@@ -565,10 +579,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         RegisterApplicationRestart(nullptr, 0);
 
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (!dev_mode && !picker_launch && !explorer_pin_identity && SUCCEEDED(com)) {
+    if (!dev_mode && !picker_launch && !explorer_pin_identity) {
         wchar_t self[MAX_PATH * 2]{};
         if (GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self))) > 0)
-            register_jump_list_tasks(self, explicit_aumid ? identity.aumid : nullptr);
+            register_jump_list_tasks_async(self, explicit_aumid ? identity.aumid : L"");
     }
     if (!text_init()) {
         if (SUCCEEDED(com))

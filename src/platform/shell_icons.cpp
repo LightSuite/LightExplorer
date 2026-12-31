@@ -90,6 +90,7 @@ private:
 
 struct ProviderState {
     std::function<void(std::function<void()>)> dispatch;
+    std::function<void()> invalidate;
     ProviderState()
         : ext_cache(kExtIconByteBudget), path_cache(kPathIconByteBudget),
           folder_cache(512u * 1024u)
@@ -97,7 +98,7 @@ struct ProviderState {
     }
     IconCache ext_cache;    // ext|px (in-memory system image list)
     IconCache path_cache;   // icon|path|mtime|px (async shell lookup)
-    IconCache folder_cache; // stock Windows 11 folder icon per px (sync loading placeholder)
+    IconCache folder_cache; // stock Windows 11 folder icon per px
     std::set<std::wstring> pending;
     // Failed lookups retry after a short TTL instead of sticking for the whole session or
     // repeating a synchronous shell call on every paint frame.
@@ -155,24 +156,40 @@ public:
                 return nullptr;
             state_->failed_until.erase(fit);
         }
-        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        core::IconImage image;
-        const bool ok = shell_image::shell_folder_icon(px, image);
-        if (SUCCEEDED(com))
-            CoUninitialize();
-        if (!ok || image.w != px || image.h != px || image.bgra.empty()) {
-            if (state_->failed_until.size() >= kFailedCap)
-                state_->failed_until.clear();
-            state_->failed_until[key] = now + kIconFailureRetryMs;
+        if (!state_->pending.insert(key).second)
             return nullptr;
-        }
-        return state_->folder_cache.insert(key, std::move(image));
+        std::shared_ptr<ProviderState> state = state_;
+        shared_work_pool().post([state, key, px]() {
+            const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            core::IconImage image;
+            const bool ok = shell_image::shell_folder_icon(px, image);
+            if (SUCCEEDED(com))
+                CoUninitialize();
+            auto deliver = [state, key, px, ok, image = std::move(image)]() mutable {
+                state->pending.erase(key);
+                if (ok && image.w == px && image.h == px && !image.bgra.empty()) {
+                    state->folder_cache.insert(key, std::move(image));
+                    state->failed_until.erase(key);
+                } else {
+                    if (state->failed_until.size() >= kFailedCap)
+                        state->failed_until.clear();
+                    state->failed_until[key] = GetTickCount64() + kIconFailureRetryMs;
+                }
+                if (state->invalidate)
+                    state->invalidate();
+            };
+            if (state->dispatch)
+                state->dispatch(std::move(deliver));
+        });
+        return nullptr;
     }
 
     bool request_icon(const core::FileEntry& entry, int px, std::function<void()> done) override
     {
         if (px <= 0 || !state_->dispatch)
             return false;
+        if (done)
+            state_->invalidate = done;
         const bool path_based = core::icon_path_based(entry);
         const std::wstring key = path_based ? core::path_icon_cache_key(entry.path, entry.mtime, px)
                                             : core::ext_icon_cache_key(entry.name, px);

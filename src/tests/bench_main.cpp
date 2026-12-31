@@ -925,12 +925,21 @@ void scenario_revisit(const std::filesystem::path& root, int runs, int timeout_m
         host.install_app(s);
         host.app->initialize();
         host.pump_boot_settle(8000);
+        const size_t first_count = host.app->tab().all_entries.size();
         PhaseStats warm;
         host.run_phase(warm, 3000, [&]() { host.app->navigate(empty); });
         host.drain_pending(8000);
         PhaseStats stats;
         host.run_phase(stats, timeout_ms, [&]() { host.app->navigate(mixed); });
         host.drain_pending(8000);
+        const size_t revisit_count = host.app->tab().all_entries.size();
+        if (first_count != revisit_count) {
+            std::printf("BENCH_FAIL enum_cache_revisit first=%zu revisit=%zu\n", first_count,
+                        revisit_count);
+            ++g_failures;
+        } else {
+            std::printf("ENUM_CACHE_OK entries=%zu\n", revisit_count);
+        }
         row.agg.runs.push_back(stats);
     }
     rows.push_back(std::move(row));

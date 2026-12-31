@@ -151,6 +151,34 @@ std::wstring shell_known_folder(REFKNOWNFOLDERID id)
     return out;
 }
 
+// The shell's Known Folder API can synchronously wait on profile/redirected-folder providers
+// during login (seconds on domain machines or when folder redirection is still being applied).
+// Read the same values from the already-expanded User Shell Folders registry key instead —
+// always populated before any process starts, no shell provider involved.
+static std::wstring startup_user_folder(const wchar_t* value_name, const std::wstring& fallback)
+{
+    wchar_t raw[32768]{};
+    DWORD bytes = sizeof(raw);
+    DWORD type = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+                     value_name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, &type, raw, &bytes) != ERROR_SUCCESS ||
+        raw[0] == L'\0')
+        return fallback;
+    wchar_t expanded[32768]{};
+    const DWORD count = ExpandEnvironmentStringsW(raw, expanded, static_cast<DWORD>(std::size(expanded)));
+    if (count == 0 || count > static_cast<DWORD>(std::size(expanded)))
+        return raw;
+    return expanded;
+}
+
+static std::wstring startup_env(const wchar_t* name)
+{
+    wchar_t value[32768]{};
+    const DWORD n = GetEnvironmentVariableW(name, value, static_cast<DWORD>(std::size(value)));
+    return (n > 0 && n < static_cast<DWORD>(std::size(value))) ? std::wstring(value, n) : std::wstring();
+}
+
 bool read_file_bytes(const std::wstring& path, std::vector<unsigned char>& out, size_t max_bytes,
                      bool& too_large)
 {
@@ -1009,9 +1037,16 @@ struct Win32Platform::EnumWorker {
                 continue;
             }
             auto shared_copy = shared;
+            // enumerate_impl streams early batches to the UI and returns only the final batch.
+            // The cache must retain the full snapshot — otherwise a cache hit on revisit returns
+            // only the last partial batch, making earlier entries disappear until a manual refresh.
+            std::vector<core::FileEntry> cache_entries;
             auto progress = [&](std::vector<core::FileEntry> batch) {
                 if (!req.token || req.token->cancelled.load())
                     return;
+                // Accumulate all batches for the cache before delivering the partial to the UI.
+                if (cache && stamp != 0)
+                    cache_entries.insert(cache_entries.end(), batch.begin(), batch.end());
                 core::EnumResult partial;
                 partial.generation = req.generation;
                 partial.path = req.path;
@@ -1032,8 +1067,11 @@ struct Win32Platform::EnumWorker {
                                            result.cancelled, progress);
             if (req.token && req.token->cancelled.load())
                 result.cancelled = true;
-            if (!result.cancelled && result.error.empty() && cache && stamp != 0)
-                cache->store(req.path, req.show_hidden, stamp, result.entries);
+            if (!result.cancelled && result.error.empty() && cache && stamp != 0) {
+                // Merge final batch into accumulated entries and store the complete snapshot.
+                cache_entries.insert(cache_entries.end(), result.entries.begin(), result.entries.end());
+                cache->store(req.path, req.show_hidden, stamp, std::move(cache_entries));
+            }
             post(std::move(result), req.done);
             lk.lock();
         }
@@ -1049,31 +1087,29 @@ Win32Platform::Win32Platform(bool dev, Dispatch dispatch)
     enum_cache_ = std::make_unique<EnumCache>();
     enum_worker_ = std::make_unique<EnumWorker>();
     enum_worker_->start(shared_, enum_cache_.get());
-    local_app_ = shell_known_folder(FOLDERID_LocalAppData);
-    if (local_app_.empty()) {
-        wchar_t buf[MAX_PATH * 2]{};
-        const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
-        if (n > 0 && n < std::size(buf))
-            local_app_ = std::wstring(buf, n);
-    }
+    local_app_ = startup_env(L"LOCALAPPDATA");
+    if (local_app_.empty())
+        local_app_ = startup_user_folder(L"Local AppData", core::join_path(startup_env(L"USERPROFILE"), L"AppData\\Local"));
+    if (local_app_.empty())
+        local_app_ = shell_known_folder(FOLDERID_LocalAppData);
     data_dir_ = core::join_path(local_app_, id_.data_leaf);
-    home_ = shell_known_folder(FOLDERID_Profile);
-    if (home_.empty()) {
-        wchar_t buf[MAX_PATH * 2]{};
-        const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", buf, static_cast<DWORD>(std::size(buf)));
-        if (n > 0 && n < std::size(buf))
-            home_ = std::wstring(buf, n);
-    }
-    static const KNOWNFOLDERID* const kIds[] = { &FOLDERID_Desktop, &FOLDERID_Downloads,
-                                                  &FOLDERID_Documents, &FOLDERID_Pictures,
-                                                  &FOLDERID_Music, &FOLDERID_Videos };
-    static const wchar_t* const kFallback[] = { L"Desktop", L"Downloads", L"Documents",
-                                                 L"Pictures", L"Music", L"Videos" };
-    for (int i = 0; i < static_cast<int>(core::KnownFolder::Count); ++i) {
-        known_[i] = shell_known_folder(*kIds[i]);
-        if (known_[i].empty())
-            known_[i] = core::join_path(home_, kFallback[i]);
-    }
+    home_ = startup_env(L"USERPROFILE");
+    if (home_.empty())
+        home_ = shell_known_folder(FOLDERID_Profile);
+    // Map each KnownFolder to its User Shell Folders registry value name.
+    // These are pre-expanded at logon and never block on shell providers.
+    static const wchar_t* const kValues[] = {
+        L"Desktop",
+        L"{374DE290-123F-4565-9164-39C4925E467B}",  // Downloads (no classic name)
+        L"Personal",
+        L"My Pictures",
+        L"My Music",
+        L"My Video",
+    };
+    static const wchar_t* const kFallback[] = {
+        L"Desktop", L"Downloads", L"Documents", L"Pictures", L"Music", L"Videos"};
+    for (int i = 0; i < static_cast<int>(core::KnownFolder::Count); ++i)
+        known_[i] = startup_user_folder(kValues[i], core::join_path(home_, kFallback[i]));
     paths_valid_ = !dev_ || core::dev_data_dir_is_isolated(data_dir_, local_app_);
 }
 
