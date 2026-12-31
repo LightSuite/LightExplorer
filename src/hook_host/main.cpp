@@ -1,0 +1,182 @@
+// Hidden helper process that keeps the global WH_GETMESSAGE hook installed for the current
+// desktop session and owns the LightExplorer desktop context menu (the injected DLL in
+// explorer.exe asks this process to show it because desktop IShellWindows lookup only works
+// from outside explorer.exe). Started at logon via HKCU Run by --explorer-on; removed by
+// --explorer-off.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <windowsx.h>
+#include <string>
+
+namespace {
+using ShowMenuFn = int(WINAPI*)(HWND, int, int);
+using WarmMenuFn = int(WINAPI*)(int);
+ShowMenuFn g_show_menu = nullptr;
+WarmMenuFn g_warm_menu = nullptr;
+int g_pending_x = 0;
+int g_pending_y = 0;
+bool g_pending_menu = false;
+bool g_pending_warm = false;
+HWND g_defview = nullptr;
+HWND g_host_wnd = nullptr;
+constexpr UINT kMsgShow = WM_APP + 0x51;
+constexpr UINT kMsgRun = WM_APP + 0x52;
+constexpr UINT kMsgWarm = WM_APP + 0x53;
+constexpr UINT_PTR kTimerRestore = 42;
+constexpr UINT_PTR kTimerWarm = 43;
+
+void set_hooks_enabled(DWORD value)
+{
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\LightExplorer", 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
+        RegSetValueExW(key, L"HooksEnabled", 0, REG_DWORD,
+                       reinterpret_cast<const BYTE*>(&value), sizeof(value));
+        RegCloseKey(key);
+    }
+}
+
+LRESULT CALLBACK host_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == kMsgShow) {
+        g_pending_x = GET_X_LPARAM(lp);
+        g_pending_y = GET_Y_LPARAM(lp);
+        g_defview = reinterpret_cast<HWND>(wp);
+        // Wake the main loop so the menu is handled outside WindowProc dispatch (needed for
+        // out-of-process shell COM / IShellWindows desktop lookup).
+        g_pending_menu = true;
+        PostMessageW(h, kMsgRun, 0, 0);
+        return 2;  // accepted
+    }
+    if (msg == WM_TIMER && wp == kTimerRestore) {
+        KillTimer(h, kTimerRestore);
+        set_hooks_enabled(1);
+        return 0;
+    }
+    if (msg == kMsgWarm) {
+        // Desktop DefView is ready: warm the cached shell menu from the main loop.
+        g_pending_warm = true;
+        PostMessageW(h, kMsgRun, 1, 0);
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == kTimerWarm) {
+        KillTimer(h, kTimerWarm);
+        if (g_warm_menu && g_warm_menu(1) == 0)
+            SetTimer(h, kTimerWarm, 1000, nullptr);  // shell not ready yet: retry
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+std::wstring newest_hook_dll(const std::wstring& dir)
+{
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW((dir + L"\\LightExplorerHook*.dll").c_str(), &fd);
+    std::wstring best;
+    ULONGLONG best_time = 0;
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            const ULONGLONG ft = (static_cast<ULONGLONG>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                                 fd.ftLastWriteTime.dwLowDateTime;
+            if (best.empty() || ft > best_time) {
+                best = fd.cFileName;
+                best_time = ft;
+            }
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+    return dir + L"\\" + (best.empty() ? std::wstring(L"LightExplorerHook.dll") : best);
+}
+}  // namespace
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
+{
+    // Match Explorer's per-monitor DPI so coordinates and menu scaling are physical pixels
+    // on mixed-DPI multi-monitor desktops.
+    if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+        using SetCtxFn = BOOL(WINAPI*)(HANDLE);
+        auto set_ctx = reinterpret_cast<SetCtxFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+        if (!set_ctx || !set_ctx(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)))) {
+            using SetAwareFn = BOOL(WINAPI*)();
+            if (auto set_aware = reinterpret_cast<SetAwareFn>(GetProcAddress(user32, "SetProcessDPIAware")))
+                set_aware();
+        }
+    }
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\LightExplorerHookHost");
+    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (mutex) CloseHandle(mutex);
+        return 0;
+    }
+    wchar_t self[MAX_PATH * 2]{};
+    GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
+    std::wstring path(self);
+    const size_t slash = path.find_last_of(L"\\/");
+    const std::wstring dir = slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
+    const std::wstring dll_path = newest_hook_dll(dir);
+    HMODULE dll = LoadLibraryW(dll_path.c_str());
+    if (!dll)
+        return 1;
+    using ProcFn = LRESULT(CALLBACK*)(int, WPARAM, LPARAM);
+    auto proc = reinterpret_cast<ProcFn>(GetProcAddress(dll, "LightExplorerHookProc"));
+    g_show_menu = reinterpret_cast<ShowMenuFn>(GetProcAddress(dll, "LightExplorerShowDesktopMenu"));
+    g_warm_menu = reinterpret_cast<WarmMenuFn>(GetProcAddress(dll, "LightExplorerWarmDesktopMenu"));
+    if (!proc || !g_show_menu)
+        return 1;
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &host_wnd_proc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"LightExplorerHookHostWnd";
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        return 1;
+    HWND host_wnd = CreateWindowExW(0, L"LightExplorerHookHostWnd", L"", WS_OVERLAPPED,
+                                    0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+    if (!host_wnd)
+        return 1;
+    g_host_wnd = host_wnd;
+
+    HHOOK hook = SetWindowsHookExW(WH_GETMESSAGE, proc, dll, 0);
+    if (!hook)
+        return 1;
+    // Pre-warm the cached desktop context menu so the first right-click is already fast.
+    if (g_warm_menu && g_warm_menu(0) == 0)
+        SetTimer(host_wnd, kTimerWarm, 1000, nullptr);
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+        if (g_pending_warm) {
+            g_pending_warm = false;
+            if (g_warm_menu && g_warm_menu(1) == 0)
+                SetTimer(host_wnd, kTimerWarm, 800, nullptr);
+        }
+        if (g_pending_menu) {
+            g_pending_menu = false;
+            const int out = g_show_menu(host_wnd, g_pending_x, g_pending_y);
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            // Refresh the cached shell menu shortly after each use (dynamic Paste/Undo/New
+            // state changes) without delaying the next open.
+            if (g_warm_menu)
+                SetTimer(host_wnd, kTimerWarm, 180, nullptr);
+            if (out == 0 && g_defview && IsWindow(g_defview)) {
+                // Show more options / menu setup failure: briefly disable our hook so the
+                // desktop DefView draws its stock Windows menu, then re-enable.
+                set_hooks_enabled(0);
+                PostMessageW(g_defview, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(g_defview),
+                             MAKELPARAM(g_pending_x, g_pending_y));
+                SetTimer(host_wnd, kTimerRestore, 150, nullptr);
+            }
+        }
+    }
+    UnhookWindowsHookEx(hook);
+    DestroyWindow(host_wnd);
+    return 0;
+}

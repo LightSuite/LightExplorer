@@ -67,8 +67,14 @@ public:
     core::OpResult delete_items(const std::vector<std::wstring>& paths, bool permanent) override;
     bool can_undo_delete() const override { return undo_available; }
     core::OpResult undo_delete() override;
+    core::OpResult restore_recycle_items(const std::vector<std::wstring>& item_paths) override;
+    core::OpResult delete_recycle_items(const std::vector<std::wstring>& item_paths) override;
+    core::OpResult empty_recycle_bin() override;
     core::OpResult copy_items(const std::vector<std::wstring>& paths, const std::wstring& dest_dir,
                               bool move) override;
+    uint32_t drag_files_out(const std::vector<std::wstring>& paths, bool allow_move) override;
+    uint32_t drag_files_out_ext(const std::vector<std::wstring>& paths, uint32_t allowed_effects,
+                                bool right_button) override;
     void show_error_dialog(const std::wstring& title, const std::wstring& message) override;
 
     bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) override;
@@ -216,8 +222,22 @@ public:
     // only the native IFileOperation dialog); tests can emulate a canceled shell operation.
     bool cancel_next_delete = false;
     int delete_calls = 0;
+    // OLE drag-out seam: records each started drag and returns drag_out_result immediately.
+    int drag_out_calls = 0;
+    bool drag_out_allow_move = false;
+    uint32_t drag_out_allowed_effects = 0;
+    bool drag_out_right_button = false;
+    std::vector<std::wstring> drag_out_paths;
+    uint32_t drag_out_result = 1;  // DROPEFFECT_COPY
     bool fail_copy = false;    // copy/move returns a sample OS error (error-dialog coverage)
     bool fail_delete = false;  // delete returns a sample OS error (error-dialog coverage)
+    // Recycle Bin fixture + deterministic confirmation/error seams (never touches the real bin).
+    std::vector<core::FileEntry> recycle_items;
+    bool cancel_next_recycle_confirm = false;
+    bool fail_recycle = false;
+    int recycle_restore_calls = 0;
+    int recycle_delete_calls = 0;
+    int recycle_empty_calls = 0;
     bool fail_extract = false;
     bool fail_open = false;
     std::wstring fail_open_error = L"No application is associated with this file";

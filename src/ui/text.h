@@ -28,6 +28,10 @@ UiFont make_ui_font(int logical_px, int weight, const wchar_t* preferred_face, i
 // Icon font: Segoe Fluent Icons (Windows 11), then Segoe MDL2 Assets (Windows 10).
 UiFont make_icon_font(int logical_px, int dpi);
 
+// Embedded terminal font: Windows 11 Cascadia Mono (CascadiaMono.ttf, then Cascadia Code,
+// then Consolas), detected in %WINDIR%\Fonts and %LOCALAPPDATA%\Microsoft\Windows\Fonts.
+UiFont make_terminal_font(int logical_px, int weight, int dpi);
+
 IDWriteBitmapRenderTarget* text_create_render_target(HDC reference_dc, int width, int height);
 void text_release_render_target(IDWriteBitmapRenderTarget* target);
 

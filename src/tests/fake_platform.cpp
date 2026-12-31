@@ -187,6 +187,27 @@ void FakePlatform::seed_standard()
              L"Project notes.\r\n");
     put_file(home + L"\\Projects\\build.log", 16384, ago_days(2), false,
              L"build started\r\nbuild ok\r\n");
+
+    // Recycle Bin fixture (read-only fake; restore/permanent delete mutate only this vector).
+    recycle_items.clear();
+    auto add_recycle = [&](const wchar_t* name, const std::wstring& from, uint64_t size, bool is_dir,
+                           uint64_t deleted_hours, uint64_t modified_hours) {
+        core::FileEntry e;
+        e.name = name;
+        e.path = std::wstring(L"::{645FF040-5081-101B-9F08-00AA002F954E}\\$R") + name;
+        e.original_location = from;
+        e.size = size;
+        e.is_dir = is_dir;
+        e.type_name = is_dir ? L"File folder" : core::type_name_for(name, false);
+        e.deleted_time = ago_hours(deleted_hours);
+        e.mtime = ago_hours(modified_hours);
+        e.ctime = ago_hours(modified_hours + 24);
+        e.attrs = is_dir ? 0x10u : 0x80u;
+        recycle_items.push_back(std::move(e));
+    };
+    add_recycle(L"Notes.txt", L"C:\\Users\\Alex\\Documents", 980, false, 3, 8);
+    add_recycle(L"Beach.jpg", L"C:\\Users\\Alex\\Pictures", 645ull * 1024, false, 6, 30);
+    add_recycle(L"Old Project", L"C:\\Users\\Alex\\Projects", 0, true, 26, 50);
 }
 
 std::wstring FakePlatform::known_folder(core::KnownFolder folder) const
@@ -203,6 +224,14 @@ std::vector<core::FileEntry> FakePlatform::enumerate_dir(const std::wstring& pat
                                                          std::wstring& error) const
 {
     error.clear();
+    if (core::is_recycle_bin_path(path)) {
+        std::vector<core::FileEntry> bin;
+        bin.reserve(recycle_items.size());
+        for (const auto& entry : recycle_items)
+            if (show_hidden || !entry.is_hidden)
+                bin.push_back(entry);
+        return bin;
+    }
     const auto it = tables_.find(key(path));
     if (it == tables_.end()) {
         error = L"Path not found";
@@ -1272,6 +1301,13 @@ core::OpResult FakePlatform::delete_items(const std::vector<std::wstring>& paths
                 ue.has_text = true;
             }
             removed.push_back(std::move(ue));
+            // Deterministic recycle-bin mirror: the recycled item becomes a shell Recycle Bin
+            // entry (restorable via restore_recycle_items / empty_recycle_bin seams).
+            core::FileEntry rec = *entry;
+            rec.path = L"::{645FF040-5081-101B-9F08-00AA002F954E}\\$R" + entry->name;
+            rec.original_location = core::parent_path(core::normalize_path_lexical(path));
+            rec.deleted_time = 134116992000000000ull;
+            recycle_items.push_back(std::move(rec));
         }
         const bool was_dir = entry->is_dir;
         auto& list = tables_[parent_key];
@@ -1313,6 +1349,89 @@ core::OpResult FakePlatform::undo_delete()
     }
     undo_entries_.clear();
     undo_available = false;
+    result.ok = true;
+    return result;
+}
+
+core::OpResult FakePlatform::restore_recycle_items(const std::vector<std::wstring>& item_paths)
+{
+    core::OpResult result;
+    ++recycle_restore_calls;
+    if (cancel_next_recycle_confirm) {
+        cancel_next_recycle_confirm = false;
+        ops_log.push_back(L"recycle_restore_cancel");
+        result.cancelled = true;
+        result.error = L"The operation was canceled.";
+        return result;
+    }
+    if (fail_recycle) {
+        ops_log.push_back(L"recycle_restore_fail");
+        result.error = L"Access is denied";
+        return result;
+    }
+    for (const auto& path : item_paths) {
+        const auto before = recycle_items.size();
+        recycle_items.erase(std::remove_if(recycle_items.begin(), recycle_items.end(),
+                                           [&](const core::FileEntry& e) {
+                                               return core::iequals(e.path, path);
+                                           }),
+                            recycle_items.end());
+        if (recycle_items.size() != before)
+            ops_log.push_back(L"recycle_restore:" + path);
+    }
+    result.ok = true;
+    result.info = std::to_wstring(item_paths.size());
+    return result;
+}
+
+core::OpResult FakePlatform::delete_recycle_items(const std::vector<std::wstring>& item_paths)
+{
+    core::OpResult result;
+    ++recycle_delete_calls;
+    if (cancel_next_recycle_confirm) {
+        cancel_next_recycle_confirm = false;
+        ops_log.push_back(L"recycle_delete_cancel");
+        result.cancelled = true;
+        result.error = L"The operation was canceled.";
+        return result;
+    }
+    if (fail_recycle) {
+        ops_log.push_back(L"recycle_delete_fail");
+        result.error = L"Access is denied";
+        return result;
+    }
+    for (const auto& path : item_paths) {
+        const auto before = recycle_items.size();
+        recycle_items.erase(std::remove_if(recycle_items.begin(), recycle_items.end(),
+                                           [&](const core::FileEntry& e) {
+                                               return core::iequals(e.path, path);
+                                           }),
+                            recycle_items.end());
+        if (recycle_items.size() != before)
+            ops_log.push_back(L"recycle_delete:" + path);
+    }
+    result.ok = true;
+    return result;
+}
+
+core::OpResult FakePlatform::empty_recycle_bin()
+{
+    core::OpResult result;
+    ++recycle_empty_calls;
+    if (cancel_next_recycle_confirm) {
+        cancel_next_recycle_confirm = false;
+        ops_log.push_back(L"recycle_empty_cancel");
+        result.cancelled = true;
+        result.error = L"The operation was canceled.";
+        return result;
+    }
+    if (fail_recycle) {
+        ops_log.push_back(L"recycle_empty_fail");
+        result.error = L"Access is denied";
+        return result;
+    }
+    ops_log.push_back(L"recycle_empty");
+    recycle_items.clear();
     result.ok = true;
     return result;
 }
@@ -1363,6 +1482,23 @@ core::OpResult FakePlatform::copy_items(const std::vector<std::wstring>& paths,
         }
     }
     return result;
+}
+
+uint32_t FakePlatform::drag_files_out(const std::vector<std::wstring>& paths, bool allow_move)
+{
+    ++drag_out_calls;
+    drag_out_paths = paths;
+    drag_out_allow_move = allow_move;
+    ops_log.push_back(L"drag_out:" + std::to_wstring(paths.size()));
+    return drag_out_result;
+}
+
+uint32_t FakePlatform::drag_files_out_ext(const std::vector<std::wstring>& paths,
+                                         uint32_t allowed_effects, bool right_button)
+{
+    drag_out_allowed_effects = allowed_effects;
+    drag_out_right_button = right_button;
+    return drag_files_out(paths, (allowed_effects & 2u) != 0);
 }
 
 bool FakePlatform::set_clipboard_files(const std::vector<std::wstring>& paths, bool cut)

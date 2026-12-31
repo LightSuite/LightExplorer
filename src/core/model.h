@@ -9,6 +9,12 @@
 namespace core {
 
 constexpr wchar_t kThisPcPath[] = L"::thispc";
+constexpr wchar_t kRecycleBinPath[] = L"::recycle";
+// True for every Recycle Bin shell alias: ::recycle, ::recyclebin, shell:RecycleBinFolder,
+// and the Recycle Bin CLSID ({645FF040-5081-101B-9F08-00AA002F954E}) in ::/shell::: forms.
+bool is_recycle_bin_path(const std::wstring& path);
+// Canonical internal navigation path (Recycle Bin aliases collapse to kRecycleBinPath).
+std::wstring canonical_nav_path(const std::wstring& path);
 
 // Shared UI motion contract (menus, tab open/close, window open): 150 ms gentle ease-out.
 constexpr int kUiAnimMs = 150;
@@ -41,6 +47,8 @@ enum class SortField {
     Size,
     DateCreated,
     FolderSize,
+    DateDeleted,
+    OriginalLocation,
     Count,
 };
 
@@ -85,6 +93,8 @@ enum class ColumnId {
     FileExtension,
     Attributes,
     FolderSize,
+    OriginalLocation,
+    DateDeleted,
     Count,
 };
 
@@ -121,6 +131,10 @@ struct FileEntry {
     uint64_t mtime = 0;  // FILETIME as uint64
     uint64_t ctime = 0;  // FILETIME as uint64
     uint32_t attrs = 0;
+    // Recycle Bin shell items (path is the shell parsing name; original_location is the
+    // deleted-from folder, deleted_time the FILETIME when the item was recycled).
+    std::wstring original_location;
+    uint64_t deleted_time = 0;
 };
 
 struct DriveInfo {

@@ -103,6 +103,18 @@ int compare_field(const FileEntry& a, const FileEntry& b, SortField field, bool 
         if (a.size != b.size)
             return a.size < b.size ? -1 : 1;
         break;
+    case SortField::DateDeleted:
+        if (a.deleted_time != b.deleted_time)
+            return a.deleted_time < b.deleted_time ? -1 : 1;
+        break;
+    case SortField::OriginalLocation: {
+        const std::wstring la = to_lower(a.original_location);
+        const std::wstring lb = to_lower(b.original_location);
+        const int cmp = natural_compare_range(la.data(), la.size(), lb.data(), lb.size());
+        if (cmp != 0)
+            return cmp;
+        break;
+    }
     case SortField::FolderSize:
         break;  // resolved by arrange_entries (needs the external folder-size cache)
     case SortField::Name:
@@ -271,6 +283,28 @@ bool is_drive_root(const std::wstring& path)
 bool is_this_pc(const std::wstring& path)
 {
     return path.empty() || path == kThisPcPath;
+}
+
+bool is_recycle_bin_path(const std::wstring& path)
+{
+    std::wstring p = trim(path);
+    if (p.size() >= 2 && p.front() == L'"' && p.back() == L'"')
+        p = trim(p.substr(1, p.size() - 2));
+    std::wstring low = to_lower(p);
+    while (low.size() > 1 && (low.back() == L'\\' || low.back() == L'/'))
+        low.pop_back();
+    return low == L"::recycle" || low == L"::recyclebin" ||
+           low == L"shell:recyclebinfolder" || low == L"shell:recyclebin" ||
+           low == L"::{645ff040-5081-101b-9f08-00aa002f954e}" ||
+           low == L"shell:::{645ff040-5081-101b-9f08-00aa002f954e}" ||
+           low == L"recycle bin";
+}
+
+std::wstring canonical_nav_path(const std::wstring& path)
+{
+    if (is_recycle_bin_path(path))
+        return kRecycleBinPath;
+    return path;
 }
 
 std::wstring join_path(const std::wstring& dir, const std::wstring& name)
@@ -1047,6 +1081,8 @@ const wchar_t* sort_field_label(SortField field)
     case SortField::Size: return L"Size";
     case SortField::DateCreated: return L"Date created";
     case SortField::FolderSize: return L"Folder size";
+    case SortField::DateDeleted: return L"Date deleted";
+    case SortField::OriginalLocation: return L"Original location";
     default: return L"";
     }
 }
@@ -1079,6 +1115,8 @@ const wchar_t* column_label(ColumnId id)
     case ColumnId::FileExtension: return L"File extension";
     case ColumnId::Attributes: return L"Attributes";
     case ColumnId::FolderSize: return L"Folder size";
+    case ColumnId::OriginalLocation: return L"Original location";
+    case ColumnId::DateDeleted: return L"Date deleted";
     default: return L"";
     }
 }
@@ -1099,6 +1137,8 @@ int column_default_width(ColumnId id)
     case ColumnId::FileExtension: return 110;
     case ColumnId::Attributes: return 140;
     case ColumnId::FolderSize: return 120;
+    case ColumnId::OriginalLocation: return 220;
+    case ColumnId::DateDeleted: return 160;
     default: return 120;
     }
 }
@@ -1114,7 +1154,7 @@ std::vector<ColumnId> canonical_column_order()
              ColumnId::Size,        ColumnId::FolderSize,   ColumnId::DateCreated,
              ColumnId::Authors,     ColumnId::Categories,   ColumnId::Tags,
              ColumnId::Title,       ColumnId::FolderPath,   ColumnId::FileExtension,
-             ColumnId::Attributes };
+             ColumnId::Attributes,  ColumnId::OriginalLocation, ColumnId::DateDeleted };
 }
 
 std::vector<ColumnId> extra_column_order()
@@ -1143,7 +1183,8 @@ void migrate_column_order(std::vector<ColumnPref>& columns)
     std::vector<int> ids;
     ids.reserve(columns.size());
     for (const ColumnPref& c : columns)
-        ids.push_back(c.id);
+        if (c.id <= fsz)
+            ids.push_back(c.id);
     if (ids.empty() || ids.back() != fsz || !legacy(ids))
         return;
     auto it = std::find_if(columns.begin(), columns.end(),
@@ -1180,7 +1221,8 @@ std::vector<ColumnPref> default_column_prefs()
 bool column_is_sortable(ColumnId id)
 {
     return id == ColumnId::Name || id == ColumnId::DateModified || id == ColumnId::Type ||
-           id == ColumnId::Size || id == ColumnId::DateCreated || id == ColumnId::FolderSize;
+           id == ColumnId::Size || id == ColumnId::DateCreated || id == ColumnId::FolderSize ||
+           id == ColumnId::DateDeleted || id == ColumnId::OriginalLocation;
 }
 
 SortField column_sort_field(ColumnId id)
@@ -1191,6 +1233,8 @@ SortField column_sort_field(ColumnId id)
     case ColumnId::Size: return SortField::Size;
     case ColumnId::DateCreated: return SortField::DateCreated;
     case ColumnId::FolderSize: return SortField::FolderSize;
+    case ColumnId::DateDeleted: return SortField::DateDeleted;
+    case ColumnId::OriginalLocation: return SortField::OriginalLocation;
     default: return SortField::Name;
     }
 }
@@ -1199,6 +1243,8 @@ std::wstring tab_title_for(const std::wstring& path, const std::vector<DriveInfo
 {
     if (is_this_pc(path))
         return L"This PC";
+    if (is_recycle_bin_path(path))
+        return L"Recycle Bin";
     if (is_drive_root(path)) {
         for (const DriveInfo& drive : drives) {
             if (!drive.root.empty() && iequals(drive.root, path))

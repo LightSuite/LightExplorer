@@ -36,6 +36,10 @@ struct Fonts {
     UiFont group;        // 15 regular Display: group headers ("Devices and drives")
     UiFont drive_title;  // 13 regular
     UiFont sub;          // 12 regular: item type / size, drive free text
+    // Embedded terminal pane: Windows 11 modern monospace face (Windows Terminal default) for
+    // both PowerShell and Terminal/cmd: Cascadia Mono 14, then Cascadia Code, then Consolas.
+    UiFont terminal;       // 14 regular Cascadia Mono (fallbacks above)
+    UiFont terminal_bold;  // 14 semibold (same face)
 };
 
 inline Fonts make_fonts(int dpi)
@@ -70,5 +74,7 @@ inline Fonts make_fonts(int dpi)
     f.group = make_ui_font(15, 400, display_face, dpi);
     f.drive_title = make_ui_font(13, 400, text_face, dpi);
     f.sub = make_ui_font(12, 400, text_face, dpi);
+    f.terminal = make_terminal_font(14, 400, dpi);
+    f.terminal_bold = make_terminal_font(14, 600, dpi);
     return f;
 }

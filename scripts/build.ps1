@@ -167,6 +167,56 @@ if (Test-NeedsLink $appExe $appInputs) {
     Write-Host 'app up to date'
 }
 
+# ---- 4b. IFileDialog COM hook DLL ----
+$fdlgSrc    = 'src\shell_hook\file_dialog_hook.cpp'
+$fdlgDll    = Join-Path $Build 'LightExplorerFileHook.dll'
+$dllFlags   = @('-std=c++17','-O2','-shared','-municode','-static',"-specs=$specs",'-DUNICODE','-D_UNICODE','-D_WIN32_WINNT=0x0A00','-DWINVER=0x0A00')
+$dllLibs    = @('-lshell32','-lshlwapi','-lole32','-loleaut32','-luuid','-lcomctl32')
+if ((Test-Path $fdlgSrc) -and (!(Test-Path $fdlgDll) -or ((Get-Item $fdlgSrc).LastWriteTime -gt (Get-Item $fdlgDll).LastWriteTime))) {
+    Write-Host '  LINK build\LightExplorerFileHook.dll'
+    & g++ @dllFlags $fdlgSrc -o $fdlgDll @dllLibs
+    if ($LASTEXITCODE -ne 0) { throw 'file dialog hook DLL link failed' }
+} else { Write-Host 'LightExplorerFileHook.dll up to date' }
+
+# ---- 4c. Global user hook DLL + hidden hook host (legacy comdlg32 + desktop menu) ----
+$ghookSrc  = 'src\shell_hook\hook_dll.cpp'
+$ghookDll  = Join-Path $Build 'LightExplorerHook.dll'
+$hostSrc   = 'src\hook_host\main.cpp'
+$hostExe   = Join-Path $Build 'LightExplorerHookHost.exe'
+$ghookFlags = @('-std=c++17','-O2','-shared','-municode','-static',"-specs=$specs",'-DUNICODE','-D_UNICODE','-D_WIN32_WINNT=0x0A00','-DWINVER=0x0A00')
+$ghookLibs  = @('-lshell32','-lshlwapi','-lole32','-loleaut32','-luuid','-lpsapi','-lcomctl32','-luser32','-lgdi32','-lgdiplus')
+if ((Test-Path $ghookSrc) -and (!(Test-Path $ghookDll) -or ((Get-Item $ghookSrc).LastWriteTime -gt (Get-Item $ghookDll).LastWriteTime))) {
+    Write-Host '  LINK build\LightExplorerHook.dll'
+    & g++ @ghookFlags $ghookSrc -o $ghookDll @ghookLibs
+    if ($LASTEXITCODE -ne 0) { throw 'global hook DLL link failed' }
+} else { Write-Host 'LightExplorerHook.dll up to date' }
+if ((Test-Path $hostSrc) -and (!(Test-Path $hostExe) -or ((Get-Item $hostSrc).LastWriteTime -gt (Get-Item $hostExe).LastWriteTime))) {
+    Write-Host '  LINK build\LightExplorerHookHost.exe'
+    & g++ -std=c++17 -O2 -municode -mwindows -static "-specs=$specs" $hostSrc -o $hostExe -luser32 -lkernel32
+    if ($LASTEXITCODE -ne 0) { throw 'hook host link failed' }
+    Assert-StaticRuntime $hostExe
+} else { Write-Host 'LightExplorerHookHost.exe up to date' }
+
+# Publish content-hashed copies of hook binaries so setup updates never overwrite DLLs/EXEs
+# still locked by running apps or explorer.exe.
+function Publish-Versioned([string]$path) {
+    if (-not (Test-Path $path)) { return }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $path).Path)
+        $hash = -join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
+        $hash = $hash.Substring(0, 8)
+    } finally { $sha.Dispose() }
+    $dir = Split-Path -Parent $path
+    $base = [IO.Path]::GetFileNameWithoutExtension($path)
+    $ext = [IO.Path]::GetExtension($path)
+    $dst = Join-Path $dir "$base-$hash$ext"
+    if (-not (Test-Path $dst)) { Copy-Item -LiteralPath $path -Destination $dst -Force }
+}
+Publish-Versioned $fdlgDll
+Publish-Versioned $ghookDll
+Publish-Versioned $hostExe
+
 $devExe = Join-Path $Build 'LightExplorer-DEV.exe'
 try {
     Copy-Item -LiteralPath $appExe -Destination $devExe -Force -ErrorAction Stop
@@ -176,7 +226,7 @@ try {
 
 # ---- 5. Setup / uninstaller (embeds build\LightExplorer.exe as RCDATA 501) ----
 $setupRes = Join-Path $Build 'lightexplorer_setup.res'
-if (Needs-Resource $setupRes @('resources\LightExplorerSetup.rc', 'resources\LightExplorer.ico', 'src\setup\setup.manifest', 'src\app_version.h', $appExe)) {
+if (Needs-Resource $setupRes @('resources\LightExplorerSetup.rc', 'resources\LightExplorer.ico', 'src\setup\setup.manifest', 'src\app_version.h', $appExe, $fdlgDll, $ghookDll, $hostExe)) {
     Write-Host '  RC resources\LightExplorerSetup.rc'
     & windres -I src -I resources resources\LightExplorerSetup.rc -O coff -o $setupRes
     if ($LASTEXITCODE -ne 0) { throw 'setup resource compile failed' }

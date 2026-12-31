@@ -284,6 +284,7 @@ void ExplorerApp::draw_thumb_or_icon(Canvas& c, const core::FileEntry& e, const 
 
 void ExplorerApp::paint(Canvas& c)
 {
+    terminal_poll();
     if (!tabs_.empty()) {
         TabState& t = tab();
         if (t.loading && t.entries_dirty) {
@@ -610,13 +611,19 @@ void ExplorerApp::paint_nav_row(Canvas& c)
         const RECT ic = layout_.address_icon;
         if (!rect_empty(ic))
             draw_glyph(c, fonts_.glyph, glyph::Monitor, ic, theme_.breadcrumb_text);
+        const int cs = S(12);
         for (size_t i = 0; i < layout_.crumbs.size(); ++i) {
             const Crumb& cr = layout_.crumbs[i];
             if (cr.chevron_before) {
-                const int cs = S(12);
-                const int ccx = cr.rect.left - S(10);
+                const bool chev_hot = cr.has_chevron && hover_.kind == Hit::Kind::CrumbChevron &&
+                                      hover_.index == static_cast<int>(i);
+                if (chev_hot)
+                    c.round_fill(cr.chevron.left, cr.chevron.top, cr.chevron.right, cr.chevron.bottom, S(4),
+                                 theme_.cmd_hover);
+                const int ccx = cr.has_chevron ? (cr.chevron.left + cr.chevron.right) / 2 : cr.rect.left - S(10);
                 const RECT gr{ ccx - cs / 2, cy - cs / 2, ccx + cs / 2, cy + cs / 2 };
-                draw_glyph(c, fonts_.glyph_small, glyph::ChevronRight, gr, theme_.breadcrumb_chevron);
+                draw_glyph(c, fonts_.glyph_small, glyph::ChevronRight, gr,
+                           chev_hot ? theme_.text : theme_.breadcrumb_chevron);
             }
             const bool hovered = !cr.is_ellipsis && hover_.kind == Hit::Kind::Crumb && hover_.index == static_cast<int>(i);
             if (hovered)
@@ -624,15 +631,17 @@ void ExplorerApp::paint_nav_row(Canvas& c)
             const std::wstring label = cr.is_ellipsis ? std::wstring(L"\u2026") : cr.label;
             c.text(fonts_.breadcrumb, label, cr.rect, DT_LEFT | DT_END_ELLIPSIS, theme_.breadcrumb_text);
         }
-        // Trailing chevron after the last segment.
-        if (!layout_.crumbs.empty()) {
-            const RECT lr = layout_.crumbs.back().rect;
-            const int cs = S(12);
-            const int ccx = lr.right + S(6);
-            if (ccx + cs / 2 < addr.right - S(6)) {
-                const RECT gr{ ccx - cs / 2, cy - cs / 2, ccx + cs / 2, cy + cs / 2 };
-                draw_glyph(c, fonts_.glyph_small, glyph::ChevronRight, gr, theme_.breadcrumb_chevron);
-            }
+        // Trailing chevron after the last segment (subfolders dropdown; rect from layout).
+        if (!rect_empty(layout_.crumb_trailing_chevron)) {
+            const RECT tr = layout_.crumb_trailing_chevron;
+            const int trail_index = static_cast<int>(layout_.crumbs.size());
+            const bool chev_hot = hover_.kind == Hit::Kind::CrumbChevron && hover_.index == trail_index;
+            if (chev_hot)
+                c.round_fill(tr.left, tr.top, tr.right, tr.bottom, S(4), theme_.cmd_hover);
+            const int ccx = (tr.left + tr.right) / 2;
+            const RECT gr{ ccx - cs / 2, cy - cs / 2, ccx + cs / 2, cy + cs / 2 };
+            draw_glyph(c, fonts_.glyph_small, glyph::ChevronRight, gr,
+                       chev_hot ? theme_.text : theme_.breadcrumb_chevron);
         }
     }
 
@@ -758,6 +767,12 @@ void ExplorerApp::paint_command_bar(Canvas& c)
     glyph_only(Hit::Kind::CmdRename, layout_.btn_rename, glyph::Rename, rename_enabled);
     glyph_only(Hit::Kind::CmdShare, layout_.btn_share, glyph::Share, sel_enabled);
     glyph_only(Hit::Kind::CmdDelete, layout_.btn_delete, glyph::Delete, sel_enabled);
+    if (!rect_empty(layout_.btn_empty_bin) || !rect_empty(layout_.btn_restore_all)) {
+        text_pill_glyph(Hit::Kind::CmdEmptyBin, layout_.btn_empty_bin, glyph::Delete,
+                        L"Empty Recycle Bin", cmd_empty_bin_enabled(), false, false);
+        text_pill_glyph(Hit::Kind::CmdRestoreAll, layout_.btn_restore_all, glyph::Refresh,
+                        L"Restore all items", cmd_restore_all_enabled(), false, false);
+    }
 
     const int sep_top = nb.top + S(2);
     const int sep_bottom = nb.bottom - S(2);
@@ -790,6 +805,8 @@ void ExplorerApp::paint_command_bar(Canvas& c)
                             true, false, false);
             group_right = layout_.btn_extract_all.right;
         }
+        if (in_recycle_bin() && !rect_empty(layout_.btn_restore_all))
+            group_right = layout_.btn_restore_all.right;
         draw_separator_v(c, (group_right + layout_.btn_more.left) / 2 - S(1), sep_top, sep_bottom);
     }
 
@@ -800,6 +817,22 @@ void ExplorerApp::paint_command_bar(Canvas& c)
         if (active)
             pill_bg(r, true);
         draw_glyph(c, fonts_.glyph, glyph::More, r, theme_.cmd_icon);
+    }
+
+    // Terminal toggle (left of Preview; right-click opens the PowerShell / Terminal menu).
+    if (!rect_empty(layout_.btn_terminal)) {
+        const RECT r = layout_.btn_terminal;
+        const bool active = terminal_visible();
+        const bool hovered = hover_.kind == Hit::Kind::CmdTerminal ||
+                             (!menus_.empty() && menus_[0].kind == MenuKind::TerminalMenu);
+        if (active || hovered)
+            pill_bg(r, true);
+        const int ix = r.left + S(kCmdPadX);
+        draw_glyph(c, fonts_.glyph, glyph::Terminal, RECT{ ix, cy - isz / 2, ix + isz, cy + isz / 2 },
+                   active ? theme_.accent : theme_.cmd_icon);
+        const int lx = ix + isz + S(5);
+        c.text(fonts_.cmd, L"Terminal", RECT{ lx, r.top, r.right - S(4), r.bottom }, DT_LEFT | DT_END_ELLIPSIS,
+               theme_.cmd_text);
     }
 
     // Preview toggle (right aligned).
@@ -871,15 +904,6 @@ void ExplorerApp::paint_picker_command_bar(Canvas& c)
         draw_glyph(c, fonts_.glyph_small, glyph::ChevronDown,
                    RECT{ cl, cy - cs / 2, cl + cs, cy + cs / 2 }, theme_.cmd_icon);
     }
-    // Help "?" button (at the right edge).
-    {
-        const RECT r = layout_.picker_help;
-        const bool active = picker_help_active_ || hover_.kind == Hit::Kind::PickerHelp;
-        if (active)
-            c.round_fill(r.left, r.top, r.right, r.bottom, S(4), theme_.cmd_hover);
-        c.text(fonts_.body_strong, L"?", r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-               theme_.cmd_icon);
-    }
 }
 
 void ExplorerApp::paint_picker_footer(Canvas& c)
@@ -894,7 +918,7 @@ void ExplorerApp::paint_picker_footer(Canvas& c)
     const std::wstring label_text = picker_mode_ == static_cast<int>(core::PickerMode::PickFolder)
                                         ? L"Folder:"
                                         : L"File name:";
-    c.text(fonts_.body, label_text, layout_.picker_label,
+    c.text(fonts_.app_body, label_text, layout_.picker_label,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text);
     draw_field(c, layout_.picker_field, picker_field_focus_);
     {
@@ -906,24 +930,24 @@ void ExplorerApp::paint_picker_footer(Canvas& c)
             if (picker_field_focus_ && caret_visible())
                 c.fill_rect(inner_l, r.top + S(7), inner_l + std::max(1, S(1)), r.bottom - S(7), theme_.text);
         } else {
-            const int tw = static_cast<int>(text_measure(fonts_.body, shown).cx);
+            const int tw = static_cast<int>(text_measure(fonts_.app_body, shown).cx);
             const int avail = inner_r - inner_l;
             if (picker_field_replace_ && picker_field_focus_ && tw > 0) {
                 const int sel_w = std::max(S(4), std::min(tw, avail));
                 c.fill_rect(inner_l - S(2), r.top + S(4), inner_l + sel_w + S(2), r.bottom - S(4),
                             theme_.edit_selection);
-                c.text(fonts_.body, shown, RECT{ inner_l, r.top, inner_r, r.bottom },
+                c.text(fonts_.app_body, shown, RECT{ inner_l, r.top, inner_r, r.bottom },
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                        theme_.edit_selection_text);
             } else if (tw <= avail - S(2)) {
-                c.text(fonts_.body, shown, RECT{ inner_l, r.top, inner_r, r.bottom },
+                c.text(fonts_.app_body, shown, RECT{ inner_l, r.top, inner_r, r.bottom },
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                        picker_field_focus_ ? theme_.text : theme_.menu_text);
                 if (picker_field_focus_ && caret_visible())
                     c.fill_rect(inner_l + tw + S(1), r.top + S(7),
                                 inner_l + tw + S(1) + std::max(1, S(1)), r.bottom - S(7), theme_.text);
             } else {
-                c.text(fonts_.body, shown, RECT{ inner_l, r.top, inner_r, r.bottom },
+                c.text(fonts_.app_body, shown, RECT{ inner_l, r.top, inner_r, r.bottom },
                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                        picker_field_focus_ ? theme_.text : theme_.menu_text);
                 if (picker_field_focus_ && caret_visible())
@@ -939,7 +963,7 @@ void ExplorerApp::paint_picker_footer(Canvas& c)
         const RECT r = layout_.picker_filter;
         const int cs = S(12);
         const int cx_right = r.right - S(14);
-        c.text(fonts_.body, picker_request_.filters[static_cast<size_t>(fi)].name,
+        c.text(fonts_.app_body, picker_request_.filters[static_cast<size_t>(fi)].name,
                RECT{ r.left + S(10), r.top, cx_right - cs / 2 - S(4), r.bottom },
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.menu_text);
         const int cy = (r.top + r.bottom) / 2;
@@ -947,7 +971,7 @@ void ExplorerApp::paint_picker_footer(Canvas& c)
                    RECT{ cx_right - cs / 2, cy - cs / 2, cx_right + cs / 2, cy + cs / 2 }, theme_.cmd_icon);
     }
 
-    // Row 2: primary action + Cancel at the bottom right.
+    // Inline footer buttons: Cancel first, then the primary Open/Save action.
     auto pbutton = [&](const RECT& r, const std::wstring& label, bool primary, Hit::Kind kind) {
         if (rect_empty(r))
             return;
@@ -957,12 +981,12 @@ void ExplorerApp::paint_picker_footer(Canvas& c)
             : (hot ? theme_.cmd_hover : theme_.dialog_bg);
         const COLORREF edge = primary ? fill : theme_.dialog_border;
         c.boxed(r.left, r.top, r.right, r.bottom, S(4), fill, edge);
-        c.text(fonts_.body_strong, label.c_str(), r,
+        c.text(fonts_.tab, label.c_str(), r,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                primary ? theme_.on_accent : theme_.menu_text);
     };
-    pbutton(layout_.picker_select, picker_ok_label(), true, Hit::Kind::PickerSelect);
     pbutton(layout_.picker_cancel, L"Cancel", false, Hit::Kind::PickerCancel);
+    pbutton(layout_.picker_select, picker_ok_label(), true, Hit::Kind::PickerSelect);
 }
 
 void ExplorerApp::paint_picker_overlays(Canvas& c)
@@ -1035,7 +1059,21 @@ void ExplorerApp::paint_drag_overlay(Canvas& c)
     if (!item_drag_active_)
         return;
     const bool over = item_drag_over_sidebar_ && show_nav_pane_;
-    if (over) {
+    const bool over_recycle = over && item_drag_over_recycle_;
+    if (over_recycle) {
+        // Highlight only the Recycle Bin sidebar row (standard drop target feedback).
+        for (const auto& row : layout_.nav_rows) {
+            if (row.kind != NavRow::Kind::Recycle)
+                continue;
+            const int l = static_cast<int>(row.rect.left);
+            const int r = static_cast<int>(row.rect.right);
+            const int t = static_cast<int>(row.rect.top);
+            const int b = static_cast<int>(row.rect.bottom);
+            c.round_fill(l, t, r, b, S(4), blend_color(theme_.base, theme_.accent, 0.22));
+            c.boxed(l, t, r, b, S(4), theme_.accent, theme_.accent);
+            break;
+        }
+    } else if (over) {
         const RECT n = layout_.nav_pane;
         const int l = static_cast<int>(n.left) + S(1);
         const int r = static_cast<int>(n.right) - S(1);
@@ -1047,8 +1085,11 @@ void ExplorerApp::paint_drag_overlay(Canvas& c)
         c.fill_rect(r - th, n.top, r, n.bottom, theme_.accent);
     }
     const int count = static_cast<int>(item_drag_paths_.size());
-    std::wstring label = count == 1 ? std::wstring(L"Pin to Quick access")
-                                    : L"Pin " + std::to_wstring(count) + L" items to Quick access";
+    std::wstring label = over_recycle
+                             ? (count == 1 ? std::wstring(L"Move to Recycle Bin")
+                                           : L"Move " + std::to_wstring(count) + L" items to Recycle Bin")
+                             : (count == 1 ? std::wstring(L"Pin to Quick access")
+                                           : L"Pin " + std::to_wstring(count) + L" items to Quick access");
     const int tw = static_cast<int>(text_measure(fonts_.body, label).cx);
     const int bw = tw + S(24);
     const int bh = S(30);
@@ -1084,6 +1125,12 @@ void ExplorerApp::paint_nav_pane(Canvas& c)
         } else if (hover_.kind == Hit::Kind::NavRow && hover_.index == static_cast<int>(i)) {
             c.fill_rect(row.rect.left, row.rect.top, row.rect.right, row.rect.bottom,
                         blend_color(theme_.content, theme_.text, 0.05));
+        }
+        if (picker_mode_ == 0 && nav_focus_ == static_cast<int>(i)) {
+            // Keyboard focus ring while the navigation pane owns the keyboard (F6/Tab/click).
+            c.boxed(row.rect.left, row.rect.top, row.rect.right, row.rect.bottom, 0,
+                    row.selected ? theme_.nav_sel_fill : blend_color(theme_.content, theme_.text, 0.05),
+                    theme_.focus_border);
         }
         // Disclosure chevron (8 px) only while the pointer is over the nav pane.
         if (nav_hover_ && row.show_chevron) {
@@ -2053,7 +2100,7 @@ void ExplorerApp::paint_content(Canvas& c)
                      hot ? theme_.scrollbar_hover : theme_.scrollbar);
     }
 
-    if (preview_pane_ || details_pane_)
+    if (preview_pane_ || details_pane_ || terminal_visible())
         paint_pane(c);
 
     // Rubber-band marquee: translucent accent fill + 1 px border, pixel-accurate to DPI.
@@ -2134,11 +2181,247 @@ void ExplorerApp::paint_pane(Canvas& c)
     const bool divider_hot = pane_resize_active_ || hover_.kind == Hit::Kind::PaneDivider;
     c.fill_rect(pane.left - S(1), pane.top, pane.left, pane.bottom,
                 divider_hot ? theme_.focus_border : theme_.pane_divider);
+    if (terminal_visible()) {
+        paint_terminal(c);
+        return;
+    }
     if (preview_pane_)
         paint_preview(c, layout_.preview_area);
     else {
         const RECT area{ pane.left + S(16), pane.top + S(16), pane.right - S(16), pane.bottom - S(14) };
         paint_details_pane(c, area);
+    }
+}
+
+namespace {
+
+COLORREF term_indexed_color(const Theme& th, uint32_t index)
+{
+    if (index < 16)
+        return th.terminal_ansi[index];
+    if (index < 232) {
+        const uint32_t i = index - 16;
+        auto level = [](uint32_t v) { return v == 0 ? 0 : 55 + static_cast<int>(v) * 40; };
+        return RGB(level(i / 36), level((i / 6) % 6), level(i % 6));
+    }
+    const int gray = 8 + static_cast<int>(std::min<uint32_t>(index - 232, 23)) * 10;
+    return RGB(gray, gray, gray);
+}
+
+COLORREF term_resolve_color(const Theme& th, uint8_t kind, uint32_t value, bool foreground)
+{
+    if (kind == 0)
+        return foreground ? th.terminal_fg : th.terminal_bg;
+    if (kind == 1)
+        return term_indexed_color(th, value);
+    return RGB((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF);
+}
+
+struct TermRunStyle {
+    COLORREF fg = 0;
+    COLORREF bg = 0;
+    bool bold = false;
+    bool underline = false;
+};
+
+TermRunStyle term_cell_style(const Theme& th, const TermCell& cell)
+{
+    TermRunStyle s;
+    const uint8_t fg_kind = cell.bg_kind;
+    const uint32_t fg_val = cell.bg;
+    // Classic behavior: bold promotes the 8 base ANSI foreground colors to their bright pair.
+    uint8_t real_fg_kind = cell.fg_kind;
+    uint32_t real_fg_val = cell.fg;
+    if (cell.bold && real_fg_kind == 1 && real_fg_val < 8)
+        real_fg_val += 8;
+    COLORREF fg = term_resolve_color(th, real_fg_kind, real_fg_val, true);
+    COLORREF bg = term_resolve_color(th, cell.bg_kind, cell.bg, false);
+    if (cell.inverse) {
+        const COLORREF tmp = fg;
+        fg = term_resolve_color(th, fg_kind, fg_val, false);
+        bg = tmp;
+    }
+    if (cell.dim)
+        fg = blend_color(fg, bg, 0.45);
+    s.fg = fg;
+    s.bg = bg;
+    s.bold = cell.bold;
+    s.underline = cell.underline;
+    return s;
+}
+
+}  // namespace
+
+void ExplorerApp::paint_terminal(Canvas& c)
+{
+    const RECT pane = layout_.pane;
+    if (rect_empty(pane))
+        return;
+    // Console surface + header.
+    c.fill_rect(pane.left, pane.top, pane.right, pane.bottom, theme_.terminal_bg);
+    const RECT header = layout_.terminal_header;
+    if (!rect_empty(header)) {
+        c.fill_rect(header.left, header.top, header.right, header.bottom, theme_.terminal_header_bg);
+        c.fill_rect(header.left, header.bottom - std::max(1, S(1)), header.right, header.bottom,
+                    theme_.terminal_header_border);
+        const int isz = S(16);
+        const int icx = header.left + S(kTerminalTitleX);
+        const int icy = (header.top + header.bottom) / 2 - isz / 2;
+        draw_glyph(c, fonts_.glyph, glyph::Terminal, RECT{ icx, icy, icx + isz, icy + isz },
+                   theme_.terminal_fg);
+        const std::wstring title = terminal_title();
+        RECT title_rect{ icx + isz + S(8), header.top, layout_.terminal_close.left - S(8), header.bottom };
+        if (title_rect.right > title_rect.left)
+            c.text(fonts_.cmd, title, title_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                   theme_.terminal_header_text);
+        // Close X at the top-right of the pane (hover/pressed fill, kills the session).
+        const RECT xr = layout_.terminal_close;
+        if (!rect_empty(xr)) {
+            const bool hot = hover_.kind == Hit::Kind::TerminalClose;
+            const bool pressed = pressed_.kind == Hit::Kind::TerminalClose;
+            if (hot || pressed) {
+                c.round_fill(xr.left + S(2), xr.top + S(2), xr.right - S(2), xr.bottom - S(2), S(4),
+                             blend_color(theme_.terminal_header_bg,
+                                         pressed ? theme_.terminal_fg : theme_.terminal_header_text,
+                                         pressed ? 0.24 : 0.13));
+            }
+            draw_glyph(c, fonts_.glyph_small, glyph::Cancel, xr, theme_.terminal_header_text);
+        }
+    }
+
+    const RECT area = layout_.terminal_text_area;
+    if (rect_empty(area))
+        return;
+    auto centered = [&](const std::wstring& text, int dy, COLORREF color) {
+        const int cy = (area.top + area.bottom) / 2 + S(dy);
+        c.text(fonts_.body, text,
+               RECT{ area.left + S(4), cy - S(10), area.right - S(4), cy + S(10) },
+               DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX, color);
+    };
+    const TerminalSession& ts = active_terminal_session();
+    if (!ts.error.empty()) {
+        centered(L"Unable to start the terminal.", -S(12), theme_.terminal_exited);
+        centered(ts.error, 8, theme_.terminal_fg);
+        return;
+    }
+    if (!ts.started) {
+        centered(L"Starting terminal...", 0, theme_.terminal_exited);
+        return;
+    }
+    const TerminalVt& terminal_vt_ = ts.vt;
+
+    const int cols = layout_.terminal_cols;
+    const int rows = layout_.terminal_rows;
+    const int cell_w = layout_.terminal_cell_w;
+    const int cell_h = layout_.terminal_cell_h;
+    const int total = terminal_vt_.total_lines();
+    const int vt_rows = terminal_vt_.rows();
+    const int offset = terminal_vt_.scroll_offset();
+    const int first_line = total - vt_rows - offset;
+
+    c.set_clip(area.left, area.top, area.right, area.bottom);
+    for (int row = 0; row < rows; ++row) {
+        const int line = first_line + row;
+        if (line < 0 || line >= total)
+            continue;
+        const int y = area.top + row * cell_h;
+        int col = 0;
+        while (col < cols) {
+            const TermCell& first = terminal_vt_.cell_at(line, col);
+            if (first.continuation) {
+                ++col;
+                continue;
+            }
+            const TermRunStyle style = term_cell_style(theme_, first);
+            std::wstring run;
+            run.push_back(first.ch);
+            int run_cells = 1;
+            bool any_ink = first.ch != L' ';
+            int end = col + 1;
+            while (end < cols) {
+                const TermCell& nc = terminal_vt_.cell_at(line, end);
+                if (nc.continuation) {
+                    // Wide glyph tail occupies its own cell but contributes no character.
+                    ++run_cells;
+                    ++end;
+                    continue;
+                }
+                const TermRunStyle ns = term_cell_style(theme_, nc);
+                if (ns.fg != style.fg || ns.bg != style.bg || ns.bold != style.bold ||
+                    ns.underline != style.underline)
+                    break;
+                run.push_back(nc.ch);
+                ++run_cells;
+                if (nc.ch != L' ')
+                    any_ink = true;
+                ++end;
+            }
+            const int x0 = area.left + col * cell_w;
+            const int x1 = x0 + run_cells * cell_w;
+            if (style.bg != theme_.terminal_bg)
+                c.fill_rect(x0, y, x1, y + cell_h, style.bg);
+            if (any_ink) {
+                c.text(style.bold ? fonts_.terminal_bold : fonts_.terminal, run,
+                       RECT{ x0, y, x1 + 2, y + cell_h },
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, style.fg);
+                if (style.underline) {
+                    const int uy = y + cell_h - std::max(1, S(1));
+                    c.fill_rect(x0, uy, x1, uy + std::max(1, S(1)), style.fg);
+                }
+            }
+            col = end;
+        }
+    }
+
+    // Scrollback indicator (thin overlay at the right edge when scrolled up).
+    const int scrollback = terminal_vt_.scrollback_lines();
+    if (scrollback > 0 && offset > 0) {
+        const int track_h = rows * cell_h;
+        const int thumb_h = std::max(S(24), track_h * rows / (rows + scrollback));
+        const int span = std::max(1, track_h - thumb_h);
+        const int pos = span * (scrollback - offset) / scrollback;
+        const int x1 = area.right + S(kTerminalPadX) - S(2);
+        c.round_fill(x1 - S(3), area.top + pos, x1, area.top + pos + thumb_h, S(1), theme_.terminal_scrollbar);
+    }
+
+    // Cursor: focused = blinking block honoring GetCaretBlinkTime() (INFINITE stays solid);
+    // unfocused = steady hollow outline; fixed monospace cell so it lines up with columns.
+    if (!ts.exited && terminal_vt_.cursor_visible() && offset == 0 &&
+        (!terminal_focus_ || terminal_cursor_visible())) {
+        const int cx = terminal_vt_.cursor_x();
+        const int cy = terminal_vt_.cursor_y();
+        if (cx >= 0 && cx < cols && cy >= 0 && cy < rows) {
+            const int x = area.left + cx * cell_w;
+            const int y = area.top + cy * cell_h;
+            const int cw = std::max(cell_w, S(6));
+            if (terminal_focus_) {
+                c.fill_rect(x, y, x + cw, y + cell_h, theme_.terminal_cursor);
+                const TermCell& cc = terminal_vt_.cell_at(first_line + cy, cx);
+                if (cc.ch != L' ' && cc.ch != 0 && !cc.continuation) {
+                    const std::wstring glyph_text(1, cc.ch);
+                    c.text(fonts_.terminal, glyph_text, RECT{ x, y, x + cw + 2, y + cell_h },
+                           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.terminal_bg);
+                }
+            } else {
+                const int th = std::max(1, S(1));
+                c.fill_rect(x, y, x + cw, y + th, theme_.terminal_cursor);
+                c.fill_rect(x, y + cell_h - th, x + cw, y + cell_h, theme_.terminal_cursor);
+                c.fill_rect(x, y, x + th, y + cell_h, theme_.terminal_cursor);
+                c.fill_rect(x + cw - th, y, x + cw, y + cell_h, theme_.terminal_cursor);
+            }
+        }
+    }
+    c.clear_clip();
+
+    // Exited state: keep the last console output visible and show a clear status line.
+    if (ts.exited) {
+        const int bh = S(26);
+        const RECT bar{ area.left + S(4), area.bottom - bh - S(4), area.right - S(4), area.bottom - S(4) };
+        c.fill_rect(bar.left, bar.top, bar.right, bar.bottom, theme_.terminal_header_bg);
+        c.fill_rect(bar.left, bar.top, bar.right, bar.top + std::max(1, S(1)), theme_.terminal_header_border);
+        c.text(fonts_.body, L"Process exited. Click Terminal to start a new session.",
+               RECT{ bar.left + S(8), bar.top, bar.right - S(8), bar.bottom },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.terminal_exited);
     }
 }
 
@@ -2510,7 +2793,7 @@ void ExplorerApp::paint_status(Canvas& c)
         const std::wstring hint = picker_mode_ == 1
             ? (core::is_this_pc(t.path) ? L"Open a folder, then select it" : t.path)
             : (core::selected_count(t.selected) > 0 ? L"Selected items ready" : L"Select one or more files");
-        c.text(fonts_.body, hint, RECT{ s.left + S(16), s.top, layout_.picker_select.left - S(12), s.bottom },
+        c.text(fonts_.app_body, hint, RECT{ s.left + S(16), s.top, layout_.picker_select.left - S(12), s.bottom },
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.status_text);
         auto pbutton = [&](const RECT& r, const wchar_t* label, bool primary, Hit::Kind kind) {
             if (rect_empty(r))
@@ -2521,7 +2804,7 @@ void ExplorerApp::paint_status(Canvas& c)
                 : (hot ? theme_.cmd_hover : theme_.dialog_bg);
             const COLORREF edge = primary ? fill : theme_.dialog_border;
             c.boxed(r.left, r.top, r.right, r.bottom, S(4), fill, edge);
-            c.text(fonts_.body_strong, label, r,
+            c.text(fonts_.app_body_strong, label, r,
                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                    primary ? theme_.on_accent : theme_.menu_text);
         };

@@ -36,6 +36,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <propsys.h>
+#include <tlhelp32.h>
 #include <initguid.h>
 #include <knownfolders.h>
 
@@ -100,6 +101,7 @@ enum : int {
     kCtlOptDesktop = 10,
     kCtlOptStartMenu = 11,
     kCtlOptLaunch = 12,
+    kCtlOptDefaultManager = 13,
 };
 
 void console_line(const std::wstring& text)
@@ -202,13 +204,106 @@ std::wstring pinned_taskbar_dir()
     return join(appdata, L"Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
 }
 
-// Remove stale files left by the removed v0.1.15 file-dialog hook experiment (hook DLLs/host)
-// from the install directory so upgrades never leave loadable hook binaries behind.
+// Delete a file now; if it is still mapped by a running app/Explorer, schedule removal at
+// reboot so uninstall/update never leaves our hook binaries behind permanently.
+bool delete_file_or_schedule(const std::wstring& path)
+{
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return true;
+    if (DeleteFileW(path.c_str()))
+        return true;
+    return MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT) != FALSE;
+}
+
+// Stop LightExplorer (and optionally the hook host) processes belonging to this install dir
+// so upgrades/uninstall never fail on a locked exe. DEV builds (LightExplorer-DEV.exe) and
+// unrelated apps are never touched.
+void stop_install_processes(const std::wstring& dir, bool include_hook_host)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return;
+    std::vector<DWORD> pids;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    const std::wstring dir_prefix = dir.empty() ? std::wstring() : (dir + L"\\");
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            const bool is_app = _wcsicmp(pe.szExeFile, L"LightExplorer.exe") == 0;
+            const bool is_host = include_hook_host &&
+                                 _wcsnicmp(pe.szExeFile, L"LightExplorerHookHost", 21) == 0;
+            if (!is_app && !is_host)
+                continue;
+            if (is_app && !dir_prefix.empty()) {
+                HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                if (!p)
+                    continue;
+                wchar_t exe[32768]{};
+                DWORD len = static_cast<DWORD>(std::size(exe));
+                const bool ok = QueryFullProcessImageNameW(p, 0, exe, &len) != 0;
+                CloseHandle(p);
+                if (!ok || _wcsnicmp(exe, dir_prefix.c_str(), dir_prefix.size()) != 0)
+                    continue;
+            }
+            pids.push_back(pe.th32ProcessID);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    for (DWORD pid : pids) {
+        HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        if (!p)
+            continue;
+        TerminateProcess(p, 1);
+        WaitForSingleObject(p, 2000);
+        CloseHandle(p);
+    }
+}
+
+// Hook DLLs injected into other running processes stay mapped until those processes exit,
+// so a per-user uninstaller cannot delete them immediately. Schedule a RunOnce cleanup that
+// only removes leftovers when LightExplorer.exe is still absent at next logon (a reinstall
+// before logon cancels the cleanup automatically).
+void schedule_uninstall_leftover_cleanup(const std::wstring& dir, const std::wstring& installed_exe)
+{
+    if (dir.empty() || !dir_exists(dir))
+        return;
+    std::vector<std::wstring> files;
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW(join(dir, L"LightExplorer*").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            files.push_back(join(dir, fd.cFileName));
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    if (files.empty())
+        return;
+    std::wstring cmd = L"cmd.exe /c if not exist \"" + installed_exe + L"\" (";
+    for (const auto& f : files)
+        cmd += L"del /f /q \"" + f + L"\" 2>nul & ";
+    cmd += L"rmdir \"" + dir + L"\" 2>nul)";
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+                        0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
+        const DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+        RegSetValueExW(key, L"LightExplorerUninstallCleanup", 0, REG_SZ,
+                       reinterpret_cast<const BYTE*>(cmd.c_str()), bytes);
+        RegCloseKey(key);
+    }
+}
+
+// Remove obsolete *unversioned* hook binaries from older builds during install. Active
+// content-hashed files (LightExplorerHook-<hash>.dll / Host-<hash>.exe / FileHook-<hash>.dll)
+// must NOT be scheduled for reboot here: they are the files currently in use/being installed.
 void clean_legacy_hook_files(const std::wstring& dir)
 {
     if (dir.empty())
         return;
-    static const wchar_t* const kPatterns[] = { L"LightExplorerHook*.dll", L"LightExplorerHook*.exe" };
+    static const wchar_t* const kPatterns[] = { L"LightExplorerHook.dll", L"LightExplorerHookHost.exe",
+                                                L"LightExplorerFileHook.dll",
+                                                L"LightExplorerHook_v*.dll",
+                                                L"LightExplorerFileHook_v*.dll" };
     for (const wchar_t* pattern : kPatterns) {
         WIN32_FIND_DATAW fd{};
         HANDLE find = FindFirstFileW(join(dir, pattern).c_str(), &fd);
@@ -216,9 +311,68 @@ void clean_legacy_hook_files(const std::wstring& dir)
             continue;
         do {
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-                DeleteFileW(join(dir, fd.cFileName).c_str());
+                delete_file_or_schedule(join(dir, fd.cFileName));
         } while (FindNextFileW(find, &fd));
         FindClose(find);
+    }
+}
+
+// Uninstall: remove every hook binary (locked ones scheduled for deletion at reboot).
+void clean_all_hook_files(const std::wstring& dir)
+{
+    if (dir.empty())
+        return;
+    static const wchar_t* const kPatterns[] = { L"LightExplorerHook*.dll", L"LightExplorerHook*.exe",
+                                                L"LightExplorerFileHook*.dll" };
+    for (const wchar_t* pattern : kPatterns) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE find = FindFirstFileW(join(dir, pattern).c_str(), &fd);
+        if (find == INVALID_HANDLE_VALUE)
+            continue;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                delete_file_or_schedule(join(dir, fd.cFileName));
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+}
+
+// Keep only the newest hook binary in each family; remove older content-hashed leftovers
+// (now unlocked after the explorer/host restart) or schedule them if still mapped.
+void clean_older_hook_files(const std::wstring& dir)
+{
+    if (dir.empty())
+        return;
+    static const wchar_t* const kPatterns[] = { L"LightExplorerHook*.dll",
+                                                L"LightExplorerHookHost*.exe",
+                                                L"LightExplorerFileHook*.dll" };
+    for (const wchar_t* pattern : kPatterns) {
+        struct Entry {
+            std::wstring path;
+            FILETIME mtime{};
+        };
+        std::vector<Entry> entries;
+        WIN32_FIND_DATAW fd{};
+        HANDLE find = FindFirstFileW(join(dir, pattern).c_str(), &fd);
+        if (find == INVALID_HANDLE_VALUE)
+            continue;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            entries.push_back(Entry{ join(dir, fd.cFileName), fd.ftLastWriteTime });
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+        if (entries.size() <= 1)
+            continue;
+        size_t keep = 0;
+        for (size_t i = 1; i < entries.size(); ++i) {
+            if (CompareFileTime(&entries[i].mtime, &entries[keep].mtime) > 0)
+                keep = i;
+        }
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (i != keep)
+                delete_file_or_schedule(entries[i].path);
+        }
     }
 }
 
@@ -342,6 +496,53 @@ bool write_embedded_resource(int resource_id, const std::wstring& target_path, c
 bool write_embedded_exe(const std::wstring& exe_path)
 {
     return write_embedded_resource(501, exe_path, self_path());
+}
+
+// Extracts a hook binary embedded in setup.exe under a content-hashed filename so updates
+// never collide with files still mapped by running apps/explorer. Returns -1 when the
+// resource is absent (older/non-embedded setup build), 0 on write failure, 1 on success.
+int write_embedded_hook(int resource_id, const wchar_t* base, const wchar_t* ext,
+                        const std::wstring& dir)
+{
+    HINSTANCE self = GetModuleHandleW(nullptr);
+    HRSRC res = FindResourceW(self, MAKEINTRESOURCEW(resource_id), RT_RCDATA);
+    if (!res)
+        return -1;
+    HGLOBAL loaded = LoadResource(self, res);
+    const unsigned char* data = loaded ? static_cast<const unsigned char*>(LockResource(loaded)) : nullptr;
+    const DWORD size = SizeofResource(self, res);
+    if (!data || size == 0)
+        return 0;
+    uint32_t hash = 2166136261u;
+    for (DWORD i = 0; i < size; ++i) {
+        hash ^= data[i];
+        hash *= 16777619u;
+    }
+    wchar_t hex[16]{};
+    swprintf(hex, 16, L"%08x", hash);
+    const std::wstring name = std::wstring(base) + L"-" + hex + ext;
+    const std::wstring target = join(dir, name);
+    if (file_exists(target))
+        return 1;
+    HANDLE file = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return 0;
+    DWORD total = 0;
+    bool ok = true;
+    while (total < size) {
+        DWORD written = 0;
+        const DWORD chunk = (size - total) > 65536 ? 65536 : (size - total);
+        if (!WriteFile(file, data + total, chunk, &written, nullptr) || written == 0) {
+            ok = false;
+            break;
+        }
+        total += written;
+    }
+    CloseHandle(file);
+    if (!ok)
+        DeleteFileW(target.c_str());
+    return ok ? 1 : 0;
 }
 
 bool create_shortcut(const std::wstring& lnk_path, const std::wstring& target, const wchar_t* args = L"",
@@ -644,6 +845,9 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
             CloseHandle(proc);
         }
     }
+    // Reinstall/update over a running LightExplorer: close only our installed app so the
+    // embedded exe can be replaced (never touches DEV or unrelated processes).
+    stop_install_processes(o.dir, false);
     if (SHCreateDirectoryExW(nullptr, o.dir.c_str(), nullptr) != ERROR_SUCCESS && !dir_exists(o.dir))
         return fail(L"create_dir", L"Could not create the installation folder:\n" + o.dir, 2);
 
@@ -659,6 +863,62 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
         return fail(L"write_exe",
                     L"Could not write LightExplorer.exe. Close any running LightExplorer and try again.", 3);
     clean_legacy_hook_files(o.dir);
+    // Extract the embedded hook binaries (standalone setup works on a fresh PC where no
+    // sibling hook files exist) under content-hashed names; fall back to sibling copies for
+    // builds that do not embed them.
+    {
+        bool embedded_ok = true;
+        const int r_fdlg = write_embedded_hook(502, L"LightExplorerFileHook", L".dll", o.dir);
+        const int r_hook = write_embedded_hook(503, L"LightExplorerHook", L".dll", o.dir);
+        const int r_host = write_embedded_hook(504, L"LightExplorerHookHost", L".exe", o.dir);
+        if (r_fdlg == 0 || r_hook == 0 || r_host == 0)
+            return fail(L"write_hook_dll", L"Could not write the LightExplorer hook files.", 3);
+        if (r_fdlg < 0 || r_hook < 0 || r_host < 0) {
+            embedded_ok = false;  // fall through to sibling copies
+        }
+        if (!embedded_ok) {
+            wchar_t self_buf[32768]{};
+            GetModuleFileNameW(nullptr, self_buf, static_cast<DWORD>(std::size(self_buf)));
+            const std::wstring self_str(self_buf);
+            const size_t sl = self_str.find_last_of(L"\\/");
+            const std::wstring self_dir = sl == std::wstring::npos ? std::wstring() : self_str.substr(0, sl);
+            bool found_versioned = false;
+            static const wchar_t* const kHookPatterns[] = { L"LightExplorerFileHook-*.dll",
+                                                            L"LightExplorerHook-*.dll",
+                                                            L"LightExplorerHookHost-*.exe" };
+            for (const wchar_t* pattern : kHookPatterns) {
+                WIN32_FIND_DATAW fd{};
+                HANDLE find = FindFirstFileW(join(self_dir, pattern).c_str(), &fd);
+                if (find == INVALID_HANDLE_VALUE)
+                    continue;
+                found_versioned = true;
+                do {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                        continue;
+                    const std::wstring src = join(self_dir, fd.cFileName);
+                    const std::wstring dst = join(o.dir, fd.cFileName);
+                    if (file_exists(dst))
+                        continue;
+                    if (!CopyFileW(src.c_str(), dst.c_str(), FALSE))
+                        return fail(L"write_hook_dll",
+                                    std::wstring(L"Could not write ") + fd.cFileName + L".", 3);
+                } while (FindNextFileW(find, &fd));
+                FindClose(find);
+            }
+            if (!found_versioned) {
+                for (const wchar_t* dll : { L"LightExplorerFileHook.dll", L"LightExplorerHook.dll", L"LightExplorerHookHost.exe" }) {
+                    const std::wstring src = self_dir.empty() ? std::wstring(dll) : join(self_dir, dll);
+                    const std::wstring dst = join(o.dir, dll);
+                    if (!file_exists(src))
+                        continue;
+                    DeleteFileW(dst.c_str());
+                    if (!CopyFileW(src.c_str(), dst.c_str(), FALSE))
+                        return fail(L"write_hook_dll",
+                                    std::wstring(L"Could not write ") + dll + L". Close LightExplorer and try again.", 3);
+                }
+            }
+        }
+    }
 
     std::wstring warnings;
     auto add_warning = [&](const std::wstring& text) {
@@ -817,6 +1077,10 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     reg_set_dw(HKEY_CURRENT_USER, kUninstallKey, L"NoRepair", 1);
     reg_set_dw(HKEY_CURRENT_USER, kUninstallKey, L"EstimatedSize", 4096);
 
+    clean_older_hook_files(o.dir);
+    // A fresh install cancels any pending uninstall leftover cleanup from a previous removal.
+    reg_delete_value(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+                     L"LightExplorerUninstallCleanup");
     console_line(L"SETUP_OK installed=" + exe);
 
     std::wstring summary = std::wstring(L"LightExplorer ") + LIGHTEXPLORER_VERSION_WIDE + L" installed to " + o.dir + L".";
@@ -875,11 +1139,18 @@ int do_uninstall_core(const Options& o, std::wstring& status, bool& error)
         DeleteFileW(join(desktop, core::explorer_desktop_shortcut_name()).c_str());
 
     // Restore Windows Explorer as the default file manager before the exe is removed (and
-    // restore from the integration backup if the exe is already missing/locked).
+    // restore from the integration backup if the exe is already missing/locked). Close our
+    // installed app + hook host first so nothing stays locked and no hooks keep running.
     const std::wstring installed_exe = join(dir, L"LightExplorer.exe");
     platform::restore_explorer_taskbar_pin(installed_exe, true);
+    stop_install_processes(dir, true);
     run_installed_explorer_flag(installed_exe, L"--explorer-off");
+    stop_install_processes(dir, true);
     clean_stale_integration_keys();
+    // Belt-and-braces OFF even if the installed exe was missing/corrupt.
+    reg_delete_value(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"HooksEnabled");
+    reg_delete_value(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                     L"LightExplorerHookHost");
 
     // Remove our verb keys; restore Explorer's default if LightExplorer was set as default.
     RegDeleteTreeW(HKEY_CURRENT_USER, kVerbDir);
@@ -887,22 +1158,19 @@ int do_uninstall_core(const Options& o, std::wstring& status, bool& error)
     RegDeleteTreeW(HKEY_CURRENT_USER, kVerbDrive);
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\LightExplorer.Open");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\LightExplorer.Open");
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\CLSID\\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}");
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\CLSID\\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}");
     RegDeleteTreeW(HKEY_CURRENT_USER, (std::wstring(L"Software\\Classes\\") + kDefaultClass).c_str());
     RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallKey);
     RegDeleteTreeW(HKEY_CURRENT_USER, kSetupKey);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 
-    clean_legacy_hook_files(dir);
-    BOOL ok = TRUE;
-    if (GetFileAttributesW(installed_exe.c_str()) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(installed_exe.c_str()))
-        ok = FALSE;
-    DeleteFileW(join(dir, L"LightExplorer.ico").c_str());
-    RemoveDirectoryW(dir.c_str());
-    if (!ok) {
-        status = L"Close LightExplorer and run the uninstaller again to finish removing the app.";
-        error = true;
-        console_line(L"SETUP_FAIL app_running");
-        return 4;
-    }
+    clean_all_hook_files(dir);
+    delete_file_or_schedule(installed_exe);
+    delete_file_or_schedule(join(dir, L"LightExplorer.ico"));
+    if (!RemoveDirectoryW(dir.c_str()) && dir_exists(dir))
+        schedule_uninstall_leftover_cleanup(dir, installed_exe);
+    const bool ok = GetFileAttributesW(installed_exe.c_str()) == INVALID_FILE_ATTRIBUTES;
     console_line(L"SETUP_OK uninstalled=1");
     status = L"LightExplorer was removed. Your settings were kept.";
     error = false;
@@ -921,6 +1189,7 @@ struct SetupState {
     bool opt_desktop = true;
     bool opt_start_menu = true;
     bool opt_launch = true;
+    bool opt_default_manager = true;
     bool installed_before = false;
     bool install_ok = false;
     int exit_code = 0;
@@ -939,7 +1208,7 @@ struct SetupState {
     int focus_control = kCtlNone;
     RECT rc_title{}, rc_subtitle{}, rc_heading{}, rc_note{}, rc_section{}, rc_location{},
         rc_prompt{}, rc_status{};
-    RECT rc_opt_desktop{}, rc_opt_startmenu{}, rc_opt_launch{};
+    RECT rc_opt_desktop{}, rc_opt_startmenu{}, rc_opt_launch{}, rc_opt_default_manager{};
     RECT rc_primary{}, rc_secondary{};
     int s(int v) const { return MulDiv(v, dpi, 96); }
 };
@@ -1052,6 +1321,7 @@ void layout_setup(SetupState& st, int w, int h)
     st.rc_opt_desktop = RECT{};
     st.rc_opt_startmenu = RECT{};
     st.rc_opt_launch = RECT{};
+    st.rc_opt_default_manager = RECT{};
     st.rc_primary = RECT{};
     st.rc_secondary = RECT{};
 
@@ -1085,6 +1355,8 @@ void layout_setup(SetupState& st, int w, int h)
     st.rc_opt_desktop = RECT{ left, y, right, y + st.s(32) };
     y += st.s(32);
     st.rc_opt_startmenu = RECT{ left, y, right, y + st.s(32) };
+    y += st.s(32);
+    st.rc_opt_default_manager = RECT{ left, y, right, y + st.s(32) };
     y += st.s(32);
     st.rc_opt_launch = RECT{ left, y, right, y + st.s(32) };
     y += st.s(32);
@@ -1234,6 +1506,9 @@ void paint_setup(SetupState& st, HDC dc, int w, int h)
     paint_option(st.rc_opt_desktop, L"Create a Desktop shortcut", kCtlOptDesktop, st.opt_desktop);
     paint_option(st.rc_opt_startmenu, L"Create Start Menu shortcuts (LightExplorer, ON/OFF)",
                  kCtlOptStartMenu, st.opt_start_menu);
+    paint_option(st.rc_opt_default_manager,
+                 L"Set LightExplorer as default file manager (recommended)", kCtlOptDefaultManager,
+                 st.opt_default_manager);
     paint_option(st.rc_opt_launch, L"Launch LightExplorer after installing", kCtlOptLaunch, st.opt_launch);
 
     if (!st.status.empty()) {
@@ -1256,6 +1531,7 @@ int hit_control(const SetupState& st, POINT pt)
     if (st.mode == SetupState::Mode::Install) {
         if (point_in(st.rc_opt_desktop, pt)) return kCtlOptDesktop;
         if (point_in(st.rc_opt_startmenu, pt)) return kCtlOptStartMenu;
+        if (point_in(st.rc_opt_default_manager, pt)) return kCtlOptDefaultManager;
         if (point_in(st.rc_opt_launch, pt)) return kCtlOptLaunch;
     }
     if (point_in(st.rc_primary, pt))
@@ -1292,6 +1568,7 @@ void cycle_focus(SetupState& st, bool forward)
         if (st.mode == SetupState::Mode::Install) {
             ids.push_back(kCtlOptDesktop);
             ids.push_back(kCtlOptStartMenu);
+            ids.push_back(kCtlOptDefaultManager);
             ids.push_back(kCtlOptLaunch);
         }
         ids.push_back(kCtlPrimary);
@@ -1331,6 +1608,10 @@ void do_install_ui(SetupState& st)
     c.desktop = st.opt_desktop;
     c.startmenu = st.opt_start_menu;
     c.launch = st.opt_launch;
+    c.apply_default_manager = st.opt_default_manager;
+    c.default_manager = st.opt_default_manager;
+    if (st.opt_default_manager && !c.folder_verb)
+        c.folder_verb = true;
     std::wstring status;
     bool error = false;
     const int rc = do_install_core(st.opt, c, status, error);
@@ -1384,6 +1665,10 @@ void activate_control(SetupState& st, int id)
         break;
     case kCtlOptStartMenu:
         st.opt_start_menu = !st.opt_start_menu;
+        InvalidateRect(st.hwnd, nullptr, FALSE);
+        break;
+    case kCtlOptDefaultManager:
+        st.opt_default_manager = !st.opt_default_manager;
         InvalidateRect(st.hwnd, nullptr, FALSE);
         break;
     case kCtlOptLaunch:
@@ -1665,6 +1950,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         st->opt_desktop = st->base_choices.desktop;
         st->opt_start_menu = st->base_choices.startmenu;
         st->opt_launch = st->base_choices.launch;
+        if (st->installed_before) {
+            HKEY k = nullptr;
+            DWORD hooks = 0, type = 0, bytes = sizeof(hooks);
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\LightExplorer", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+                if (RegQueryValueExW(k, L"HooksEnabled", nullptr, &type, reinterpret_cast<BYTE*>(&hooks),
+                                     &bytes) == ERROR_SUCCESS && type == REG_DWORD)
+                    st->opt_default_manager = hooks == 1;
+                RegCloseKey(k);
+            }
+        } else {
+            st->opt_default_manager = true;
+        }
     }
 
     WNDCLASSEXW wc{};
@@ -1678,7 +1975,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     wc.lpszClassName = L"LightExplorer.Setup";
     RegisterClassExW(&wc);
 
-    const int cw = st->s(560), ch = st->s(408);
+    const int cw = st->s(560), ch = st->s(444);
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;

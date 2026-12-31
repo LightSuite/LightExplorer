@@ -166,6 +166,17 @@ struct Theme {
     COLORREF caption_close_hover = 0;
     COLORREF caption_close_pressed = 0;
     COLORREF caption_close_glyph = 0;
+
+    // Embedded terminal pane (dark console surface in both themes, Campbell-like ANSI palette).
+    COLORREF terminal_bg = 0;
+    COLORREF terminal_fg = 0;
+    COLORREF terminal_cursor = 0;
+    COLORREF terminal_header_bg = 0;
+    COLORREF terminal_header_text = 0;
+    COLORREF terminal_header_border = 0;
+    COLORREF terminal_exited = 0;
+    COLORREF terminal_scrollbar = 0;
+    COLORREF terminal_ansi[16]{};
 };
 
 // Cached desktop wallpaper / system colorization samples (left/center/right thirds) that tint

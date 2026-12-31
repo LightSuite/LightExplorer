@@ -267,8 +267,37 @@ public:
     // undone yet); drives the background context menu's "Undo Delete" (Ctrl+Z) row.
     virtual bool can_undo_delete() const = 0;
     virtual OpResult undo_delete() = 0;
+    // Recycle Bin shell items (paths are the shell parsing names enumerated for kRecycleBinPath).
+    // restore_recycle_items moves them back to their original locations; delete_recycle_items
+    // permanently deletes the selected items and empty_recycle_bin permanently deletes all of
+    // them. Production shows a native confirmation before destructive operations; DEV/harness
+    // expose deterministic fake seams.
+    virtual OpResult restore_recycle_items(const std::vector<std::wstring>& item_paths) = 0;
+    virtual OpResult delete_recycle_items(const std::vector<std::wstring>& item_paths) = 0;
+    virtual OpResult empty_recycle_bin() = 0;
     virtual OpResult copy_items(const std::vector<std::wstring>& paths,
                                 const std::wstring& dest_dir, bool move) = 0;
+    // Native OLE drag-out source (CF_HDROP + IDropSource). Blocks until drop/cancel; returns
+    // the resulting drop effect bitmask (1 copy, 2 move, 4 link, 0 cancel/none).
+    virtual uint32_t drag_files_out(const std::vector<std::wstring>& paths, bool allow_move)
+    {
+        (void)paths;
+        (void)allow_move;
+        return 0;
+    }
+    // Extended drag-out: allowed_effects bitmask (1 copy, 2 move, 4 link); right_button selects
+    // Explorer right-drag semantics (right-button hold, drop on right release, cancel on Esc or
+    // left click). Default records the options and forwards to drag_files_out so platform
+    // implementations can reuse their existing OLE source.
+    virtual uint32_t drag_files_out_ext(const std::vector<std::wstring>& paths,
+                                        uint32_t allowed_effects, bool right_button)
+    {
+        pending_drag_allowed_effects_ = allowed_effects;
+        pending_drag_right_button_ = right_button;
+        return drag_files_out(paths, (allowed_effects & 2u) != 0);
+    }
+    uint32_t pending_drag_allowed_effects() const { return pending_drag_allowed_effects_; }
+    bool pending_drag_right_button() const { return pending_drag_right_button_; }
     // Native Win11-style task dialog for failed file operations (operation name + OS error text).
     virtual void show_error_dialog(const std::wstring& title, const std::wstring& message) = 0;
 
@@ -368,6 +397,10 @@ public:
 
     virtual Settings load_settings() = 0;
     virtual void save_settings(const Settings& settings) = 0;
+
+protected:
+    uint32_t pending_drag_allowed_effects_ = 3;
+    bool pending_drag_right_button_ = false;
 };
 
 // Applies the CLI/menu Explorer integration toggle through the Platform seam. Enable registers

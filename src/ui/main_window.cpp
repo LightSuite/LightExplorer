@@ -9,6 +9,7 @@
 #include <windowsx.h>
 
 #include "app_version.h"
+#include "core/diag_log.h"
 #include "core/file_change.h"
 #include "core/model.h"
 #include "core/ui_scale.h"
@@ -16,7 +17,9 @@
 #include "gfx.h"
 #include "icons.h"
 #include "metrics.h"
+#include "platform/ole_drop.h"
 #include "platform/shell_icons.h"
+#include "platform/shell_windows_host.h"
 #include "platform/win32_platform.h"
 #include "theme.h"
 
@@ -38,6 +41,7 @@ constexpr UINT_PTR kPreviewTimerId = 7;      // debounced PDF/AI/Office vector r
 constexpr UINT kWmShellChange = WM_APP + 2;  // SHChangeNotifyRegister notifications
 constexpr UINT kWmFolderWatch = WM_APP + 3;  // ReadDirectoryChanges-style active folder watcher
 constexpr UINT_PTR kShellRefreshTimerId = 8;
+constexpr UINT_PTR kDiagHealthTimerId = 9;  // DEV diag periodic health snapshot (opt-in)
 constexpr UINT kShellRefreshDebounceMs = 60; // coalesce shell event bursts
 constexpr UINT kShellRefreshDuringRenameMs = 200;  // defer while inline rename owns keys
 
@@ -348,15 +352,23 @@ private:
 
 MainWindow::MainWindow(HINSTANCE instance, bool dev, std::wstring start_path, int picker_mode,
                        std::wstring picker_out, bool secondary_instance, bool activate_on_show,
-                       bool explicit_new_window)
+                       bool explicit_new_window, std::wstring start_select_path,
+                       core::PickerRequest picker_request)
     : instance_(instance), dev_(dev), secondary_instance_(secondary_instance),
       activate_on_show_(activate_on_show), explicit_new_window_(explicit_new_window),
-      start_path_(std::move(start_path)), picker_mode_(picker_mode), picker_out_(std::move(picker_out))
+      start_path_(std::move(start_path)), start_select_path_(std::move(start_select_path)),
+      picker_mode_(picker_mode), picker_out_(std::move(picker_out)),
+      picker_request_(std::move(picker_request))
 {
 }
 
 MainWindow::~MainWindow()
 {
+    platform::unregister_ole_drop_target(hwnd_);
+    if (shell_windows_) {
+        shell_windows_->shutdown();
+        shell_windows_.reset();
+    }
     stop_folder_watcher();
     if (shell_notify_register_) {
         SHChangeNotifyDeregister(shell_notify_register_);
@@ -398,15 +410,24 @@ bool MainWindow::create()
     const DWORD style = WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
     channel_ = std::make_shared<std::atomic<HWND>>(nullptr);
     const bool picker = picker_mode_ != 0;
-    const std::wstring window_title = picker ? core::picker_default_title(picker_mode_) : std::wstring(id.window_title);
+    const std::wstring window_title =
+        picker ? (picker_request_.title.empty() ? core::picker_default_title(picker_mode_)
+                                                : picker_request_.title)
+               : std::wstring(id.window_title);
+    if (picker && !picker_request_.owner.empty()) {
+        const HWND candidate = reinterpret_cast<HWND>(
+            static_cast<uintptr_t>(_wcstoui64(picker_request_.owner.c_str(), nullptr, 10)));
+        if (candidate && IsWindow(candidate))
+            picker_owner_ = candidate;
+    }
     hwnd_ = CreateWindowExW(picker ? WS_EX_TOOLWINDOW : 0, wc.lpszClassName, window_title.c_str(), style,
                             0, 0, picker ? MulDiv(ui::metrics::kPickerW, 96, 96) : 1220,
-                            picker ? 600 : 780, nullptr, nullptr, instance_, this);
+                            picker ? 600 : 780, picker_owner_, nullptr, instance_, this);
     if (!hwnd_)
         return false;
     channel_->store(hwnd_);
-    if (picker_mode_ == 0)
-        DragAcceptFiles(hwnd_, TRUE);  // external shell drops onto the Quick access sidebar
+    // External shell drops use a native OLE drop target registered below (picker keeps the
+    // legacy WM_DROPFILES pin-only path).
     // Worker threads only touch the shared channel (never MainWindow), so a late completion
     // after shutdown is simply dropped.
     std::shared_ptr<std::atomic<HWND>> channel = channel_;
@@ -496,12 +517,44 @@ bool MainWindow::create()
     // pickers and path launches stay single-tab (This PC / requested path).
     const bool fresh_window = picker_mode_ != 0 || explicit_new_window_ || !start_path_.empty();
     app_->initialize(fresh_window);
-    if (picker_mode_ != 0)
-        app_->set_picker_mode(picker_mode_, picker_out_);
+    if (picker_mode_ != 0) {
+        if (picker_request_.mode != 0)
+            app_->set_picker_request(picker_request_);
+        else
+            app_->set_picker_mode(picker_mode_, picker_out_);
+    }
+    if (!picker && !dev_) {
+        shell_windows_ = std::make_unique<platform::ShellWindowsHost>();
+        std::shared_ptr<std::atomic<HWND>> sw_channel = channel_;
+        shell_windows_->initialize(
+            hwnd_,
+            [this, sw_channel](const std::wstring& folder, const std::wstring& item_path,
+                               unsigned int svsif_flags) {
+                const bool deselect_others = (svsif_flags & 0x00000004u) != 0;  // SVSI_DESELECTOTHERS
+                auto* task = new std::function<void()>(
+                    [this, folder, item_path, deselect_others, svsif_flags]() {
+                        if (!app_ || closing_ || destroyed_)
+                            return;
+                        core::diag_log(L"IShellWindows.SelectItem folder=\"%ls\" item=\"%ls\" flags=0x%x",
+                                       folder.c_str(), item_path.c_str(), svsif_flags);
+                        if (!item_path.empty())
+                            app_->reveal_items(folder, { item_path }, deselect_others);
+                        else
+                            app_->reveal_items(folder, {}, deselect_others);
+                        sync_folder_watch_path();
+                        sync_shell_window_path();
+                        force_foreground_window(hwnd_);
+                    });
+                const HWND target = sw_channel ? sw_channel->load() : nullptr;
+                if (!target || !PostMessageW(target, kWmTask, 0, reinterpret_cast<LPARAM>(task)))
+                    delete task;
+            });
+    }
     if (!picker && !start_path_.empty()) {
-        app_->navigate(start_path_);
+        app_->navigate(start_path_, start_select_path_);
         sync_folder_watch_path();
     }
+    sync_shell_window_path();
     // Shell-menu helper pre-warm is lazy (first user interaction in ExplorerApp); launching an
     // idle window no longer spawns a helper process that loads every shell extension.
     if (picker) {
@@ -512,6 +565,31 @@ bool MainWindow::create()
         app_->set_size(pw, ph);
     }
     apply_theme();
+
+    if (!picker) {
+        platform::OleDropCallbacks drop_cb;
+        drop_cb.drag_over = [this](const std::vector<std::wstring>& paths, POINT pt, DWORD allowed,
+                                   bool ctrl, bool shift) -> DWORD {
+            if (!app_ || closing_ || destroyed_)
+                return DROPEFFECT_NONE;
+            return static_cast<DWORD>(
+                app_->drop_effect_at(pt.x, pt.y, static_cast<uint32_t>(allowed), ctrl, shift, paths));
+        };
+        drop_cb.drop = [this](const std::vector<std::wstring>& paths, POINT pt, DWORD effect) -> bool {
+            if (!app_ || closing_ || destroyed_)
+                return false;
+            return app_->drop_external_paths_at(paths, pt.x, pt.y, static_cast<uint32_t>(effect));
+        };
+        drop_cb.right_drop = [this](const std::vector<std::wstring>& paths, POINT pt) {
+            if (!app_ || closing_ || destroyed_)
+                return;
+            app_->show_right_drag_drop_menu(paths, pt.x, pt.y);
+        };
+        if (!platform::register_ole_drop_target(hwnd_, std::move(drop_cb)))
+            DragAcceptFiles(hwnd_, TRUE);
+    } else {
+        DragAcceptFiles(hwnd_, TRUE);
+    }
 
     const int work_w = work.right > work.left ? work.right - work.left : GetSystemMetrics(SM_CXSCREEN);
     const int work_h = work.bottom > work.top ? work.bottom - work.top : GetSystemMetrics(SM_CYSCREEN);
@@ -555,6 +633,15 @@ bool MainWindow::create()
     open_anim_y_ = y;
     open_anim_start_y_ = y + (animate_open ? MulDiv(10, dpi_, 96) : 0);
     SetWindowPos(hwnd_, nullptr, x, open_anim_start_y_, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    DIAG_INFO("ui", "window_create",
+              L"hwnd=0x%llx class=\"%ls\" x=%d y=%d w=%d h=%d dpi=%d monitor_dpi=%d dev=%d picker=%d "
+              L"fresh=%d secondary=%d title=\"%ls\"",
+              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd_)), wc.lpszClassName, x, y, w, h,
+              dpi_, monitor_dpi_, dev_ ? 1 : 0, picker ? 1 : 0, fresh_window ? 1 : 0,
+              secondary_instance_ ? 1 : 0, window_title.c_str());
+    if (core::diag::enabled() && core::diag::health_interval_ms() > 0)
+        SetTimer(hwnd_, kDiagHealthTimerId, static_cast<UINT>(core::diag::health_interval_ms()), nullptr);
+    DIAG_HEALTH(core::diag::Level::Info, "startup", L"dev=%d", dev_ ? 1 : 0);
     (void)maximize_picker;
     // Cold start: keep the window out of DWM composition until ShowWindow and
     // UpdateWindow have synchronously painted the first theme frame, then reveal the
@@ -682,8 +769,16 @@ void MainWindow::schedule_shell_refresh()
     shell_refresh_timer_ = SetTimer(hwnd_, kShellRefreshTimerId, delay, nullptr);
 }
 
+void MainWindow::sync_shell_window_path()
+{
+    if (!shell_windows_ || !app_ || app_->tab_count() == 0 || closing_ || destroyed_)
+        return;
+    shell_windows_->set_folder(app_->tab().path);
+}
+
 void MainWindow::sync_folder_watch_path()
 {
+    sync_shell_window_path();
     if (!app_ || app_->tab_count() == 0)
         return;
     std::wstring path = app_->tab().path;
@@ -997,6 +1092,7 @@ void MainWindow::paint(HDC hdc, const RECT& update)
 {
     if (!app_)
         return;
+    core::diag::SlowTimer diag_paint_timer("paint", "paint");
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     RECT dirty{};
@@ -1185,6 +1281,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         sync_resolution_scale(0, nullptr);
         return 0;
     case WM_DPICHANGED: {
+        DIAG_INFO("ui", "dpi_changed", L"dpi=%u dpi_old=%d", static_cast<unsigned>(HIWORD(wparam)), dpi_);
         sync_resolution_scale(HIWORD(wparam), reinterpret_cast<const RECT*>(lparam));
         apply_theme();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1215,6 +1312,10 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         }
         break;
     case WM_TIMER:
+        if (wparam == kDiagHealthTimerId) {
+            DIAG_HEALTH(core::diag::Level::Info, "periodic", L"");
+            return 0;
+        }
         if (wparam == kShellRefreshTimerId) {
             if (shell_refresh_timer_) {
                 KillTimer(hwnd_, kShellRefreshTimerId);
@@ -1342,9 +1443,13 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             TrackMouseEvent(&tme);
             mouse_tracking_ = true;
         }
-        if (app_)
+        if (app_) {
             app_->mouse_move(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), (wparam & MK_CONTROL) != 0,
                              (wparam & MK_SHIFT) != 0);
+            // A drag-out ended the app-side gesture: release our capture if still held.
+            if (!app_->mouse_captured() && GetCapture() == hwnd_)
+                ReleaseCapture();
+        }
         sync_accessible();
         return 0;
     }
@@ -1379,7 +1484,9 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
     }
     case WM_LBUTTONUP:
         if (app_)
-            app_->mouse_up(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+            app_->mouse_up(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), false,
+                           (GetKeyState(VK_CONTROL) & 0x8000) != 0,
+                           (GetKeyState(VK_SHIFT) & 0x8000) != 0);
         if (GetCapture() == hwnd_)
             ReleaseCapture();
         sync_accessible();
@@ -1415,7 +1522,9 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     case WM_RBUTTONUP:
         if (app_)
-            app_->mouse_up(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), true);
+            app_->mouse_up(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), true,
+                           (GetKeyState(VK_CONTROL) & 0x8000) != 0,
+                           (GetKeyState(VK_SHIFT) & 0x8000) != 0);
         if (GetCapture() == hwnd_)
             ReleaseCapture();
         sync_accessible();
@@ -1452,14 +1561,64 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     case WM_COPYDATA: {
         const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
-        if (cds && cds->dwData == 0x4C454E41UL && cds->lpData && cds->cbData >= sizeof(wchar_t) &&
-            app_) {
-            const std::wstring path(static_cast<const wchar_t*>(cds->lpData));
-            if (!path.empty()) {
-                app_->navigate(path);
-                sync_folder_watch_path();
+        if (!cds || !cds->lpData || !app_)
+            return FALSE;
+        if (cds->dwData == 0x4C454E41UL && cds->cbData >= sizeof(wchar_t)) {  // 'LENA'
+            // Copy path and defer processing via kWmTask so this handler returns immediately.
+            // If SendMessageTimeout is used by the caller, returning fast prevents timeouts
+            // even if the enum worker mutex is briefly held.
+            const std::wstring path(static_cast<const wchar_t*>(cds->lpData),
+                                    cds->cbData / sizeof(wchar_t));
+            const std::wstring path_clean = path.substr(0, path.find(L'\0'));
+            core::diag_log(L"COPYDATA LENA \"%ls\"", path_clean.c_str());
+            if (!path_clean.empty()) {
+                auto* task = new std::function<void()>([this, path_clean]() {
+                    if (!app_ || closing_ || destroyed_)
+                        return;
+                    app_->reveal_items(path_clean, {}, true);
+                    sync_folder_watch_path();
+                    sync_shell_window_path();
+                    ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
+                    force_foreground_window(hwnd_);
+                });
+                if (!PostMessageW(hwnd_, kWmTask, 0, reinterpret_cast<LPARAM>(task)))
+                    delete task;
             }
             return TRUE;
+        }
+        if (cds->dwData == 0x4C45534CUL && cds->cbData >= sizeof(wchar_t) * 2) {  // 'LESL'
+            const wchar_t* data = static_cast<const wchar_t*>(cds->lpData);
+            const size_t total_chars = cds->cbData / sizeof(wchar_t);
+            const size_t first_len = wcsnlen(data, total_chars);
+            if (first_len < total_chars) {
+                const std::wstring folder(data, first_len);
+                const wchar_t* second = data + first_len + 1;
+                const size_t rem = total_chars - (first_len + 1);
+                const size_t second_len = wcsnlen(second, rem);
+                const std::wstring select_item(second, second_len);
+                core::diag_log(L"COPYDATA LESL folder=\"%ls\" item=\"%ls\"", folder.c_str(),
+                               select_item.c_str());
+                if (!folder.empty()) {
+                    // Post async so we return TRUE immediately — the sender (another LightExplorer
+                    // process or any tool calling ShellExecute explorer /select) is blocked in
+                    // SendMessageTimeout until we return. Deferring via kWmTask lets rapid bursts
+                    // of reveal calls all forward without timing out or spawning extra windows.
+                    auto* task = new std::function<void()>([this, folder, select_item]() {
+                        if (!app_ || closing_ || destroyed_)
+                            return;
+                        if (!select_item.empty())
+                            app_->reveal_items(folder, { select_item }, true);
+                        else
+                            app_->reveal_items(folder, {}, true);
+                        sync_folder_watch_path();
+                        sync_shell_window_path();
+                        force_foreground_window(hwnd_);
+                    });
+                    if (!PostMessageW(hwnd_, kWmTask, 0, reinterpret_cast<LPARAM>(task)))
+                        delete task;
+                }
+                return TRUE;
+            }
         }
         return FALSE;
     }
@@ -1481,8 +1640,11 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
                 paths.push_back(std::move(buf));
             }
             DragFinish(drop);
-            if (!paths.empty())
-                app_->drop_external_paths_at(paths, pt.x, pt.y);
+            if (!paths.empty()) {
+                const bool want_move = (GetKeyState(VK_SHIFT) & 0x8000) != 0 &&
+                                       (GetKeyState(VK_CONTROL) & 0x8000) == 0;
+                app_->drop_external_paths_at(paths, pt.x, pt.y, want_move ? 2u : 1u);
+            }
             return 0;
         }
         if (drop)
@@ -1500,6 +1662,10 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_CLOSE:
         if (closing_)
             return 0;
+        DIAG_HEALTH(core::diag::Level::Info, "shutdown", L"reason=wm_close");
+        DIAG_INFO("lifecycle", "closing", L"hwnd=0x%llx tabs=%zu",
+                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd_)),
+                  app_ ? app_->tab_count() : 0);
         // Closing a picker via the caption X counts as Cancel.
         if (picker_mode_ != 0 && app_ && !app_->picker_result_written())
             app_->picker_cancel();
@@ -1533,6 +1699,11 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     case WM_DESTROY:
         destroyed_ = true;
+        platform::unregister_ole_drop_target(hwnd_);
+        if (shell_windows_) {
+            shell_windows_->shutdown();
+            shell_windows_.reset();
+        }
         stop_folder_watcher();
         if (shell_refresh_timer_) {
             KillTimer(hwnd_, kShellRefreshTimerId);
@@ -1567,6 +1738,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             preview_timer_ = 0;
         }
         KillTimer(hwnd_, kLightLinkTimerId);
+        KillTimer(hwnd_, kDiagHealthTimerId);
         if (channel_)
             channel_->store(nullptr);
         hwnd_ = nullptr;

@@ -17,13 +17,16 @@
 #include <knownfolders.h>
 
 #include "app_version.h"
+#include "core/diag_log.h"
 #include "core/explorer_integration.h"
 #include "core/model.h"
+#include "core/picker_protocol.h"
 #include "core/taskbar_pin.h"
 #include "platform/shell_menu_host.h"
 #include "platform/taskbar_pin.h"
 #include "platform/win32_platform.h"
 #include "ui/main_window.h"
+#include "ui/terminal_backend.h"
 #include "ui/text.h"
 
 namespace {
@@ -82,6 +85,35 @@ void write_console_line(const std::wstring& text)
         }
         FreeConsole();
     }
+}
+
+// Writes a diagnostic line to an inherited stdout (console or pipe/file capture); falls back
+// to the parent console for Start Menu style launches with no std handles.
+void write_stdout_line(const std::wstring& text)
+{
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out && out != INVALID_HANDLE_VALUE) {
+        DWORD mode = 0;
+        if (GetConsoleMode(out, &mode)) {
+            DWORD written = 0;
+            const std::wstring line = text + L"\r\n";
+            WriteConsoleW(out, line.c_str(), static_cast<DWORD>(line.size()), &written, nullptr);
+            return;
+        }
+        const int bytes = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+                                              nullptr, 0, nullptr, nullptr);
+        if (bytes > 0) {
+            std::string utf8(static_cast<size_t>(bytes) + 2, '\0');
+            WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), &utf8[0], bytes,
+                                nullptr, nullptr);
+            utf8[static_cast<size_t>(bytes)] = '\r';
+            utf8[static_cast<size_t>(bytes) + 1] = '\n';
+            DWORD written = 0;
+            WriteFile(out, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+            return;
+        }
+    }
+    write_console_line(text);
 }
 
 // CLI result: print to the parent console when launched from a terminal; otherwise (Start Menu
@@ -231,6 +263,7 @@ int resolve_shell_start(std::wstring& path)
         path = path.substr(1, path.size() - 2);
     const std::wstring lower = ascii_lower(path);
     if (lower.rfind(L"shell:", 0) != 0 && lower.rfind(L"::", 0) != 0 &&
+        lower != L"recycle bin" &&
         lower.find(L"{20d04fe0-3aea-1069-a2d8-08002b30309d}") == std::wstring::npos &&
         lower.find(L"{59031a47-3f72-44a7-89c5-5595fe6b30ee}") == std::wstring::npos &&
         lower.find(L"{b4bfcc3a-db2c-424c-b029-7fe99a87c641}") == std::wstring::npos &&
@@ -244,8 +277,10 @@ int resolve_shell_start(std::wstring& path)
         return 0;
 
     std::wstring resolved;
-    if (lower == L"shell:mycomputerfolder" ||
-        lower.find(L"{20d04fe0-3aea-1069-a2d8-08002b30309d}") != std::wstring::npos)
+    if (core::is_recycle_bin_path(path) || lower == L"recycle bin")
+        resolved = core::kRecycleBinPath;
+    else if (lower == L"shell:mycomputerfolder" ||
+             lower.find(L"{20d04fe0-3aea-1069-a2d8-08002b30309d}") != std::wstring::npos)
         resolved = core::kThisPcPath;
     else if (lower == L"shell:desktop" ||
              lower.find(L"{b4bfcc3a-db2c-424c-b029-7fe99a87c641}") != std::wstring::npos)
@@ -282,6 +317,11 @@ int resolve_shell_start(std::wstring& path)
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 {
+    // UAC-elevated terminal helper mode: host the elevated shell + pipe bridge and exit
+    // without creating a window, identity, mutex or touching settings.
+    int helper_exit = 1;
+    if (ui::handle_terminal_admin_helper_command_line(GetCommandLineW(), &helper_exit))
+        return helper_exit;
     bool dev_mode = exe_name_is_dev();
     bool version_flag = false;
     bool new_window = false;
@@ -292,9 +332,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     uintptr_t shell_menu_out = 0;
     core::ExplorerCliFlags integration_flags;
     std::wstring start_path;
+    std::wstring start_select_path;
     std::wstring navigate_path;
     int picker_mode = 0;
     std::wstring picker_out;
+    core::PickerRequest picker_request;
+    bool picker_file_requested = false;
+    std::wstring dev_diag_path;
+    bool dev_diag_dump = false;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
@@ -313,6 +358,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                 }
             } else if (arg == L"--dev") {
                 dev_mode = true;
+            } else if (arg == L"--dev-diag") {
+                // DEV-only deep diagnostics opt-in (ignored outside DEV).
+                dev_diag_path = L"1";
+            } else if (arg.rfind(L"--dev-diag=", 0) == 0) {
+                dev_diag_path = arg.substr(11);
+            } else if (arg == L"--dev-diag-dump") {
+                dev_diag_dump = true;
             } else if (arg == L"--version") {
                 version_flag = true;
             } else if (arg == L"--new-window") {
@@ -334,6 +386,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             } else if ((arg == L"--pick-folder" || arg == L"--pick-files") && i + 1 < argc) {
                 picker_mode = arg == L"--pick-folder" ? 1 : 2;
                 picker_out = argv[++i];
+            } else if ((arg == L"--picker" && i + 1 < argc) || arg.rfind(L"--picker=", 0) == 0) {
+                picker_file_requested = true;
+                const std::wstring request_path = arg == L"--picker" ? std::wstring(argv[++i]) : arg.substr(9);
+                std::wstring text;
+                if (!core::read_picker_text_file(request_path, text))
+                    return 1;
+                picker_request = core::picker_request_parse(text);
+                picker_mode = picker_request.mode;
+                picker_out = picker_request.legacy_out_path;
             } else if (!arg.empty() && arg[0] == L'/') {
                 // Explorer-style switches when invoked through App Paths (e.g. /select,<file>).
                 std::wstring lower;
@@ -362,10 +423,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
                     target = target.substr(1, target.size() - 2);
                 if (select && !target.empty()) {
                     const DWORD attrs = GetFileAttributesW(target.c_str());
-                    if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                    if (attrs != INVALID_FILE_ATTRIBUTES) {
+                        start_select_path = target;
                         const size_t slash = target.find_last_of(L"\\/");
-                        if (slash != std::wstring::npos && slash > 2)
-                            target = target.substr(0, slash);
+                        if (slash != std::wstring::npos) {
+                            if (slash == 2 && target.size() > 3 && target[1] == L':')
+                                target = target.substr(0, 3);  // C:\file.txt -> C:\ (keep backslash)
+                            else if (slash > 2)
+                                target = target.substr(0, slash);
+                        }
                     }
                 }
                 if (!target.empty())
@@ -376,6 +442,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         }
         LocalFree(argv);
     }
+    core::diag::init(dev_mode, dev_diag_path);
+    if (dev_mode && dev_diag_dump) {
+        // On-demand health snapshot for agents/dev shells (never touches user data).
+        const core::diag::Health h = core::diag::capture_health(true);
+        char fields[1024];
+        core::diag::detail::format_health_fields(h, fields, sizeof(fields));
+        write_stdout_line(std::wstring(L"DEVHEALTH ") + std::wstring(fields, fields + strlen(fields)) +
+                          L" diag_enabled=" + (core::diag::enabled() ? L"1" : L"0") + L" log=\"" +
+                          core::diag::log_path() + L"\"");
+        return 0;
+    }
+    if (dev_diag_dump && !dev_mode) {
+        write_stdout_line(L"DEVHEALTH_FAIL dev_mode_required (use LightExplorer-DEV.exe or --dev)");
+        return 2;
+    }
+    if (dev_mode)
+        core::diag::install_crash_handler();
+    DIAG_INFO("startup", "start",
+              L"cmd=\"%ls\" dev=%d picker_mode=%d picker_file=%d start_path=\"%ls\" select=\"%ls\" "
+              L"navigate=\"%ls\" new_window=%d shell_menu_host=%d",
+              GetCommandLineW(), dev_mode ? 1 : 0, picker_mode, picker_file_requested ? 1 : 0,
+              start_path.c_str(), start_select_path.c_str(), navigate_path.c_str(), new_window ? 1 : 0,
+              shell_menu_host ? 1 : 0);
     if (shell_menu_host) {
         if (dev_mode || shell_menu_in == 0 || shell_menu_out == 0)
             return 1;
@@ -388,6 +477,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             return 0;
     }
     const core::AppIdentity identity = core::app_identity(dev_mode);
+    wchar_t local_app[32768]{};
+    const DWORD local_app_len =
+        GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, static_cast<DWORD>(std::size(local_app)));
+    const std::wstring identity_data_dir =
+        (local_app_len > 0 && local_app_len < std::size(local_app) ? std::wstring(local_app, local_app_len)
+                                                                    : std::wstring(L".")) +
+        L"\\" + identity.data_leaf;
+    DIAG_INFO("startup", "identity",
+              L"identity=\"%ls\" aumid=\"%ls\" window_class=\"%ls\" mutex=\"%ls\" data_dir=\"%ls\" dev=%d "
+              L"version=\"%ls\"",
+              identity.app_name, identity.aumid, identity.window_class, identity.mutex_name,
+              identity_data_dir.c_str(), dev_mode ? 1 : 0, LIGHTEXPLORER_VERSION_WIDE);
 
     if (dev_mode) {
         // DEV stays unelevated and fails closed before any data/mutex/window setup.
@@ -482,6 +583,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         return 0;
     }
 
+    if (picker_file_requested && picker_mode == 0)
+        return 1;
+    if (dev_mode && picker_mode != 0) {
+        wchar_t auto_buf[4096]{};
+        const DWORD auto_len = GetEnvironmentVariableW(L"LIGHTEXPLORER_PICKER_AUTO", auto_buf,
+                                                       static_cast<DWORD>(std::size(auto_buf)));
+        if (auto_len > 0 && auto_len < std::size(auto_buf))
+            picker_request.auto_result.assign(auto_buf, auto_len);
+    }
     // Pickers bypass single-instance reuse/mutex: multiple apps may own modal pickers at once.
     const bool picker_launch = picker_mode != 0;
     if (picker_launch)
@@ -511,6 +621,33 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     // button without starting a process, and a bare second launch (no --new-window) still behaves
     // like a Windows taskbar button click: inactive/minimized -> restore and foreground;
     // already foreground -> minimize. --navigate is forwarded before the mutex check.
+    // Forward /select,<file> directly to an existing window so rapid "Reveal in Explorer" calls
+    // never spawn a storm of processes or stall waiting on startup/COM initialization.
+    if (!start_select_path.empty() && !new_window && !dev_mode) {
+        if (HWND existing = FindWindowW(identity.window_class, nullptr)) {
+            if (start_path.size() + start_select_path.size() < 32000) {
+                std::wstring payload;
+                payload.reserve(start_path.size() + start_select_path.size() + 2);
+                payload.append(start_path);
+                payload.push_back(L'\0');
+                payload.append(start_select_path);
+                payload.push_back(L'\0');
+                COPYDATASTRUCT cds{};
+                cds.dwData = 0x4C45534CUL;  // 'LESL'
+                cds.cbData = static_cast<DWORD>(payload.size() * sizeof(wchar_t));
+                cds.lpData = const_cast<wchar_t*>(payload.data());
+                DWORD_PTR result = 0;
+                if (SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                        SMTO_ABORTIFHUNG, 500, &result) &&
+                    result) {
+                    ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
+                    SetForegroundWindow(existing);
+                    return 0;
+                }
+            }
+        }
+    }
+
     if (already_running && !new_window) {
         HWND existing = FindWindowW(identity.window_class, nullptr);
         bool hung = existing && IsHungAppWindow(existing);
@@ -543,8 +680,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
             already_running = mutex && GetLastError() == ERROR_ALREADY_EXISTS;
             existing = already_running ? FindWindowW(identity.window_class, nullptr) : nullptr;
         }
+        // External folder launches (e.g. VS Code Reveal in Explorer opening the folder through
+        // the default manager) open their own window instead of being folded into an existing
+        // window, so every reveal gets a visible foreground window with the item selected.
+        // Recycle Bin launches reuse the existing window (fast, forwarded via LENA) instead of
+        // spinning up a second process/window; other external folder reveals still get their
+        // own foreground window.
+        const bool start_is_recycle = core::is_recycle_bin_path(start_path);
         const core::LaunchDecision decision =
-            core::decide_launch(already_running, new_window, !start_path.empty(), picker_launch);
+            core::decide_launch(already_running,
+                                new_window || (!start_path.empty() && !start_is_recycle),
+                                !start_path.empty(), picker_launch);
         if (!decision.create_window) {
             if (existing) {
                 if (decision.forward_path && start_path.size() < 32000) {
@@ -595,7 +741,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     int exit_code = 0;
     {
         MainWindow window(instance, dev_mode, start_path, picker_mode, picker_out, already_running,
-                          already_running || new_window || !start_path.empty(), new_window);
+                          already_running || new_window || !start_path.empty(), new_window,
+                          start_select_path, picker_request);
         if (window.create())
             exit_code = window.run();
         else
@@ -607,5 +754,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         CoUninitialize();
     if (mutex)
         CloseHandle(mutex);
+    DIAG_INFO("lifecycle", "exit", L"exit_code=%d", exit_code);
+    core::diag::close();
     return exit_code;
 }

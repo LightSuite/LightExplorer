@@ -3,6 +3,9 @@
 
 101 ICON "LightExplorer.ico"
 501 RCDATA "build\\LightExplorer.exe"
+502 RCDATA "build\\LightExplorerFileHook.dll"
+503 RCDATA "build\\LightExplorerHook.dll"
+504 RCDATA "build\\LightExplorerHookHost.exe"
 
 1 24 "src\\setup\\setup.manifest"
 

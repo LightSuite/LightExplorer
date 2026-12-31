@@ -435,6 +435,54 @@ UiFont make_icon_font(int logical_px, int dpi)
     return font;
 }
 
+namespace {
+
+bool terminal_font_file_exists(const wchar_t* file_name)
+{
+    wchar_t dir[MAX_PATH * 2];
+    DWORD n = GetEnvironmentVariableW(L"WINDIR", dir, MAX_PATH * 2);
+    if (n > 0 && n < MAX_PATH * 2) {
+        std::wstring path(dir, n);
+        path += L"\\Fonts\\";
+        path += file_name;
+        const DWORD attrs = GetFileAttributesW(path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+            return true;
+    }
+    n = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH * 2);
+    if (n > 0 && n < MAX_PATH * 2) {
+        std::wstring path(dir, n);
+        path += L"\\Microsoft\\Windows\\Fonts\\";
+        path += file_name;
+        const DWORD attrs = GetFileAttributesW(path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+            return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+UiFont make_terminal_font(int logical_px, int weight, int dpi)
+{
+    UiFont font;
+    font.weight = weight;
+    font.pixel_size = static_cast<float>(logical_px) * static_cast<float>(dpi > 0 ? dpi : 96) / 96.0f;
+    // Windows 11 ships Cascadia Mono/Code with Windows Terminal; Windows 10 falls back to
+    // Consolas. The font files are checked on disk instead of relying on DirectWrite family
+    // enumeration so the fallback order stays deterministic.
+    if (terminal_font_file_exists(L"CascadiaMono.ttf")) {
+        font.face = L"Cascadia Mono";
+    } else if (terminal_font_file_exists(L"CascadiaCode.ttf")) {
+        font.face = L"Cascadia Code";
+    } else if (terminal_font_file_exists(L"consola.ttf")) {
+        font.face = L"Consolas";
+    } else {
+        font.face = L"Segoe UI";
+    }
+    return font;
+}
+
 IDWriteBitmapRenderTarget* text_create_render_target(HDC reference_dc, int width, int height)
 {
     if (!g_gdi_interop || !reference_dc || width <= 0 || height <= 0)

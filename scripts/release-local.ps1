@@ -31,6 +31,10 @@ foreach ($Dir in @('docs\screenshots')) {
 }
 Copy-Item (Join-Path $Root 'build\LightExplorer.exe') $Stage
 Copy-Item (Join-Path $Root 'resources\LightExplorer.ico') (Join-Path $Stage 'LightExplorer.ico')
+foreach ($HookFile in @('LightExplorerFileHook.dll', 'LightExplorerHook.dll', 'LightExplorerHookHost.exe')) {
+    $src = Join-Path $Root (Join-Path 'build' $HookFile)
+    if (Test-Path $src) { Copy-Item $src $Stage }
+}
 if (Test-Path (Join-Path $Root 'docs\screenshots')) {
     Copy-Item (Join-Path $Root 'docs\screenshots\*') (Join-Path $Stage 'docs\screenshots')
 }

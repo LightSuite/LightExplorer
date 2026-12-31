@@ -17,7 +17,8 @@ int ExplorerApp::S(int logical) const
 bool ExplorerApp::modern_context_bar_applicable() const
 {
     return context_menu_modern_ && picker_mode_ == 0 && !tabs_.empty() &&
-           !core::is_this_pc(tab().path) && !selected_entries().empty();
+           !core::is_this_pc(tab().path) && !core::is_recycle_bin_path(tab().path) &&
+           !selected_entries().empty();
 }
 
 Command ExplorerApp::modern_context_bar_command(int index) const
@@ -88,12 +89,22 @@ MenuStyle ExplorerApp::menu_style(MenuKind kind, bool force_classic) const
         s.width = 324; s.mark_x = 21; s.icon_x = 22; s.icon_size = 18; s.text_x = 44; s.chevron_right = 12;
         s.check_marks = true;
         break;
+    case MenuKind::TerminalMenu:
+        s.width = 240; s.mark_x = 21; s.icon_x = 48; s.icon_size = 18; s.text_x = 68; s.chevron_right = 12;
+        s.check_marks = true; s.icons = true;
+        break;
     case MenuKind::PickerOrganize:
         s.width = 196; s.icon_x = 22; s.icon_size = 18; s.text_x = 44; s.chevron_right = 12;
         s.icons = true;
         break;
     case MenuKind::PickerFilter:
         s.width = 252; s.mark_x = 20; s.text_x = 42; s.bullet_marks = true; s.bullet_style = true;
+        break;
+    case MenuKind::RightDragDrop:
+        s.flyout = false;
+        s.width = 220; s.row_h = 28; s.sep_h = 7; s.pad_y = 4;
+        s.pad_top = 4; s.pad_bottom = 4;
+        s.text_x = 20; s.chevron_right = 14; s.sep_inset = 6; s.full_sep = false;
         break;
     case MenuKind::ColumnHeader:
         s.flyout = false;
@@ -211,6 +222,8 @@ void ExplorerApp::relayout()
     // Hidden/collapsed drawer must never keep the disk scan worker alive.
     if (!usage_visible_ && usage_scanning_)
         cancel_usage_scan();
+    if (terminal_visible())
+        terminal_sync_size();
     position_menus();
 }
 
@@ -321,6 +334,10 @@ std::vector<Crumb> ExplorerApp::build_crumbs(const std::wstring& path) const
         all.push_back(Crumb{ L"This PC", core::kThisPcPath, {}, false, false });
         return all;
     }
+    if (core::is_recycle_bin_path(path)) {
+        all.push_back(Crumb{ L"Recycle Bin", core::kRecycleBinPath, {}, false, false });
+        return all;
+    }
     const std::wstring norm = core::normalize_path_lexical(path);
     // Known folders collapse to "<monitor icon> > Documents" instead of the full drive path.
     static const wchar_t* const kKnownLabels[] = { L"Desktop", L"Downloads", L"Documents",
@@ -356,6 +373,7 @@ std::vector<Crumb> ExplorerApp::build_crumbs(const std::wstring& path) const
 void ExplorerApp::compute_crumbs()
 {
     layout_.crumbs.clear();
+    layout_.crumb_trailing_chevron = {};
     if (path_edit_active_ || tabs_.empty())
         return;
     std::vector<Crumb> all = build_crumbs(tab().path);
@@ -399,6 +417,12 @@ void ExplorerApp::compute_crumbs()
             w = std::max(S(20), std::min(w, inner_right - x));
         c.rect = { x, top, std::min(inner_right, x + w), bottom };
         c.chevron_before = true;  // every crumb is preceded by a ">" (the first after the PC icon)
+        // The ">" slot right before the crumb is its own hit target (sibling dropdown); paint and
+        // hit-testing read this rect instead of recomputing offsets.
+        c.chevron = { x - chev_w, top, x, bottom };
+        const bool dead_virtual = c.path.rfind(L"::", 0) == 0 && !core::is_this_pc(c.path);
+        c.has_chevron = !dead_virtual && !c.path.empty() &&
+                        c.chevron.left >= layout_.address.left + S(2) && c.rect.right > c.rect.left;
         if (c.rect.right <= c.rect.left)
             break;
         layout_.crumbs.push_back(c);
@@ -406,16 +430,27 @@ void ExplorerApp::compute_crumbs()
         if (x >= inner_right)
             break;
     }
+    // Trailing ">" after the last segment opens the subfolders dropdown of the current real
+    // folder when it fits the field (virtual folders such as This PC / Recycle Bin have none).
+    if (!layout_.crumbs.empty()) {
+        const std::wstring& cur = tab().path;
+        const bool real_folder = !cur.empty() && cur.rfind(L"::", 0) != 0;
+        const int tl = static_cast<int>(layout_.crumbs.back().rect.right);
+        if (real_folder && tl + chev_w <= inner_right)
+            layout_.crumb_trailing_chevron = { tl, top, tl + chev_w, bottom };
+    }
 }
 
 bool ExplorerApp::cmd_new_enabled() const
 {
-    return !tabs_.empty() && !core::is_this_pc(tab().path);
+    return !tabs_.empty() && !core::is_this_pc(tab().path) &&
+           !core::is_recycle_bin_path(tab().path);
 }
 
 bool ExplorerApp::cmd_selection_enabled() const
 {
     return !tabs_.empty() && !core::is_this_pc(tab().path) &&
+           !core::is_recycle_bin_path(tab().path) &&
            core::selected_count(tab().selected) > 0;
 }
 
@@ -426,7 +461,7 @@ bool ExplorerApp::cmd_rename_enabled() const
 
 bool ExplorerApp::cmd_paste_enabled() const
 {
-    if (tabs_.empty() || core::is_this_pc(tab().path))
+    if (tabs_.empty() || core::is_this_pc(tab().path) || core::is_recycle_bin_path(tab().path))
         return false;
     const uint32_t seq = platform_.clipboard_sequence();
     if (has_clipboard_ && seq == clipboard_seq_ && !clipboard_paths_.empty())
@@ -446,7 +481,9 @@ void ExplorerApp::relayout_command_bar()
     layout_.btn_new = layout_.btn_cut = layout_.btn_copy = layout_.btn_paste = RECT{};
     layout_.btn_rename = layout_.btn_share = layout_.btn_delete = RECT{};
     layout_.btn_set_bg = layout_.btn_rotate_left = layout_.btn_rotate_right = layout_.btn_extract_all = RECT{};
+    layout_.btn_empty_bin = layout_.btn_restore_all = RECT{};
     layout_.btn_sort = layout_.btn_view = layout_.btn_more = layout_.btn_preview = RECT{};
+    layout_.btn_terminal = RECT{};
     layout_.show_image_actions = false;
     layout_.show_zip_actions = false;
     layout_.cmd_compact_pills = false;
@@ -471,12 +508,18 @@ void ExplorerApp::relayout_command_bar()
     const int prev_w = pad + S(16) + S(5) + tw(L"Preview") + pad;
     const int prev_right = client_w_ - S(12);
     layout_.btn_preview = { prev_right - prev_w, top, prev_right, bottom };
+    // Terminal toggle sits immediately left of Preview with the same pill metrics (compact
+    // window: the left command group shrinks before these two right-aligned toggles).
+    const int term_w = pad + S(16) + S(5) + tw(L"Terminal") + pad;
+    const int term_right = layout_.btn_preview.left - S(4);
+    layout_.btn_terminal = { term_right - term_w, top, term_right, bottom };
 
     const TabState& t = tab();
     bool image_selected = false;
     bool zip_selected = false;
     const bool this_pc = core::is_this_pc(t.path);
-    if (!this_pc && core::selected_count(t.selected) == 1) {
+    const bool recycle_bin = core::is_recycle_bin_path(t.path);
+    if (!this_pc && !recycle_bin && core::selected_count(t.selected) == 1) {
         const auto entries = selected_entries();
         if (!entries.empty()) {
             image_selected = entries[0]->is_image && !entries[0]->is_dir && !entries[0]->is_drive;
@@ -495,13 +538,19 @@ void ExplorerApp::relayout_command_bar()
     const int extract_w = S(8) + S(16) + S(5) + tw(L"Extract all") + S(8);
     const int sort_w = pad + S(16) + S(4) + tw(L"Sort") + chev + pad;
     const int view_w = pad + S(16) + S(4) + tw(L"View") + chev + pad;
+    const int empty_w = pad + S(16) + S(4) + tw(L"Empty Recycle Bin") + pad;
+    const int restore_w = pad + S(16) + S(4) + tw(L"Restore all items") + pad;
     const int more_w = S(38);
     const int icon_pill_w = S(36);
 
-    auto compute = [&](bool image_mode, bool zip_mode, bool compact_pills, bool store) -> int {
+    auto compute = [&](bool image_mode, bool zip_mode, bool compact_pills, bool recycle_mode,
+                       bool store) -> int {
         int x = S(12);
-        if (store)
+        if (store) {
             layout_.btn_new = { x, top, x + new_w, bottom };
+            layout_.btn_empty_bin = RECT{};
+            layout_.btn_restore_all = RECT{};
+        }
         // Measured 100% geometry: first icon at x=103, 40 px buttons (centers
         // 123/172/220/268/316/364); never overlap the New button if its label is wider.
         x = std::max(S(12) + new_w + S(10), S(kCmdCutLeft));
@@ -529,6 +578,15 @@ void ExplorerApp::relayout_command_bar()
         RECT v{ x, top, x + vw, bottom };
         if (store) layout_.btn_view = v;
         x += vw;
+        if (recycle_mode) {
+            x += S(4);
+            RECT e{ x, top, x + empty_w, bottom };
+            if (store) layout_.btn_empty_bin = e;
+            x += empty_w + S(2);
+            RECT rr{ x, top, x + restore_w, bottom };
+            if (store) layout_.btn_restore_all = rr;
+            x += restore_w + S(8);
+        }
         if (image_mode) {
             x += S(4);
             RECT a{ x, top, x + bg_w, bottom };
@@ -556,14 +614,14 @@ void ExplorerApp::relayout_command_bar()
     bool image_mode = image_selected;
     bool zip_mode = !image_mode && zip_selected;
     bool compact_pills = false;
-    const int limit = layout_.btn_preview.left - S(8);
-    if (compute(image_mode, zip_mode, false, false) > limit) {
+    const int limit = layout_.btn_terminal.left - S(8);
+    if (compute(image_mode, zip_mode, false, recycle_bin, false) > limit) {
         // Contextual groups drop first in narrow windows; Sort/View remain (compact pills).
         image_mode = false;
         zip_mode = false;
-        compact_pills = compute(false, false, false, false) > limit;
+        compact_pills = compute(false, false, false, recycle_bin, false) > limit;
     }
-    compute(image_mode, zip_mode, compact_pills, true);
+    compute(image_mode, zip_mode, compact_pills, recycle_bin, true);
     layout_.show_image_actions = image_mode;
     layout_.show_zip_actions = zip_mode;
     layout_.cmd_compact_pills = compact_pills;
@@ -621,13 +679,12 @@ void ExplorerApp::relayout_content_frame()
     int nav_w = 0;
     if (show_nav_pane_) {
         const int max_nav = std::max(S(kNavMinW), std::min(S(kNavMaxW), client_w_ / 2));
-        nav_w = picker ? std::min(S(kNavDefaultW), max_nav)
-                       : std::clamp(S(nav_width_), S(kNavMinW), max_nav);
+        nav_w = std::clamp(S(nav_width_), S(kNavMinW), max_nav);
     }
     layout_.nav_w = nav_w;
     layout_.nav_pane = { 0, content_top, nav_w, status_top };
     layout_.nav_divider = {};
-    if (show_nav_pane_ && !picker) {
+    if (show_nav_pane_) {
         const int hot = S(kNavDividerHot);
         layout_.nav_divider = { std::max(0, nav_w - hot), content_top, nav_w + hot, status_top };
     }
@@ -670,10 +727,15 @@ void ExplorerApp::relayout_content_frame()
     layout_.pane_divider = {};
     layout_.preview_header = layout_.preview_prev = layout_.preview_next = layout_.preview_counter = {};
     layout_.preview_area = {};
-    const bool pane_visible = preview_pane_ || details_pane_;
+    layout_.terminal_header = layout_.terminal_close = layout_.terminal_area = {};
+    layout_.terminal_text_area = {};
+    layout_.terminal_cell_w = layout_.terminal_cell_h = 0;
+    layout_.terminal_cols = layout_.terminal_rows = 0;
+    const bool term_visible = terminal_visible();
+    const bool pane_visible = preview_pane_ || details_pane_ || term_visible;
     if (pane_visible) {
         const int content_w = static_cast<int>(layout_.content.right - layout_.content.left);
-        const int active_w = preview_pane_ ? preview_width_ : pane_width_;
+        const int active_w = (preview_pane_ || term_visible) ? preview_width_ : pane_width_;
         const int max_pw = std::max(S(kPaneMinW), content_w / 2);
         const int pw = std::clamp(S(active_w), S(kPaneMinW), max_pw);
         layout_.pane = { layout_.content.right - pw, content_top, layout_.content.right, content_bottom };
@@ -684,6 +746,32 @@ void ExplorerApp::relayout_content_frame()
     }
     const int content_right = pane_visible ? static_cast<int>(layout_.pane.left) - S(1)
                                            : static_cast<int>(layout_.content.right);
+
+    if (term_visible) {
+        // Terminal pane: header + close X at top-right, monospace grid below. Paint, hit-test
+        // and ConPTY sizing all read these rects/metrics.
+        const RECT pane = layout_.pane;
+        const int header_h = S(kTerminalHeaderH);
+        layout_.terminal_header = { pane.left, pane.top, pane.right, pane.top + header_h };
+        layout_.terminal_close = { pane.right - header_h, pane.top, pane.right, pane.top + header_h };
+        layout_.terminal_area = { pane.left, layout_.terminal_header.bottom, pane.right, pane.bottom };
+        const int text_w = std::max(1, static_cast<int>(layout_.terminal_area.right - layout_.terminal_area.left) -
+                                           S(kTerminalPadX) * 2);
+        const int text_h = std::max(1, static_cast<int>(layout_.terminal_area.bottom - layout_.terminal_area.top) -
+                                           S(kTerminalPadY) * 2);
+        layout_.terminal_text_area = { layout_.terminal_area.left + S(kTerminalPadX),
+                                       layout_.terminal_area.top + S(kTerminalPadY),
+                                       layout_.terminal_area.right - S(kTerminalPadX),
+                                       layout_.terminal_area.bottom - S(kTerminalPadY) };
+        // Cascadia Mono (fallback Cascadia Code/Consolas) is monospace: the fixed cell width
+        // is the measured advance of 10 'M' glyphs rounded up once; paint, cursor and mouse
+        // mapping all use this same layout cell so every column aligns exactly like a terminal.
+        const int measured_w = static_cast<int>(text_measure(fonts_.terminal, L"MMMMMMMMMM").cx);
+        layout_.terminal_cell_w = std::max(1, (measured_w + 9) / 10);
+        layout_.terminal_cell_h = std::max(1, static_cast<int>(std::ceil(fonts_.terminal.pixel_size * 1.38f)));
+        layout_.terminal_cols = std::max(1, text_w / layout_.terminal_cell_w);
+        layout_.terminal_rows = std::max(1, text_h / layout_.terminal_cell_h);
+    }
 
     if (preview_pane_ && pane_visible && !tabs_.empty()) {
         const RECT pane = layout_.pane;
@@ -733,13 +821,28 @@ void ExplorerApp::relayout_content_frame()
         };
         std::vector<VisibleCol> vis;
         int total_w = 0;
-        for (const core::ColumnPref& pref : columns_) {
-            if (!pref.visible || pref.id < 0 || pref.id >= static_cast<int>(core::ColumnId::Count))
-                continue;
-            const core::ColumnId id = static_cast<core::ColumnId>(pref.id);
-            const int w = S(std::clamp(pref.width, core::column_min_width(id), 1200));
-            vis.push_back({ id, w });
-            total_w += w;
+        if (core::is_recycle_bin_path(t.path)) {
+            // Recycle Bin default Details columns (Explorer order; widths come from the same
+            // persisted ColumnPref entries so divider resize/double-click fit still work).
+            static const core::ColumnId kRecycleCols[] = {
+                core::ColumnId::Name, core::ColumnId::OriginalLocation,
+                core::ColumnId::DateDeleted, core::ColumnId::Size,
+                core::ColumnId::Type, core::ColumnId::DateModified,
+            };
+            for (core::ColumnId id : kRecycleCols) {
+                const int w = S(detail_column_display_width(id));
+                vis.push_back({ id, w });
+                total_w += w;
+            }
+        } else {
+            for (const core::ColumnPref& pref : columns_) {
+                if (!pref.visible || pref.id < 0 || pref.id >= static_cast<int>(core::ColumnId::Count))
+                    continue;
+                const core::ColumnId id = static_cast<core::ColumnId>(pref.id);
+                const int w = S(std::clamp(pref.width, core::column_min_width(id), 1200));
+                vis.push_back({ id, w });
+                total_w += w;
+            }
         }
         layout_.detail_total_w = total_w;
         layout_.detail_h_scroll_max = std::max(0, total_w - vp_w);
@@ -776,8 +879,14 @@ void ExplorerApp::relayout_content_frame()
             x += v.w;
         }
         layout_.details_header = { vp_l, vp_t, vp_r, vp_t + S(kDetailsHeaderH) };
-        if (item_check_boxes_)
+        if (item_check_boxes_) {
             layout_.details_select_all = item_checkbox_rect(layout_.details_header, true);
+            // The select-all box rides with the Name column; hide it when that column (or its
+            // checkbox) is scrolled outside the header viewport instead of pinning it to the edge.
+            const RECT box = layout_.details_select_all;
+            if (box.left < vp_l || box.right > vp_r)
+                layout_.details_select_all = {};
+        }
     }
 }
 
@@ -930,43 +1039,43 @@ void ExplorerApp::layout_picker()
     layout_.picker_new_folder = { x, by, x + nf_w, by + bh };
     x = layout_.picker_new_folder.right + S(4);
     layout_.picker_view = { x, by, x + S(48), by + bh };
-    const int help_w = S(kPickerHelpW);
-    layout_.picker_help = { client_w_ - S(8) - help_w, by, client_w_ - S(8), by + bh };
+    layout_.picker_help = {};
 
-    // Bottom footer: label + field (+ type filter) on row 1; primary + Cancel on row 2.
+    // Bottom footer: label + field (+ type filter) + [Cancel] [Open/Save] on one row,
+    // vertically centered in the footer.
     const int footer_top = client_h_ - S(kPickerFooterH);
     layout_.picker_footer = { 0, footer_top, client_w_, client_h_ };
-    const int row_y = footer_top + S(kPickerFooterPad);
     const int row_h = S(kPickerFieldH);
+    const int row_y = footer_top + (S(kPickerFooterH) - row_h) / 2;
     const std::wstring label_text = picker_mode_ == static_cast<int>(core::PickerMode::PickFolder)
                                         ? L"Folder:"
                                         : L"File name:";
-    const int label_w = std::max(S(64), static_cast<int>(text_measure(fonts_.body, label_text).cx));
+    const int label_w = std::max(S(64), static_cast<int>(text_measure(fonts_.app_body, label_text).cx));
     const int label_left = S(16);
     layout_.picker_label = { label_left, row_y, label_left + label_w, row_y + row_h };
     const int field_left = layout_.picker_label.right + S(kPickerLabelGap);
+    const int right = client_w_ - S(16);
+    // Buttons sit on the same row, primary at the far right, Cancel before it.
+    const int cw = std::max(S(88), static_cast<int>(text_measure(fonts_.tab, L"Cancel").cx) + S(24));
+    const std::wstring ok_label = picker_ok_label();
+    const int sw = std::max(S(88), static_cast<int>(text_measure(fonts_.tab, ok_label.c_str()).cx) + S(24));
+    layout_.picker_select = { right - sw, row_y, right, row_y + row_h };
+    layout_.picker_cancel = { layout_.picker_select.left - S(8) - cw, row_y,
+                              layout_.picker_select.left - S(8), row_y + row_h };
+    const int controls_right = layout_.picker_cancel.left - S(kPickerFieldGap);
     if (picker_mode_ == static_cast<int>(core::PickerMode::PickFolder)) {
-        layout_.picker_field = { field_left, row_y, client_w_ - S(16), row_y + row_h };
+        layout_.picker_field = { field_left, row_y, controls_right, row_y + row_h };
         layout_.picker_filter = {};
     } else {
         int filter_w = S(kPickerFilterW);
         for (const auto& filter : picker_request_.filters) {
-            const int w = static_cast<int>(text_measure(fonts_.body, filter.name).cx) + S(44);
+            const int w = static_cast<int>(text_measure(fonts_.app_body, filter.name).cx) + S(44);
             filter_w = std::max(filter_w, w);
         }
-        filter_w = std::clamp(filter_w, S(120), S(300));
-        const int filter_right = client_w_ - S(16);
-        layout_.picker_filter = { filter_right - filter_w, row_y, filter_right, row_y + row_h };
+        filter_w = std::clamp(filter_w, S(120), S(240));
+        layout_.picker_filter = { controls_right - filter_w, row_y, controls_right, row_y + row_h };
         layout_.picker_field = { field_left, row_y, layout_.picker_filter.left - S(kPickerFieldGap), row_y + row_h };
     }
-    const int btn_y = row_y + row_h + S(8);
-    const int right = client_w_ - S(16);
-    const int cw = std::max(S(96), static_cast<int>(text_measure(fonts_.body_strong, L"Cancel").cx) + S(24));
-    const std::wstring ok_label = picker_ok_label();
-    const int sw = std::max(S(96), static_cast<int>(text_measure(fonts_.body_strong, ok_label.c_str()).cx) + S(24));
-    layout_.picker_cancel = { right - cw, btn_y, right, btn_y + bh };
-    layout_.picker_select = { layout_.picker_cancel.left - S(8) - sw, btn_y,
-                              layout_.picker_cancel.left - S(8), btn_y + bh };
 }
 
 void ExplorerApp::layout_picker_overlays()
@@ -1003,7 +1112,17 @@ RECT ExplorerApp::item_checkbox_rect(const RECT& item, bool row_view) const
     if (row_view) {
         const int h = std::max(0, static_cast<int>(item.bottom - item.top));
         const int top = item.top + (h - sz) / 2;
-        const int left = item.left + S(kItemCheckboxRowInset);
+        int left = item.left + S(kItemCheckboxRowInset);
+        // Details: the checkbox belongs to the Name cell (Explorer keeps it with the Name column
+        // when columns are reordered or scrolled horizontally), never at the row's far-left edge.
+        if (!tabs_.empty() && tab().view == core::ViewMode::Details) {
+            for (const DetailCol& col : layout_.detail_cols) {
+                if (col.id == core::ColumnId::Name) {
+                    left = col.rect.left + S(kItemCheckboxRowInset);
+                    break;
+                }
+            }
+        }
         return RECT{ left, top, left + sz, top + sz };
     }
     const int left = item.left + S(kItemCheckboxGridInset);

@@ -30,15 +30,18 @@
 #include <exdisp.h>
 #include <shldisp.h>
 #include <shlwapi.h>
+#include <tlhelp32.h>
 #include <propidl.h>
 #include <propsys.h>
 #include <wincodec.h>
 #include <gdiplus.h>
 
 #include "app_version.h"
+#include "core/diag_log.h"
 #include "disk_scan.h"
 #include "lightlink.h"
 #include "preview_decode.h"
+#include "recycle_bin.h"
 #include "search_index.h"
 #include "shell_image.h"
 #include "shell_menu_host.h"
@@ -327,6 +330,12 @@ std::vector<core::FileEntry> enumerate_impl(
     std::vector<core::FileEntry> entries;
     if (cancel && cancel->cancelled.load()) {
         cancelled = true;
+        return entries;
+    }
+    if (core::is_recycle_bin_path(path)) {
+        entries = platform::enumerate_recycle_bin(error);
+        if (cancel && cancel->cancelled.load())
+            cancelled = true;
         return entries;
     }
     const std::wstring pattern = core::join_path(path, L"*");
@@ -671,6 +680,84 @@ bool path_exists_any(const std::wstring& path)
     return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
+// Restart explorer.exe in the current session so a freshly enabled/disabled hook DLL is
+// loaded/unloaded cleanly (old subclass WndProcs pin the previous DLL). Only our session's
+// explorer is touched; if the shell does not auto-restart we start it ourselves.
+void restart_explorer_shell()
+{
+    DWORD my_session = 0;
+    const bool have_session = ProcessIdToSessionId(GetCurrentProcessId(), &my_session) != 0;
+    auto explorer_pids = [&]() {
+        std::vector<DWORD> pids;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE)
+            return pids;
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (_wcsicmp(pe.szExeFile, L"explorer.exe") != 0)
+                    continue;
+                DWORD sess = 0;
+                if (have_session && ProcessIdToSessionId(pe.th32ProcessID, &sess) &&
+                    sess != my_session)
+                    continue;
+                pids.push_back(pe.th32ProcessID);
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+        return pids;
+    };
+    for (DWORD pid : explorer_pids()) {
+        HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        if (!p)
+            continue;
+        TerminateProcess(p, 1);
+        WaitForSingleObject(p, 1500);
+        CloseHandle(p);
+    }
+    for (int i = 0; i < 15; ++i) {
+        Sleep(100);
+        if (!explorer_pids().empty())
+            return;
+    }
+    std::wstring cmd = L"explorer.exe";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+// Hook binaries are copied under content-hashed names so updates never overwrite files that
+// running apps/Explorer still map. Pick the newest matching file (fallback: fixed legacy name).
+std::wstring newest_hook_file(const std::wstring& dir, const wchar_t* pattern, const wchar_t* fallback)
+{
+    if (dir.empty())
+        return fallback;
+    const std::wstring full_pattern = dir + L"\\" + pattern;
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW(full_pattern.c_str(), &fd);
+    std::wstring best;
+    ULONGLONG best_time = 0;
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            const ULONGLONG ft = (static_cast<ULONGLONG>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                                 fd.ftLastWriteTime.dwLowDateTime;
+            if (best.empty() || ft > best_time) {
+                best = fd.cFileName;
+                best_time = ft;
+            }
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+    return dir + L"\\" + (best.empty() ? std::wstring(fallback) : best);
+}
+
 // Copies/moves items with IFileOperation without ever overwriting: same-folder copies get the
 // Explorer collision name ("name - Copy.ext", "name - Copy (2).ext", "Folder - Copy"), items
 // pasted into a folder that already has the same name are renamed the same way, and a
@@ -783,6 +870,17 @@ bool reg_set_string(HKEY root, const wchar_t* subkey, const wchar_t* name, const
         return false;
     const DWORD bytes = static_cast<DWORD>((wcslen(value) + 1) * sizeof(wchar_t));
     const LONG r = RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(value), bytes);
+    RegCloseKey(key);
+    return r == ERROR_SUCCESS;
+}
+
+bool reg_set_dword(HKEY root, const wchar_t* subkey, const wchar_t* name, DWORD value)
+{
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(root, subkey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+        return false;
+    const LONG r = RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value),
+                                  sizeof(value));
     RegCloseKey(key);
     return r == ERROR_SUCCESS;
 }
@@ -1067,6 +1165,12 @@ struct Win32Platform::EnumWorker {
                                            result.cancelled, progress);
             if (req.token && req.token->cancelled.load())
                 result.cancelled = true;
+            if (!result.cancelled && !result.error.empty()) {
+                DIAG_WARN("async", "enum_failed",
+                          L"generation=%llu path=\"%ls\" error=\"%ls\" entries=%zu",
+                          static_cast<unsigned long long>(req.generation), req.path.c_str(),
+                          result.error.c_str(), result.entries.size());
+            }
             if (!result.cancelled && result.error.empty() && cache && stamp != 0) {
                 // Merge final batch into accumulated entries and store the complete snapshot.
                 cache_entries.insert(cache_entries.end(), result.entries.begin(), result.entries.end());
@@ -1111,6 +1215,10 @@ Win32Platform::Win32Platform(bool dev, Dispatch dispatch)
     for (int i = 0; i < static_cast<int>(core::KnownFolder::Count); ++i)
         known_[i] = startup_user_folder(kValues[i], core::join_path(home_, kFallback[i]));
     paths_valid_ = !dev_ || core::dev_data_dir_is_isolated(data_dir_, local_app_);
+    DIAG_INFO("startup", "platform_init",
+              L"dev=%d paths_valid=%d data_dir=\"%ls\" settings_path=\"%ls\" home=\"%ls\"",
+              dev_ ? 1 : 0, paths_valid_ ? 1 : 0, data_dir_.c_str(), settings_path().c_str(),
+              home_.c_str());
 }
 
 std::wstring Win32Platform::known_folder(core::KnownFolder folder) const
@@ -1257,6 +1365,8 @@ void Win32Platform::request_drives(std::function<void(std::vector<core::DriveInf
     auto shared = shared_;
     shared_work_pool().post([shared, done = std::move(done)]() {
         std::vector<core::DriveInfo> drives = list_drives_impl();
+        if (drives.empty())
+            DIAG_WARN("async", "drives_empty", L"count=0");
         auto deliver = [done = std::move(done), drives = std::move(drives)]() mutable {
             if (done)
                 done(std::move(drives));
@@ -1408,6 +1518,8 @@ std::shared_ptr<core::CancelToken> Win32Platform::request_thumb(const std::wstri
             decode_thumbnail(path, px, token.get(), result);
             if (result.ok && !token->cancelled.load())
                 write_thumb_cache(cache_file, px, result);
+            else if (!result.ok && !result.cancelled && !token->cancelled.load())
+                DIAG_DEBUG("async", "thumb_failed", L"path=\"%ls\" px=%d", path.c_str(), px);
         }
         if (token->cancelled.load())
             result.cancelled = true;
@@ -2339,6 +2451,30 @@ core::OpResult Win32Platform::undo_delete()
     return r;
 }
 
+core::OpResult Win32Platform::restore_recycle_items(const std::vector<std::wstring>& item_paths)
+{
+    core::OpResult r = platform::restore_recycle_items(item_paths, owner_);
+    if (r.ok)
+        invalidate_search_cache(core::kRecycleBinPath);
+    return r;
+}
+
+core::OpResult Win32Platform::delete_recycle_items(const std::vector<std::wstring>& item_paths)
+{
+    core::OpResult r = platform::delete_recycle_items(item_paths, owner_);
+    if (r.ok)
+        invalidate_search_cache(core::kRecycleBinPath);
+    return r;
+}
+
+core::OpResult Win32Platform::empty_recycle_bin()
+{
+    core::OpResult r = platform::empty_recycle_bin(owner_);
+    if (r.ok)
+        invalidate_search_cache(core::kRecycleBinPath);
+    return r;
+}
+
 core::OpResult Win32Platform::copy_items(const std::vector<std::wstring>& paths, const std::wstring& dest_dir,
                                          bool move)
 {
@@ -2514,7 +2650,26 @@ core::OpResult Win32Platform::open_path(const std::wstring& path)
     sei.lpFile = path.c_str();
     sei.nShow = SW_SHOWNORMAL;
     if (!ShellExecuteExW(&sei)) {
-        r.error = win_error(GetLastError());
+        const DWORD err = GetLastError();
+        // No registered handler: let Windows show its own "How do you want to open this
+        // file?" chooser instead of failing silently (same as Explorer's double-click UX).
+        if (err == ERROR_NO_ASSOCIATION || err == SE_ERR_NOASSOC) {
+            SHELLEXECUTEINFOW retry{};
+            retry.cbSize = sizeof(retry);
+            retry.fMask = SEE_MASK_NOASYNC;
+            retry.lpVerb = L"openas";
+            retry.lpFile = path.c_str();
+            retry.nShow = SW_SHOWNORMAL;
+            if (!ShellExecuteExW(&retry)) {
+                retry.lpVerb = L"open";
+                ShellExecuteExW(&retry);
+            }
+            if (retry.hProcess) CloseHandle(retry.hProcess);
+            r.ok = true;
+            r.path = path;
+            return r;
+        }
+        r.error = win_error(err);
         return r;
     }
     r.ok = true;
@@ -2904,7 +3059,8 @@ void Win32Platform::show_in_explorer(const std::wstring& path)
     const std::wstring normalized = this_pc ? std::wstring() : core::normalize_path_lexical(path);
     const bool is_folder = this_pc || core::is_drive_root(normalized) || dir_exists(normalized);
     const std::wstring target_folder =
-        this_pc ? std::wstring(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") : normalized;
+        this_pc ? std::wstring(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
+                : (is_folder ? normalized : core::parent_path(normalized));
     const std::wstring select_file = is_folder ? std::wstring() : core::file_name(normalized);
     if (shell_explore_existing(target_folder, select_file))
         return;
@@ -3344,6 +3500,10 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         r.error = L"Blocked in DEV sandbox.";
         return r;
     }
+    const bool hooks_were_on =
+        reg_value_exists(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"HooksEnabled");
+    std::wstring pending_host_exe;
+    std::wstring pending_host_cmd;
     const std::wstring exe = exe_path();
     const std::wstring quoted = L"\"" + exe + L"\"";
     const std::wstring open_cmd = quoted + L" \"%1\"";
@@ -3461,6 +3621,50 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         RegDeleteTreeW(HKEY_CURRENT_USER, kIntegrationBackupKey);
         return good;
     };
+    auto hook_host_pids = [&]() {
+        std::vector<DWORD> pids;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE)
+            return pids;
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (_wcsnicmp(pe.szExeFile, L"LightExplorerHookHost", 21) == 0 &&
+                    _wcsicmp(pe.szExeFile + (wcslen(pe.szExeFile) >= 4 ? wcslen(pe.szExeFile) - 4 : 0),
+                             L".exe") == 0)
+                    pids.push_back(pe.th32ProcessID);
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+        return pids;
+    };
+    auto stop_hook_host = [&]() {
+        for (DWORD pid : hook_host_pids()) {
+            HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+            if (!p)
+                continue;
+            TerminateProcess(p, 0);
+            WaitForSingleObject(p, 2000);
+            CloseHandle(p);
+        }
+    };
+    auto start_hook_host = [&](const std::wstring& host_path, const std::wstring& cmd) {
+        if (!hook_host_pids().empty())
+            return true;
+        if (GetFileAttributesW(host_path.c_str()) == INVALID_FILE_ATTRIBUTES)
+            return false;
+        std::wstring mutable_cmd = cmd;
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(host_path.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE,
+                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+            return false;
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    };
     auto remove_ours_verb = [&](const wchar_t* verb_key) {
         const std::wstring path(verb_key);
         const std::wstring cmd = path + L"\\command";
@@ -3549,10 +3753,54 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         ok = ok && reg_set_string(HKEY_CURRENT_USER, kAppPathsExplorerKey, nullptr, quoted.c_str());
         if (!exe_dir.empty())
             ok = ok && reg_set_string(HKEY_CURRENT_USER, kAppPathsExplorerKey, L"Path", exe_dir.c_str());
+        // IFileDialog hook: intercepts CoCreateInstance for Open/Save dialogs in every app,
+        // replacing the compact Windows picker with LightExplorer in picker mode.
+        // Registered per-user (HKCU) — overrides the system HKLM registration.
+        if (!exe_dir.empty()) {
+            const std::wstring fdlg_dll =
+                newest_hook_file(exe_dir, L"LightExplorerFileHook*.dll", L"LightExplorerFileHook.dll");
+            // CLSID_FileOpenDialog = {DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}
+            const std::wstring open_clsid =
+                L"Software\\Classes\\CLSID\\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}";
+            // CLSID_FileSaveDialog = {C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}
+            const std::wstring save_clsid =
+                L"Software\\Classes\\CLSID\\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}";
+            for (const auto& ck : { open_clsid, save_clsid }) {
+                const std::wstring ip = ck + L"\\InprocServer32";
+                reg_set_string(HKEY_CURRENT_USER, ip.c_str(), nullptr, fdlg_dll.c_str());
+                reg_set_string(HKEY_CURRENT_USER, ip.c_str(), L"ThreadingModel", L"Apartment");
+            }
+            // User-level global hook (legacy comdlg32 + desktop context menu): registry flag
+            // read by the injected DLL, HKCU Run autostart, and the hidden hook host process.
+            ok = ok && reg_set_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"HooksEnabled", 1);
+            const std::wstring host_exe =
+                newest_hook_file(exe_dir, L"LightExplorerHookHost*.exe", L"LightExplorerHookHost.exe");
+            const std::wstring host_cmd = L"\"" + host_exe + L"\"";
+            if (GetFileAttributesW(host_exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                ok = ok && reg_set_string(HKEY_CURRENT_USER,
+                                          L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                                          L"LightExplorerHookHost", host_cmd.c_str());
+                stop_hook_host();
+                // Started after explorer restarts below so the warmed shell cache points at
+                // the fresh explorer instance and the first right-click is immediately fast.
+                pending_host_exe = host_exe;
+                pending_host_cmd = host_cmd;
+            }
+        }
     } else {
         ok = ok && backup_restore();
         remove_ours_verb(dir_def_verb.c_str());
         remove_ours_verb(drive_def_verb.c_str());
+        // Remove IFileDialog hooks
+        RegDeleteTreeW(HKEY_CURRENT_USER,
+            L"Software\\Classes\\CLSID\\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}");
+        RegDeleteTreeW(HKEY_CURRENT_USER,
+            L"Software\\Classes\\CLSID\\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}");
+        // Real OFF: disable the injected DLLs, remove autostart and stop the hidden host so
+        // Windows Explorer and comdlg32 behave as stock again.
+        delete_value(L"Software\\LightExplorer", L"HooksEnabled");
+        delete_value(L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"LightExplorerHookHost");
+        stop_hook_host();
     }
     cleanup_old_layout();
     if (ok && default_manager && !shell_default_manager())
@@ -3579,6 +3827,12 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         }
     }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    if (default_manager || hooks_were_on)
+        restart_explorer_shell();
+    if (!pending_host_exe.empty()) {
+        Sleep(250);
+        start_hook_host(pending_host_exe, pending_host_cmd);
+    }
     r.ok = true;
     return r;
 }
@@ -3634,6 +3888,8 @@ core::Settings Win32Platform::load_settings()
     core::Settings s = read_settings_disk();
     settings_baseline_ = s;
     settings_baseline_valid_ = true;
+    DIAG_INFO("settings", "load", L"path=\"%ls\" dev=%d theme=%d tabs=%zu view=%d",
+              settings_path().c_str(), dev_ ? 1 : 0, s.theme_mode, s.tabs.size(), s.view_mode);
     return s;
 }
 
@@ -3656,6 +3912,12 @@ void Win32Platform::save_settings(const core::Settings& settings)
         settings_baseline_ = out;
         settings_baseline_valid_ = true;
     }
+    if (ok)
+        DIAG_INFO("settings", "save", L"path=\"%ls\" dev=%d theme=%d tabs=%zu view=%d",
+                  settings_path().c_str(), dev_ ? 1 : 0, out.theme_mode, out.tabs.size(), out.view_mode);
+    else
+        DIAG_WARN("settings", "save_failed", L"path=\"%ls\" dev=%d dev_blocked=%d",
+                  settings_path().c_str(), dev_ ? 1 : 0, (dev_ && !paths_valid_) ? 1 : 0);
     if (mutex) {
         ReleaseMutex(mutex);
         CloseHandle(mutex);

@@ -83,8 +83,12 @@ public:
     core::OpResult delete_items(const std::vector<std::wstring>& paths, bool permanent) override;
     bool can_undo_delete() const override { return last_delete_undoable_; }
     core::OpResult undo_delete() override;
+    core::OpResult restore_recycle_items(const std::vector<std::wstring>& item_paths) override;
+    core::OpResult delete_recycle_items(const std::vector<std::wstring>& item_paths) override;
+    core::OpResult empty_recycle_bin() override;
     core::OpResult copy_items(const std::vector<std::wstring>& paths, const std::wstring& dest_dir,
                               bool move) override;
+    uint32_t drag_files_out(const std::vector<std::wstring>& paths, bool allow_move) override;
     void show_error_dialog(const std::wstring& title, const std::wstring& message) override;
 
     bool set_clipboard_files(const std::vector<std::wstring>& paths, bool cut) override;

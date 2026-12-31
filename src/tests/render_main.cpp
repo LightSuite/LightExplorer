@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -21,10 +22,13 @@
 #include <windows.h>
 #include <objbase.h>
 #include <wincodec.h>
+#include <psapi.h>
+#include <tlhelp32.h>
 
 #include "app_version.h"
 #include "core/model.h"
 #include "fake_platform.h"
+#include "tests/fake_terminal.h"
 #include "ui/explorer_app.h"
 #include "ui/gfx.h"
 #include "ui/metrics.h"
@@ -166,6 +170,44 @@ void boot(AppFixture& f, int w = 1200, int h = 760, int dpi = 96, int theme_mode
     f.app->set_dpi(dpi);
     f.app->set_size(w, h);
     f.app->initialize();
+}
+
+// Per-mode fake terminal backends (PowerShell + Terminal/cmd); the app owns the backends.
+struct FakeTerminalSet {
+    tests::FakeTerminalBackend* ps = nullptr;
+    tests::FakeTerminalBackend* cmd = nullptr;
+    tests::FakeTerminalBackend* ps_admin = nullptr;
+    tests::FakeTerminalBackend* cmd_admin = nullptr;
+    tests::FakeTerminalBackend* get(TerminalShell shell) const
+    {
+        return shell == TerminalShell::Cmd ? cmd : ps;
+    }
+    tests::FakeTerminalBackend* get_mode(TerminalMode mode) const
+    {
+        switch (mode) {
+        case TerminalMode::PowerShell: return ps;
+        case TerminalMode::Terminal: return cmd;
+        case TerminalMode::PowerShellAdmin: return ps_admin;
+        case TerminalMode::TerminalAdmin: return cmd_admin;
+        }
+        return nullptr;
+    }
+};
+
+std::shared_ptr<FakeTerminalSet> install_fake_terminals(ExplorerApp& app)
+{
+    auto set = std::make_shared<FakeTerminalSet>();
+    app.set_terminal_backend_factory([set](TerminalMode mode) {
+        auto backend = std::make_unique<tests::FakeTerminalBackend>();
+        switch (mode) {
+        case TerminalMode::PowerShell: set->ps = backend.get(); break;
+        case TerminalMode::Terminal: set->cmd = backend.get(); break;
+        case TerminalMode::PowerShellAdmin: set->ps_admin = backend.get(); break;
+        case TerminalMode::TerminalAdmin: set->cmd_admin = backend.get(); break;
+        }
+        return backend;
+    });
+    return set;
 }
 
 int cx(const RECT& r) { return static_cast<int>((r.left + r.right) / 2); }
@@ -370,7 +412,7 @@ bool is_known_screen(const std::wstring& screen)
         L"folder_options_general", L"folder_options_view", L"single_click_hover",
         L"tabs_overflow", L"large_generic", L"edit_menu", L"folder_size", L"pin_drag",
         L"folder_size_menu", L"content_mixed", L"thispc_usage", L"thispc_usage_hover",
-        L"thispc_usage_largest",
+        L"thispc_usage_largest", L"recyclebin", L"terminal", L"terminal_menu",
     };
     for (const wchar_t* name : kAll)
         if (screen == name)
@@ -411,6 +453,30 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
     if (screen == L"folder") {
         app.navigate(L"C:\\");
         return true;
+    }
+    if (screen == L"terminal" || screen == L"terminal_menu") {
+        auto fakes = install_fake_terminals(app);
+        auto* tb = fakes->ps;
+        app.navigate(home + L"\\Documents");
+        click_rect(app, app.layout().btn_terminal);
+        if (!app.terminal_visible() || tb->starts.empty())
+            return false;
+        tb->emit_and_tick(app,
+            "\x1b]0;Windows PowerShell\x1b\\"
+            "\x1b[32mWindows PowerShell\x1b[0m\r\n"
+            "Copyright (C) Microsoft Corporation. All rights reserved.\r\n\r\n"
+            "PS C:\\Users\\Alex\\Documents> dir\r\n\r\n"
+            "    Directory: C:\\Users\\Alex\\Documents\r\n\r\n"
+            "Mode   LastWriteTime        Length Name\r\n"
+            "----   -------------        ------ ----\r\n"
+            "-a---  12/29/2026 10:14 AM     645 Welcome.txt\r\n"
+            "\x1b[33m-a---  12/30/2026 09:02 AM    2048 Project Plan.md\x1b[0m\r\n"
+            "PS C:\\Users\\Alex\\Documents> ");
+        if (screen == L"terminal_menu") {
+            click_rect(app, app.layout().btn_terminal, false, false, true);
+            return !app.menus().empty() && app.menus()[0].kind == MenuKind::TerminalMenu;
+        }
+        return app.terminal_visible();
     }
     if (screen == L"view_menu") {
         app.navigate(L"C:\\");
@@ -985,6 +1051,13 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         }
         return false;
     }
+    if (screen == L"recyclebin") {
+        app.navigate(core::kRecycleBinPath);
+        menu_choose(app, app.layout().btn_view, { L"Details" });
+        click_item_by_name(app, L"Notes.txt");
+        return app.in_recycle_bin() && app.tab().view == core::ViewMode::Details &&
+               app.layout().detail_cols.size() == 6;
+    }
     return false;
 }
 
@@ -1109,6 +1182,64 @@ void flow_nav(FlowReport& r)
     const std::wstring home = L"C:\\Users\\Alex";
     r.check("thispc_start", core::is_this_pc(app.tab().path));
     r.check("thispc_drives", app.tab().entries.size() == 4 && app.visuals().size() == 4);
+
+    // Explorer `/select,<path>` launches the parent folder and selects/centers the requested item.
+    {
+        AppFixture reveal_fixture;
+        boot(reveal_fixture);
+        ExplorerApp& reveal_app = *reveal_fixture.app;
+        const std::wstring reveal_folder = home + L"\\RevealMany";
+        reveal_fixture.fake.put_dir(reveal_folder, 1);
+        for (int i = 0; i < 1000; ++i)
+            reveal_fixture.fake.put_file(reveal_folder + L"\\item" + std::to_wstring(i) + L".txt",
+                                         64 + i, 100 + i);
+        const std::wstring reveal_file = reveal_folder + L"\\item700.txt";
+        reveal_app.set_size(900, 500);
+        reveal_app.navigate(reveal_folder, reveal_file);
+        const int reveal_idx = find_arr_index_by_path(reveal_app, reveal_file);
+        const bool reveal_selected =
+            reveal_idx >= 0 && static_cast<size_t>(reveal_idx) < reveal_app.tab().selected.size() &&
+            reveal_app.tab().selected[static_cast<size_t>(reveal_idx)] != 0;
+        int reveal_center_delta = 100000;
+        for (const Visual& v : reveal_app.visuals()) {
+            if (!v.header && v.item == reveal_idx) {
+                const int item_center = static_cast<int>(
+                    reveal_app.layout().content_viewport.top + (v.rect.top + v.rect.bottom) / 2 -
+                    reveal_app.tab().scroll_y);
+                const int viewport_center = static_cast<int>(
+                    (reveal_app.layout().content_viewport.top + reveal_app.layout().content_viewport.bottom) / 2);
+                reveal_center_delta = std::abs(item_center - viewport_center);
+                break;
+            }
+        }
+        r.check("navigate_parent_selects_reveal_target",
+                reveal_app.tab().path == reveal_folder && reveal_selected &&
+                    reveal_app.tab().scroll_y > 0 && reveal_center_delta <= 2);
+    }
+
+    // Burst reveals while the folder is still loading: the latest request always wins.
+    {
+        AppFixture reveal_fixture;
+        boot(reveal_fixture);
+        ExplorerApp& reveal_app = *reveal_fixture.app;
+        const std::wstring burst_folder = home + L"\\RevealBurst";
+        reveal_fixture.fake.put_dir(burst_folder, 1);
+        const std::wstring a_file = burst_folder + L"\\a.txt";
+        const std::wstring b_file = burst_folder + L"\\b.txt";
+        reveal_fixture.fake.put_file(a_file, 10, 1);
+        reveal_fixture.fake.put_file(b_file, 20, 2);
+        reveal_fixture.fake.defer_enums = true;
+        reveal_app.set_size(900, 500);
+        reveal_app.navigate(burst_folder);
+        reveal_app.reveal_items(burst_folder, { a_file }, true);
+        reveal_app.reveal_items(burst_folder, { b_file }, true);
+        reveal_fixture.fake.finish_pending_enum(0);
+        const int b_idx = find_arr_index_by_path(reveal_app, b_file);
+        r.check("burst_reveal_latest_wins",
+                reveal_app.tab().path == burst_folder && b_idx >= 0 &&
+                    reveal_app.tab().selected[static_cast<size_t>(b_idx)] != 0 &&
+                    core::selected_count(reveal_app.tab().selected) == 1);
+    }
 
     // Double-click the C: drive card -> navigate into the drive root.
     const int drive_idx = find_arr_index_by_path(app, L"C:\\");
@@ -1395,6 +1526,159 @@ void flow_nav(FlowReport& r)
         app.shutdown();
         r.check("nav_divider_persists", f.fake.have_settings && f.fake.settings.nav_pane_width == 255);
     }
+
+    // Breadcrumb chevron dropdowns (sibling folders / trailing subfolders), navigation pane
+    // keyboard focus (F6/Tab, arrows, expand/collapse, Enter, type-ahead) and the Details
+    // checkbox staying anchored to the Name column after a header reorder.
+    {
+        AppFixture f2;
+        boot(f2);
+        ExplorerApp& a = *f2.app;
+        const std::wstring h2 = L"C:\\Users\\Alex";
+        auto menu_has = [](const Menu& m, const wchar_t* label) {
+            for (const auto& it : m.items)
+                if (it.kind == MenuItem::Kind::Item && it.label == label)
+                    return true;
+            return false;
+        };
+        a.navigate(h2 + L"\\Projects");
+        const bool crumb_shape = a.layout().crumbs.size() == 4 && a.layout().crumbs[3].label == L"Projects" &&
+                                 a.layout().crumbs[3].has_chevron &&
+                                 a.layout().crumbs[3].chevron.right == a.layout().crumbs[3].rect.left;
+        const RECT chev = a.layout().crumbs.size() == 4 ? a.layout().crumbs[3].chevron : RECT{};
+        const Hit ch = a.hit_test(cx(chev), cy(chev));
+        r.check("crumb_chevron_layout_hit", crumb_shape && ch.kind == Hit::Kind::CrumbChevron && ch.index == 3 &&
+                                                a.hit_test(cx(a.layout().crumbs[3].rect), cy(a.layout().crumbs[3].rect)).kind ==
+                                                    Hit::Kind::Crumb);
+        click_rect(a, chev);
+        bool current_checked = false;
+        if (a.menus().size() == 1 && a.menus()[0].kind == MenuKind::CrumbDrop) {
+            for (const auto& it : a.menus()[0].items)
+                if (it.label == L"Projects")
+                    current_checked = it.checked;
+        }
+        r.check("crumb_chevron_siblings_menu",
+                a.menus().size() == 1 && a.menus()[0].kind == MenuKind::CrumbDrop &&
+                    menu_has(a.menus()[0], L"Documents") && menu_has(a.menus()[0], L"Desktop") &&
+                    menu_has(a.menus()[0], L"Pictures") && menu_has(a.menus()[0], L"Videos") && current_checked);
+        bool crumb_nav = false;
+        if (a.menus().size() == 1) {
+            for (const auto& it : a.menus()[0].items) {
+                if (it.label == L"Documents") {
+                    click(a, cx(it.rect), cy(it.rect));
+                    crumb_nav = a.tab().path == h2 + L"\\Documents" && a.menus().empty();
+                    break;
+                }
+            }
+        }
+        r.check("crumb_chevron_navigates", crumb_nav);
+        a.navigate(h2);
+        const RECT trail = a.layout().crumb_trailing_chevron;
+        const Hit th = trail.right > trail.left ? a.hit_test(cx(trail), cy(trail)) : Hit{};
+        r.check("crumb_trailing_hit", th.kind == Hit::Kind::CrumbChevron &&
+                                          th.index == static_cast<int>(a.layout().crumbs.size()));
+        click_rect(a, trail);
+        r.check("crumb_trailing_subfolders_menu",
+                a.menus().size() == 1 && a.menus()[0].kind == MenuKind::CrumbDrop &&
+                    menu_has(a.menus()[0], L"Projects") && menu_has(a.menus()[0], L"Desktop"));
+        a.key_down(VK_ESCAPE, false, false, false);
+        r.check("crumb_drop_escape_closes", a.menus().empty());
+        a.navigate(core::kThisPcPath);
+        const bool virtual_no_trail = a.layout().crumb_trailing_chevron.right <=
+                                      a.layout().crumb_trailing_chevron.left;
+        r.check("crumb_virtual_no_trailing", virtual_no_trail);
+
+        // F6 / Tab region traversal and navigation pane keyboard focus.
+        a.navigate(h2 + L"\\Documents");
+        int docs_row = -1, proj_row = -1;
+        for (size_t i = 0; i < a.layout().nav_rows.size(); ++i) {
+            if (a.layout().nav_rows[i].kind == NavRow::Kind::Quick && a.layout().nav_rows[i].label == L"Documents")
+                docs_row = static_cast<int>(i);
+            if (a.layout().nav_rows[i].kind == NavRow::Kind::Quick && a.layout().nav_rows[i].label == L"Projects")
+                proj_row = static_cast<int>(i);
+        }
+        a.key_down(VK_F6, false, false, false);
+        const bool f6_enters_nav = docs_row >= 0 && a.nav_keyboard_focus() == docs_row;
+        a.key_down(VK_UP, false, false, false);
+        const std::wstring up_label = a.nav_keyboard_focus() >= 0 &&
+                                              a.nav_keyboard_focus() < static_cast<int>(a.layout().nav_rows.size())
+                                          ? a.layout().nav_rows[static_cast<size_t>(a.nav_keyboard_focus())].label
+                                          : std::wstring();
+        a.key_down(VK_DOWN, false, false, false);
+        const bool down_back = a.nav_keyboard_focus() == docs_row;
+        r.check("nav_keyboard_f6_arrows", f6_enters_nav && up_label == L"Downloads" && down_back);
+        // Walk to This PC, expand with Right (drives appear), collapse with Left.
+        int guard = 0;
+        while (guard++ < 24 && a.nav_keyboard_focus() >= 0 &&
+               a.nav_keyboard_focus() < static_cast<int>(a.layout().nav_rows.size()) &&
+               a.layout().nav_rows[static_cast<size_t>(a.nav_keyboard_focus())].kind != NavRow::Kind::ThisPc)
+            a.key_down(VK_DOWN, false, false, false);
+        const bool at_thispc = a.nav_keyboard_focus() >= 0 &&
+                               a.nav_keyboard_focus() < static_cast<int>(a.layout().nav_rows.size()) &&
+                               a.layout().nav_rows[static_cast<size_t>(a.nav_keyboard_focus())].kind ==
+                                   NavRow::Kind::ThisPc;
+        a.key_down(VK_RIGHT, false, false, false);
+        bool has_drive = false;
+        for (const auto& row : a.layout().nav_rows)
+            if (row.kind == NavRow::Kind::Drive)
+                has_drive = true;
+        a.key_down(VK_LEFT, false, false, false);
+        bool still_drive = false;
+        for (const auto& row : a.layout().nav_rows)
+            if (row.kind == NavRow::Kind::Drive)
+                still_drive = true;
+        r.check("nav_keyboard_expand_collapse", at_thispc && has_drive && !still_drive);
+        // Move to Recycle Bin and open it with Enter; Tab hands keyboard focus back to the list.
+        guard = 0;
+        while (guard++ < 12 && a.nav_keyboard_focus() >= 0 &&
+               a.nav_keyboard_focus() < static_cast<int>(a.layout().nav_rows.size()) &&
+               a.layout().nav_rows[static_cast<size_t>(a.nav_keyboard_focus())].kind != NavRow::Kind::Recycle)
+            a.key_down(VK_DOWN, false, false, false);
+        a.key_down(VK_RETURN, false, false, false);
+        const bool recycle_opened = core::is_recycle_bin_path(a.tab().path);
+        a.key_down(VK_TAB, false, false, false);
+        const bool tab_back_to_list = a.nav_keyboard_focus() == -1;
+        r.check("nav_keyboard_enter_and_tab", recycle_opened && tab_back_to_list);
+        (void)proj_row;
+
+        // Details checkboxes ride with the Name column when headers are reordered.
+        AppFixture f3;
+        boot(f3);
+        ExplorerApp& c = *f3.app;
+        c.navigate(h2 + L"\\Documents");
+        menu_choose(c, c.layout().btn_view, { L"Details" });
+        menu_choose(c, c.layout().btn_view, { L"Show", L"Item check boxes" });
+        const bool initial_anchor =
+            c.layout().detail_cols.size() >= 2 && c.layout().detail_cols[0].id == core::ColumnId::Name &&
+            c.layout().details_select_all.left == c.layout().detail_cols[0].rect.left + 2;
+        const RECT dm = c.layout().detail_cols.size() >= 2 ? c.layout().detail_cols[1].rect : RECT{};
+        c.mouse_move(cx(dm), cy(dm));
+        c.mouse_down(cx(dm), cy(dm), false, false, false, false);
+        c.mouse_move(static_cast<int>(c.layout().detail_cols[0].rect.left) + 6, cy(dm));
+        c.mouse_up(static_cast<int>(c.layout().detail_cols[0].rect.left) + 6, cy(dm));
+        int name_col_index = -1;
+        for (size_t i = 0; i < c.layout().detail_cols.size(); ++i)
+            if (c.layout().detail_cols[i].id == core::ColumnId::Name)
+                name_col_index = static_cast<int>(i);
+        const RECT name_col = name_col_index >= 0 ? c.layout().detail_cols[static_cast<size_t>(name_col_index)].rect : RECT{};
+        const bool reordered = name_col_index > 0;
+        const bool header_anchor = reordered && c.layout().details_select_all.left == name_col.left + 2;
+        // Toggle row 0 off through the checkbox at the Name column (a row click elsewhere would keep it selected).
+        int rx = 0, ry = 0;
+        const bool centered = item_center(c, 0, rx, ry);
+        bool checkbox_toggle = false, old_spot_selects = false;
+        if (centered && reordered) {
+            click_item(c, 0);
+            const bool selected_one = core::selected_count(c.tab().selected) == 1;
+            const RECT vp = c.layout().content_viewport;
+            click(c, static_cast<int>(name_col.left) + 2 + 7, ry);
+            checkbox_toggle = selected_one && core::selected_count(c.tab().selected) == 0;
+            click(c, static_cast<int>(vp.left) + 9, ry);  // old far-left spot is now a plain row click
+            old_spot_selects = core::selected_count(c.tab().selected) == 1;
+        }
+        r.check("details_checkbox_follows_name_column",
+                initial_anchor && reordered && header_anchor && checkbox_toggle && old_spot_selects);
+    }
 }
 
 void flow_menus(FlowReport& r)
@@ -1503,7 +1787,7 @@ void flow_menus(FlowReport& r)
         app.mouse_move(cx(sr), cy(sr));
     }
     r.check("show_submenu_hover_delay", app.menus().size() == 1 && app.menu_animating());
-    clock_ms += 95;
+    clock_ms += 220;
     app.animation_tick();
     r.check("show_submenu_hover", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::ShowSub);
     r.check("submenu_animates_from_parent", app.menus().size() == 2 && app.menus()[1].animating &&
@@ -2108,8 +2392,8 @@ void flow_selection(FlowReport& r)
         f.fake.shell_context_menu_enabled = false;
     }
 
-    // Hold-click drag inside the content window draws a marquee multi-selection (classic);
-    // it must not jump straight into drag-to-pin while the pointer stays in the content pane.
+    // Press-and-hold drag starting on an item always arms a file drag (Explorer standard),
+    // never a marquee; only a press starting on empty content whitespace marquees.
     {
         app.set_size(900, 520);
         app.navigate(L"C:\\");
@@ -2133,13 +2417,18 @@ void flow_selection(FlowReport& r)
         }
         app.mouse_move(x0, y0);
         app.mouse_down(x0, y0, false, false, false, false);
+        const bool press_selected = core::selected_count(app.tab().selected) == 1 &&
+                                    app.tab().selected[0] != 0;
         app.mouse_move(x1, y1);
-        const bool marquee_on = app.marquee_active() && !app.item_drag_active() &&
-                                core::selected_count(app.tab().selected) >= 2;
-        app.mouse_up(x1, y1);
-        r.check("hold_drag_marquees_not_pin",
-                centers && marquee_on && !app.marquee_active() && !app.item_drag_active() &&
-                    core::selected_count(app.tab().selected) >= 2);
+        const bool drag_on = app.item_drag_active() && !app.marquee_active() &&
+                             !app.item_drag_over_sidebar() && press_selected &&
+                             core::selected_count(app.tab().selected) == 1 &&
+                             app.tab().selected[0] != 0;
+        app.mouse_up(x0, y0);
+        r.check("hold_drag_on_item_drags_not_marquee",
+                centers && drag_on && !app.marquee_active() && !app.item_drag_active() &&
+                    core::selected_count(app.tab().selected) == 1 &&
+                    app.tab().selected[0] != 0);
     }
 
     // Item checkboxes: 14x14 paint/hit rect shared; header select-all toggles all/clear.
@@ -2191,6 +2480,194 @@ void flow_selection(FlowReport& r)
         const bool all = total > 1 && core::selected_count(dt.selected) == total;
         click(app, (selall.left + selall.right) / 2, (selall.top + selall.bottom) / 2);
         r.check("header_select_all_toggles", all && core::selected_count(dt.selected) == 0);
+    }
+
+    // Details view Explorer standard: press on a selected row keeps the multi-selection until
+    // threshold/release, press+drag starts item drag (never marquee), blank row area right of
+    // the columns selects/drags the row, whitespace below rows starts marquee (left/right).
+    {
+        AppFixture df;
+        boot(df);
+        ExplorerApp& d = *df.app;
+        tests::FakePlatform& dfake = df.fake;
+        const std::wstring docs = L"C:\\Users\\Alex\\Documents";
+        d.navigate(docs);
+        menu_choose(d, d.layout().btn_view, { L"Details" });
+        const int ai = find_arr_index(d, L"Welcome.txt");
+        const int bi = find_arr_index(d, L"Notes.txt");
+        int ax = 0, ay = 0, bx = 0, by = 0;
+        const bool centers = d.tab().view == core::ViewMode::Details && ai >= 0 && bi >= 0 &&
+                             item_center(d, ai, ax, ay) && item_center(d, bi, bx, by);
+        // Select A, Ctrl+click B -> multi-selection of 2.
+        d.mouse_move(ax, ay);
+        d.mouse_down(ax, ay, false, false, false, false);
+        d.mouse_up(ax, ay);
+        click_item_by_name(d, L"Notes.txt", true, false);
+        const bool multi = core::selected_count(d.tab().selected) == 2;
+        // Press on selected B: no collapse before threshold; <4px release collapses to B only.
+        d.mouse_move(bx, by);
+        d.mouse_down(bx, by, false, false, false, false);
+        const bool press_keeps = core::selected_count(d.tab().selected) == 2 &&
+                                 !d.marquee_active() && !d.item_drag_active() &&
+                                 d.item_drag_pending();
+        d.mouse_move(bx + 2, by + 1);
+        const bool below_threshold = core::selected_count(d.tab().selected) == 2 &&
+                                     !d.marquee_active() && !d.item_drag_active() &&
+                                     d.item_drag_pending();
+        d.mouse_up(bx + 2, by + 1);
+        const bool collapsed = core::selected_count(d.tab().selected) == 1 &&
+                               d.tab().selected[static_cast<size_t>(bi)] != 0 &&
+                               !d.marquee_active() && !d.item_drag_active() && !d.item_drag_pending();
+        r.check("details_press_threshold_keeps_multiselect",
+                centers && multi && press_keeps && below_threshold && collapsed);
+
+        // Multi-selection (B selected, Ctrl+click A): threshold drag inside content arms item
+        // drag for both selected rows (no marquee/collapse), drag-out starts OLE with both.
+        click_item_by_name(d, L"Welcome.txt", true, false);
+        const bool multi2 = core::selected_count(d.tab().selected) == 2;
+        d.mouse_move(bx, by);
+        d.mouse_down(bx, by, false, false, false, false);
+        d.mouse_move(bx + 40, by + 2);
+        const bool drag_armed = d.item_drag_active() && !d.marquee_active() &&
+                                core::selected_count(d.tab().selected) == 2 &&
+                                dfake.drag_out_calls == 0;
+        d.mouse_move(-12, by + 2);
+        const bool drag_out = dfake.drag_out_calls == 1 && dfake.drag_out_paths.size() == 2;
+        d.mouse_up(-12, by + 2);
+        r.check("details_multiselect_drag_and_drag_out",
+                multi2 && drag_armed && drag_out && !d.item_drag_active() &&
+                    core::selected_count(d.tab().selected) == 2);
+
+        // Multi-selection drag to sidebar pins both selected rows (no duplicates).
+        d.mouse_move(bx, by);
+        d.mouse_down(bx, by, false, false, false, false);
+        d.mouse_move(bx + 40, by + 2);
+        const RECT navr = d.layout().nav_pane;
+        d.mouse_move(cx(navr), cy(navr));
+        const bool pin_armed = d.item_drag_active() && d.item_drag_over_sidebar() &&
+                               core::selected_count(d.tab().selected) == 2 && !d.marquee_active();
+        d.mouse_up(cx(navr), cy(navr));
+        auto pin_count = [&](const std::wstring& p) {
+            size_t n = 0;
+            for (const auto& q : d.pinned_folders())
+                if (core::iequals(q, p))
+                    ++n;
+            return n;
+        };
+        r.check("details_multiselect_drag_pins_all",
+                pin_armed && pin_count(docs + L"\\Welcome.txt") == 1 &&
+                    pin_count(docs + L"\\Notes.txt") == 1);
+
+        // Blank area to the right of the columns within a Details row is still the row:
+        // click selects it and press+drag drags it (never marquee).
+        const RECT dvp = d.layout().content_viewport;
+        const Visual* av = nullptr;
+        for (const auto& vv : d.visuals()) {
+            if (!vv.header && vv.item == ai) {
+                av = &vv;
+                break;
+            }
+        }
+        const int blank_x = static_cast<int>(dvp.right) - 30;
+        const int row_y = av ? static_cast<int>(dvp.top + (av->rect.top + av->rect.bottom) / 2) -
+                                   d.tab().scroll_y
+                             : 0;
+        const Hit hb = d.hit_test(blank_x, row_y);
+        click_item_by_name(d, L"Budget.xlsx");
+        d.mouse_move(blank_x, row_y);
+        d.mouse_down(blank_x, row_y, false, false, false, false);
+        const bool row_sel = core::selected_count(d.tab().selected) == 1 && d.tab().selected[ai] != 0 &&
+                             d.item_drag_pending() && !d.marquee_active();
+        d.mouse_move(blank_x - 10, row_y);
+        const bool row_drag = d.item_drag_active() && !d.marquee_active();
+        d.mouse_up(blank_x, row_y);
+        r.check("details_blank_row_selects_drags_not_marquee",
+                av && hb.kind == Hit::Kind::Item && hb.index == ai && row_sel && row_drag &&
+                    !d.item_drag_active() && !d.marquee_active());
+
+        // Marquee only on true whitespace below the last row; updates live, keeps on release;
+        // right-hold marquee opens the context menu on release; Esc cancels and restores.
+        int lowest = static_cast<int>(dvp.top);
+        for (const auto& vv : d.visuals())
+            if (!vv.header)
+                lowest = std::max(lowest, static_cast<int>(dvp.top + vv.rect.bottom) - d.tab().scroll_y);
+        const int white_x = (dvp.left + dvp.right) / 2;
+        const int white_y = std::min(static_cast<int>(dvp.bottom) - 10, lowest + 24);
+        const bool has_white = white_y > lowest + 8 && white_y < dvp.bottom - 4;
+        const Hit hw = d.hit_test(white_x, white_y);
+        d.mouse_move(white_x, white_y);
+        d.mouse_down(white_x, white_y, false, false, false, false);
+        const bool marquee_on = d.marquee_active() && !d.item_drag_pending() &&
+                                !d.item_drag_active() && hw.kind == Hit::Kind::None;
+        d.mouse_move(static_cast<int>(dvp.left) + 20, static_cast<int>(dvp.top) + 60);
+        const bool live_sel = d.marquee_active() && core::selected_count(d.tab().selected) >= 1;
+        d.mouse_up(static_cast<int>(dvp.left) + 20, static_cast<int>(dvp.top) + 60);
+        const bool kept = !d.marquee_active() && core::selected_count(d.tab().selected) >= 1 &&
+                          !d.item_drag_active();
+        r.check("details_whitespace_marquee_selects_live_keeps",
+                has_white && marquee_on && live_sel && kept);
+
+        const size_t sel_before_right = core::selected_count(d.tab().selected);
+        d.mouse_move(white_x, white_y);
+        d.mouse_down(white_x, white_y, true, false, false, false);
+        const bool right_marquee = d.marquee_active() && d.marquee_from_right();
+        d.mouse_move(static_cast<int>(dvp.left) + 20, static_cast<int>(dvp.top) + 60);
+        d.mouse_up(static_cast<int>(dvp.left) + 20, static_cast<int>(dvp.top) + 60, true);
+        const bool right_menu = d.menus().size() == 1;
+        d.key_down(VK_ESCAPE, false, false, false);
+        // Esc cancels a left marquee and restores the pre-marquee selection.
+        const size_t sel_before_esc = core::selected_count(d.tab().selected);
+        d.mouse_move(white_x, white_y);
+        d.mouse_down(white_x, white_y, false, false, false, false);
+        d.mouse_move(static_cast<int>(dvp.left) + 20, static_cast<int>(dvp.top) + 60);
+        const bool esc_armed = d.marquee_active();
+        d.key_down(VK_ESCAPE, false, false, false);
+        const bool esc_cancelled = !d.marquee_active() && !d.marquee_from_right() &&
+                                   core::selected_count(d.tab().selected) == sel_before_esc;
+        d.mouse_up(white_x, white_y);
+        r.check("details_whitespace_right_marquee_and_esc",
+                right_marquee && right_menu && esc_armed && esc_cancelled &&
+                    sel_before_right >= 1);
+
+        // Same item press/threshold drag standard in every view mode (Extra large .. Content)
+        // plus compact Details: multi-selection kept on press, drag armed, never a marquee.
+        bool all_views_ok = true;
+        auto drag_standard_in_view = [&]() {
+            d.navigate(docs);
+            d.tab().scroll_y = 0;
+            d.relayout();
+            int vx = 0, vy = 0;
+            const int vi = find_arr_index(d, L"Notes.txt");
+            const RECT cv = d.layout().content_viewport;
+            if (vi < 0 || !item_center(d, vi, vx, vy) || vy <= cv.top + 4 || vy >= cv.bottom - 4) {
+                all_views_ok = false;
+                return;
+            }
+            click_item_by_name(d, L"Welcome.txt");
+            click_item_by_name(d, L"Notes.txt", true, false);
+            const bool m2 = core::selected_count(d.tab().selected) == 2;
+            d.mouse_move(vx, vy);
+            d.mouse_down(vx, vy, false, false, false, false);
+            const bool keep_press = core::selected_count(d.tab().selected) == 2;
+            const int tx = std::min<int>(static_cast<int>(cv.right) - 6, vx + 12);
+            d.mouse_move(tx, vy + 1);
+            const bool armed = d.item_drag_active() && !d.marquee_active() &&
+                               core::selected_count(d.tab().selected) == 2;
+            d.mouse_up(tx, vy);
+            const bool ended = !d.item_drag_active() && !d.marquee_active() &&
+                               core::selected_count(d.tab().selected) == 2;
+            all_views_ok = all_views_ok && m2 && keep_press && armed && ended;
+        };
+        for (int i = 0; i < 8; ++i) {
+            d.key_down(static_cast<int>('1') + i, true, true, false);
+            drag_standard_in_view();
+        }
+        d.key_down('6', true, true, false);
+        menu_choose(d, d.layout().btn_view, { L"Show", L"Compact view" });
+        d.relayout();
+        drag_standard_in_view();
+        r.check("all_views_item_drag_arms_not_marquee", all_views_ok);
+        d.shutdown();
     }
     app.shutdown();
 }
@@ -2295,9 +2772,10 @@ void flow_marquee(FlowReport& r)
     app.mouse_down(ex, ey, true, false, false, false);
     app.mouse_move(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6);
     app.key_down(VK_ESCAPE, false, false, false);
-    r.check("right_drag_esc_cancels", !app.marquee_active() && core::selected_count(t.selected) == 0);
+    // Esc restores the pre-marquee selection (the earlier marquee result), never a menu.
+    r.check("right_drag_esc_cancels", !app.marquee_active() && core::selected_count(t.selected) == expected);
     app.mouse_up(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6, true);
-    r.check("right_drag_esc_no_menu", app.menus().empty() && core::selected_count(t.selected) == 0);
+    r.check("right_drag_esc_no_menu", app.menus().empty() && core::selected_count(t.selected) == expected);
 
     // Plain right-click (no movement) opens the background menu and clears selection.
     app.mouse_down(ex, ey, true, false, false, false);
@@ -2322,15 +2800,19 @@ void flow_marquee(FlowReport& r)
     app.mouse_down(ex, ey, false, false, false, false);
     app.mouse_up(ex, ey);
 
-    // Right-press on an item keeps existing behavior: no marquee, item menu immediately.
+    // Right-press on an item arms a right-drag gesture (no marquee, no immediate menu); a
+    // release without crossing the drag threshold opens the item context menu.
     int rx = 0, ry = 0;
     r.check("item_center_right_ok", item_center(app, 2, rx, ry));
     app.mouse_down(rx, ry, true, false, false, false);
-    r.check("right_item_press_no_marquee",
-            !app.marquee_active() && app.menus().size() == 1 &&
-                menu_item_by_label(app.menus()[0], L"Open") != nullptr &&
-                menu_item_by_label(app.menus()[0], L"View") == nullptr);
+    const bool right_armed = !app.marquee_active() && app.menus().empty() &&
+                             app.item_drag_pending() && app.item_drag_right() &&
+                             core::selected_count(t.selected) == 1 && t.selected[2] != 0;
     app.mouse_up(rx, ry, true);
+    const bool right_menu = app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context &&
+                            menu_item_by_label(app.menus()[0], L"Open") != nullptr &&
+                            menu_item_by_label(app.menus()[0], L"View") == nullptr;
+    r.check("right_item_press_arms_drag_menu_on_release", right_armed && right_menu);
     r.check("right_item_stays_item_menu", app.menus().size() == 1 &&
                                               menu_item_by_label(app.menus()[0], L"Open") != nullptr);
     {
@@ -2345,14 +2827,14 @@ void flow_marquee(FlowReport& r)
     }
     app.key_down(VK_ESCAPE, false, false, false);
 
-    // Dragging from an item must never start a marquee.
+    // Dragging from an item arms a file drag, never a marquee selection.
     int ix = 0, iy = 0;
     r.check("item_center_ok", item_center(app, 2, ix, iy));
     app.mouse_down(ix, iy, false, false, false, false);
     r.check("no_marquee_on_item", !app.marquee_active() && core::selected_count(t.selected) == 1 &&
                                       t.selected[2] != 0);
     app.mouse_move(ix - 60, iy - 60);
-    r.check("item_drag_no_marquee", !app.marquee_active());
+    r.check("item_drag_arms_not_marquee", app.item_drag_active() && !app.marquee_active());
     app.mouse_up(ix - 60, iy - 60);
     r.check("item_drag_selection_kept", core::selected_count(t.selected) == 1 && t.selected[2] != 0);
 
@@ -2399,6 +2881,46 @@ void flow_marquee(FlowReport& r)
         app.key_down(VK_ESCAPE, false, false, false);
         if (std::string(vc.name) == "view_content")
             app.navigate(L"C:\\");
+    }
+
+    // Marquee edge auto-scroll: holding a marquee at/below the top edge scrolls the view and
+    // live-selects newly revealed rows; the host animation timer ticks while at the edge and
+    // stops once the marquee ends.
+    {
+        AppFixture f2;
+        boot(f2);
+        for (int i = 0; i < 43; ++i)
+            f2.fake.put_file(L"C:\\Temp\\auto" + std::to_wstring(i) + L".txt", 10 + i, 134116992000000000ull);
+        ExplorerApp& a = *f2.app;
+        a.navigate(L"C:\\Temp");
+        menu_choose(a, a.layout().btn_view, { L"Large icons" });
+        for (int i = 0; i < 40; ++i)
+            a.mouse_wheel(-120, false);  // scroll to the bottom; the last grid row is partial
+        const RECT vp = a.layout().content_viewport;
+        int ex = -1, ey = -1;
+        for (int yy = static_cast<int>(vp.bottom) - 6; yy > static_cast<int>(vp.top) + 40 && ex < 0; yy -= 6)
+            for (int xx = static_cast<int>(vp.right) - 8; xx > static_cast<int>(vp.left) + 10; xx -= 16)
+                if (a.hit_test(xx, yy).kind == Hit::Kind::None) {
+                    ex = xx;
+                    ey = yy;
+                    break;
+                }
+        const int scroll_bottom = a.tab().scroll_y;
+        const size_t sel_before = core::selected_count(a.tab().selected);
+        const bool start_ok = ex >= 0 && ey >= 0 && scroll_bottom > 0 && !a.menu_animating();
+        bool ticking = false, moved = false, selected_more = false, stopped = false;
+        if (start_ok) {
+            a.mouse_down(ex, ey, false, false, false, false);
+            a.mouse_move(ex - 60, static_cast<int>(vp.top) + 2);  // held above the viewport edge
+            ticking = a.marquee_active() && a.menu_animating();
+            for (int i = 0; i < 6; ++i)
+                a.animation_tick();
+            moved = a.tab().scroll_y < scroll_bottom && a.marquee_active();
+            selected_more = core::selected_count(a.tab().selected) > sel_before;
+            a.mouse_up(ex - 60, static_cast<int>(vp.top) + 2);
+            stopped = !a.marquee_active() && !a.menu_animating();
+        }
+        r.check("marquee_edge_autoscroll", start_ok && ticking && moved && selected_more && stopped);
     }
     app.shutdown();
 }
@@ -4911,6 +5433,20 @@ void flow_folder_options(FlowReport& r)
     r.check("single_click_ctrl_extend", core::selected_count(app.tab().selected) == 2 &&
               app.tab().selected[static_cast<size_t>(notes_i)] != 0 &&
               !has_op(fake, L"open:" + docs + L"\\Notes.txt"));
+    // Single-click mode: pressing a selected item must not open it before release, so a drag
+    // out of the window still starts a file drag with the whole selection instead of opening.
+    {
+        const int before_drag = fake.drag_out_calls;
+        app.mouse_down(ix, iy, false, false, false, false);
+        const bool no_open_on_press = !has_op(fake, L"open:" + docs + L"\\Notes.txt");
+        app.mouse_move(-12, iy);
+        const bool drag_started = fake.drag_out_calls == before_drag + 1 &&
+                                  fake.drag_out_paths.size() == 2 &&
+                                  core::selected_count(app.tab().selected) == 2 &&
+                                  !has_op(fake, L"open:" + docs + L"\\Notes.txt");
+        app.mouse_up(-12, iy);
+        r.check("single_click_drag_starts_without_open", no_open_on_press && drag_started);
+    }
     // Open each folder in its own window: a folder click requests a fresh window; the current
     // window stays on its folder. Enter on a selected folder does the same.
     app.navigate(home);
@@ -5958,9 +6494,11 @@ void flow_picker(FlowReport& r)
     r.check("picker_fields_layout", L0.picker_organize.right > L0.picker_organize.left &&
                                         L0.picker_new_folder.right > L0.picker_new_folder.left &&
                                         L0.picker_view.right > L0.picker_view.left &&
-                                        L0.picker_help.right > L0.picker_help.left &&
+                                        L0.picker_help.right == L0.picker_help.left &&
                                         L0.picker_field.right > L0.picker_field.left && L0.picker_filter.right == L0.picker_filter.left);
-    r.check("picker_folder_field_full_width", L0.picker_field.right == 840 - 16 &&
+    r.check("picker_folder_field_full_width", L0.picker_field.bottom == L0.picker_cancel.bottom &&
+                                                   L0.picker_field.top == L0.picker_cancel.top &&
+                                                   L0.picker_cancel.left - L0.picker_field.right >= 8 &&
                                                    L0.picker_field.left > L0.picker_label.left);
     r.check("picker_no_explorer_chrome", L0.tab_rects.empty() && L0.new_tab.right == L0.new_tab.left &&
                                              L0.btn_preview.right == L0.btn_preview.left &&
@@ -5969,8 +6507,9 @@ void flow_picker(FlowReport& r)
                                              L0.status_details_toggle.right == L0.status_details_toggle.left);
     r.check("picker_folder_buttons", L0.picker_select.right > L0.picker_select.left &&
                                          L0.picker_cancel.right > L0.picker_cancel.left &&
-                                         L0.picker_cancel.right < 840 &&
-                                         L0.picker_select.right <= L0.picker_cancel.left);
+                                         L0.picker_select.right == 840 - 16 &&
+                                         L0.picker_cancel.right <= L0.picker_select.left &&
+                                         L0.picker_select.top == L0.picker_cancel.top);
     bool nav_labels = L0.nav_rows.size() >= 11;
     auto has_nav = [&](const wchar_t* label) {
         for (const auto& row : L0.nav_rows)
@@ -5994,7 +6533,6 @@ void flow_picker(FlowReport& r)
             kind_at(L0.picker_organize) == Hit::Kind::PickerOrganize &&
                 kind_at(L0.picker_new_folder) == Hit::Kind::PickerNewFolder &&
                 kind_at(L0.picker_view) == Hit::Kind::PickerView &&
-                kind_at(L0.picker_help) == Hit::Kind::PickerHelp &&
                 kind_at(L0.picker_field) == Hit::Kind::PickerField &&
                 kind_at(L0.picker_select) == Hit::Kind::PickerSelect &&
                 kind_at(L0.picker_cancel) == Hit::Kind::PickerCancel);
@@ -6054,12 +6592,9 @@ void flow_picker(FlowReport& r)
                                               app2.picker_field_text() == L"Notes.txt");
     click_rect(app2, app2.layout().picker_select);
     r.check("picker_files_multi_confirm", app2.picker_last_paths().size() == 3);
-    click_rect(app2, app2.layout().picker_help);
-    r.check("picker_help_open", app2.picker_help_active() && app2.hit_test(cx(app2.layout().picker_help_close),
-                                                                            cy(app2.layout().picker_help_close)).kind ==
-                                                                   Hit::Kind::PickerHelpClose);
-    click_rect(app2, app2.layout().picker_help_close);
-    r.check("picker_help_close", !app2.picker_help_active());
+    r.check("picker_help_removed", app2.layout().picker_help.right == app2.layout().picker_help.left &&
+                                       app2.layout().picker_help.bottom == app2.layout().picker_help.top &&
+                                       !app2.picker_help_active());
     app2.key_down(VK_ESCAPE, false, false, false);
     r.check("picker_escape_cancel", app2.picker_result_written());
 
@@ -7347,6 +7882,30 @@ void flow_pin_drag(FlowReport& r)
                 nav_has(*a, notes, L"Notes.txt") && settings_has(notes) &&
                 core::selected_count(a->tab().selected) == 2);
 
+    // Press-and-drag starting on a selected item of a multi-selection drags the whole
+    // selection inside content (no marquee, no collapse, no premature OLE until leaving).
+    {
+        const int before_calls = fake.drag_out_calls;
+        int wx = 0, wy = 0;
+        welcome_idx = find_arr_index(*a, L"Welcome.txt");
+        const bool center = welcome_idx >= 0 && item_center(*a, welcome_idx, wx, wy);
+        a->mouse_move(wx, wy);
+        a->mouse_down(wx, wy, false, false, false, false);
+        const RECT vp = a->layout().content_viewport;
+        const int tx = std::max<int>(static_cast<int>(vp.left) + 10, wx - 40);
+        const int ty = std::min<int>(static_cast<int>(vp.bottom) - 10, wy + 30);
+        a->mouse_move(tx, ty);
+        const bool dragging = a->item_drag_active() && !a->marquee_active() &&
+                              !a->item_drag_over_sidebar() &&
+                              core::selected_count(a->tab().selected) == 2 &&
+                              fake.drag_out_calls == before_calls;
+        a->mouse_up(tx, ty);
+        const bool kept = !a->item_drag_active() && !a->marquee_active() &&
+                          core::selected_count(a->tab().selected) == 2 &&
+                          fake.drag_out_calls == before_calls;
+        r.check("selected_item_drag_keeps_selection_no_marquee", center && dragging && kept);
+    }
+
     // Folder drag from home view pins the folder path and name.
     a->navigate(home);
     const int projects_idx = find_arr_index(*a, L"Projects");
@@ -7434,6 +7993,311 @@ void flow_pin_drag(FlowReport& r)
     r.check("cloud_pin_survives_prune",
             budget_idx2 >= 0 && drag_to_sidebar(budget_idx2) &&
                 count_pin(*a, cloud_docs) == 1 && count_pin(*a, budget) == 1);
+    // OLE drag-out: leaving the window while pressing an item starts a native file drag
+    // (single and multi-selection) instead of keeping the marquee/pin gesture active.
+    a->navigate(docs);
+    {
+        const int before_calls = fake.drag_out_calls;
+        int wx = 0, wy = 0;
+        const int wi = find_arr_index(*a, L"Welcome.txt");
+        const bool press_ok = wi >= 0 && item_center(*a, wi, wx, wy);
+        a->mouse_down(wx, wy, false, false, false, false);
+        a->mouse_move(-12, wy);
+        const bool started = press_ok && fake.drag_out_calls == before_calls + 1 &&
+                             fake.drag_out_paths.size() == 1 &&
+                             core::iequals(fake.drag_out_paths[0], welcome) &&
+                             fake.drag_out_allow_move && !a->marquee_active() &&
+                             !a->item_drag_active() && !a->item_drag_pending() &&
+                             core::selected_count(a->tab().selected) == 1;
+        a->mouse_up(wx, wy);
+        r.check("drag_out_single_starts_ole", started);
+    }
+    {
+        click_item_by_name(*a, L"Notes.txt");
+        click_item_by_name(*a, L"Welcome.txt", true, false);
+        const int before_calls = fake.drag_out_calls;
+        int wx = 0, wy = 0;
+        const int wi = find_arr_index(*a, L"Welcome.txt");
+        const bool press_ok = wi >= 0 && item_center(*a, wi, wx, wy);
+        a->mouse_down(wx, wy, false, false, false, false);
+        a->mouse_move(-12, wy);
+        const bool started = press_ok && fake.drag_out_calls == before_calls + 1 &&
+                             fake.drag_out_paths.size() == 2 &&
+                             core::selected_count(a->tab().selected) == 2;
+        a->mouse_up(wx, wy);
+        r.check("drag_out_multi_drags_selection", started);
+    }
+
+    // External drop onto a content folder: cursor effect and move/copy result.
+    a->navigate(home);
+    {
+        int px = 0, py = 0;
+        const int pi = find_arr_index(*a, L"Projects");
+        const bool center_ok = pi >= 0 && item_center(*a, pi, px, py);
+        const uint32_t eff_default =
+            a->drop_effect_at(px, py, 3, false, false, { budget });
+        const uint32_t eff_ctrl = a->drop_effect_at(px, py, 3, true, false, { budget });
+        const RECT navr = a->layout().nav_pane;
+        const uint32_t eff_side =
+            a->drop_effect_at(cx(navr), cy(navr), 3, false, false, { budget });
+        const bool dropped =
+            a->drop_external_paths_at({ budget }, px, py, 2);
+        auto table_has = [&](const std::wstring& dir, const std::wstring& name) {
+            const auto* rows = fake.table(dir);
+            if (!rows)
+                return false;
+            return std::any_of(rows->begin(), rows->end(), [&](const core::FileEntry& e) {
+                return core::iequals(e.name, name);
+            });
+        };
+        const bool moved = dropped && table_has(projects, L"Budget.xlsx") &&
+                           !table_has(docs, L"Budget.xlsx");
+        r.check("drop_content_folder_effect_and_move",
+                center_ok && eff_default == 2 && eff_ctrl == 1 && eff_side == 1 && moved);
+    }
+
+    // Internal drag from a content item onto a content folder moves it there (same-drive
+    // default), without marquee or OLE until leaving the window.
+    {
+        const std::wstring dest_folder = docs + L"\\Dest";
+        fake.put_dir(dest_folder, 134116992000000000ull);
+        a->navigate(docs);
+        auto dir_has = [&](const std::wstring& dir, const std::wstring& name) {
+            const auto* rows = fake.table(dir);
+            if (!rows)
+                return false;
+            return std::any_of(rows->begin(), rows->end(), [&](const core::FileEntry& e) {
+                return core::iequals(e.name, name);
+            });
+        };
+        int wx = 0, wy = 0, dx = 0, dy = 0;
+        const int wi = find_arr_index(*a, L"Welcome.txt");
+        const int di = find_arr_index(*a, L"Dest");
+        const bool centers = wi >= 0 && di >= 0 && item_center(*a, wi, wx, wy) &&
+                             item_center(*a, di, dx, dy);
+        bool moved = false;
+        if (centers) {
+            const int before_calls = fake.drag_out_calls;
+            a->mouse_move(wx, wy);
+            a->mouse_down(wx, wy, false, false, false, false);
+            a->mouse_move(dx, dy);
+            const bool dragging = a->item_drag_active() && !a->marquee_active() &&
+                                  fake.drag_out_calls == before_calls;
+            a->mouse_up(dx, dy);
+            moved = dragging && dir_has(dest_folder, L"Welcome.txt") &&
+                    !dir_has(docs, L"Welcome.txt");
+        }
+        r.check("internal_drag_to_folder_moves", centers && moved);
+        // Ctrl held during the internal drag copies instead of moving.
+        int nx = 0, ny = 0, dx2 = 0, dy2 = 0;
+        const int ni = find_arr_index(*a, L"Notes.txt");
+        const int di2 = find_arr_index(*a, L"Dest");
+        const bool centers2 = ni >= 0 && di2 >= 0 && item_center(*a, ni, nx, ny) &&
+                              item_center(*a, di2, dx2, dy2);
+        bool copied = false;
+        if (centers2) {
+            a->mouse_move(nx, ny);
+            a->mouse_down(nx, ny, false, false, false, false);
+            a->mouse_move(dx2, dy2);
+            a->mouse_up(dx2, dy2, false, true, false);
+            copied = dir_has(dest_folder, L"Notes.txt") && dir_has(docs, L"Notes.txt");
+        }
+        r.check("internal_drag_ctrl_copies", centers2 && copied);
+    }
+
+    // Right-button drag standard: right-press on a selected item keeps the multi-selection and
+    // arms a right-drag (no marquee, no immediate menu); threshold drag moves the whole
+    // selection; leaving the window starts native OLE right-drag with COPY|MOVE|LINK; internal
+    // release opens the Copy here/Move here/Create shortcut here/Cancel menu; sidebar shows
+    // Pin here/Cancel; Recycle Bin row shows Move here/Cancel (recycles, never pins).
+    {
+        AppFixture rf;
+        boot(rf);
+        ExplorerApp& ra = *rf.app;
+        tests::FakePlatform& rfake = rf.fake;
+        const std::wstring rdocs = L"C:\\Users\\Alex\\Documents";
+        ra.navigate(rdocs);
+        menu_choose(ra, ra.layout().btn_view, { L"Details" });
+        auto dir_has = [&](const std::wstring& dir, const std::wstring& name) {
+            const auto* rows = rfake.table(dir);
+            if (!rows)
+                return false;
+            return std::any_of(rows->begin(), rows->end(), [&](const core::FileEntry& e) {
+                return core::iequals(e.name, name);
+            });
+        };
+        auto nav_row_point = [&](NavRow::Kind kind, int& ox, int& oy) {
+            for (const auto& row : ra.layout().nav_rows) {
+                if (row.kind == kind) {
+                    ox = cx(row.rect);
+                    oy = cy(row.rect);
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto right_drag_to_point = [&](const std::vector<std::wstring>& select_first,
+                                       const std::wstring& source_name, int tx, int ty) {
+            ra.navigate(rdocs);
+            for (const auto& nm : select_first)
+                click_item_by_name(ra, nm.c_str(), nm != select_first.front(), false);
+            const int si = find_arr_index(ra, source_name);
+            int sx = 0, sy = 0;
+            if (si < 0 || !item_center(ra, si, sx, sy))
+                return false;
+            ra.mouse_move(sx, sy);
+            ra.mouse_down(sx, sy, true, false, false, false);
+            ra.mouse_move(tx, ty);
+            ra.mouse_up(tx, ty, true);
+            return true;
+        };
+
+        int wx = 0, wy = 0, nx = 0, ny = 0;
+        const int widx = find_arr_index(ra, L"Welcome.txt");
+        const int nidx = find_arr_index(ra, L"Notes.txt");
+        const bool centers = widx >= 0 && nidx >= 0 && item_center(ra, widx, wx, wy) &&
+                             item_center(ra, nidx, nx, ny);
+        click_item_by_name(ra, L"Welcome.txt");
+        click_item_by_name(ra, L"Notes.txt", true, false);
+        const bool multi = core::selected_count(ra.tab().selected) == 2;
+        ra.mouse_move(nx, ny);
+        ra.mouse_down(nx, ny, true, false, false, false);
+        const bool armed_right = ra.item_drag_pending() && ra.item_drag_right() &&
+                                 !ra.item_drag_active() && !ra.marquee_active() &&
+                                 ra.menus().empty() && core::selected_count(ra.tab().selected) == 2;
+        ra.mouse_move(nx + 40, ny + 2);
+        const bool dragging_right = ra.item_drag_active() && ra.item_drag_right() &&
+                                    !ra.marquee_active() && core::selected_count(ra.tab().selected) == 2 &&
+                                    rfake.drag_out_calls == 0;
+        ra.mouse_move(-12, ny + 2);
+        const bool right_out = rfake.drag_out_calls == 1 && rfake.drag_out_right_button &&
+                               (rfake.drag_out_allowed_effects & 1u) != 0 &&
+                               (rfake.drag_out_allowed_effects & 2u) != 0 &&
+                               (rfake.drag_out_allowed_effects & 4u) != 0 &&
+                               rfake.drag_out_paths.size() == 2 &&
+                               core::selected_count(ra.tab().selected) == 2;
+        ra.mouse_up(-12, ny + 2, true);
+        r.check("right_drag_multiselect_out_allows_link",
+                centers && multi && armed_right && dragging_right && right_out);
+
+        const std::wstring d_cancel = rdocs + L"\\DestCancel";
+        const std::wstring d_copy = rdocs + L"\\DestCopy";
+        const std::wstring d_move = rdocs + L"\\DestMove";
+        const std::wstring d_link = rdocs + L"\\DestLink";
+        rfake.put_dir(d_cancel, 134116992000000000ull);
+        rfake.put_dir(d_copy, 134116992000000000ull);
+        rfake.put_dir(d_move, 134116992000000000ull);
+        rfake.put_dir(d_link, 134116992000000000ull);
+
+        // Content folder right-drop: entries, Cancel no-op, Copy, Move, Create shortcut.
+        bool cancel_ok = false;
+        bool entries_ok = false;
+        {
+            ra.navigate(rdocs);
+            int dx = 0, dy = 0;
+            const int di = find_arr_index(ra, L"DestCancel");
+            const bool ok = di >= 0 && item_center(ra, di, dx, dy) &&
+                            right_drag_to_point({ L"Welcome.txt" }, L"Welcome.txt", dx, dy);
+            if (ok && ra.menus().size() == 1 && ra.menus()[0].kind == MenuKind::RightDragDrop) {
+                entries_ok = menu_item_by_label(ra.menus()[0], L"Copy here") != nullptr &&
+                             menu_item_by_label(ra.menus()[0], L"Move here") != nullptr &&
+                             menu_item_by_label(ra.menus()[0], L"Create shortcut here") != nullptr &&
+                             menu_item_by_label(ra.menus()[0], L"Cancel") != nullptr &&
+                             menu_item_by_label(ra.menus()[0], L"Pin here") == nullptr;
+                const bool clicked = click_menu_label(ra, L"Cancel");
+                cancel_ok = clicked && ra.menus().empty() && dir_has(rdocs, L"Welcome.txt") &&
+                            !dir_has(d_cancel, L"Welcome.txt");
+            }
+        }
+        bool copy_ok = false;
+        {
+            ra.navigate(rdocs);
+            int dx = 0, dy = 0;
+            const int di = find_arr_index(ra, L"DestCopy");
+            if (di >= 0 && item_center(ra, di, dx, dy) &&
+                right_drag_to_point({ L"Welcome.txt", L"Notes.txt" }, L"Notes.txt", dx, dy) &&
+                ra.menus().size() == 1 && click_menu_label(ra, L"Copy here")) {
+                copy_ok = dir_has(d_copy, L"Welcome.txt") && dir_has(d_copy, L"Notes.txt") &&
+                          dir_has(rdocs, L"Welcome.txt") && dir_has(rdocs, L"Notes.txt");
+            }
+        }
+        bool move_ok = false;
+        {
+            ra.navigate(rdocs);
+            int dx = 0, dy = 0;
+            const int di = find_arr_index(ra, L"DestMove");
+            if (di >= 0 && item_center(ra, di, dx, dy) &&
+                right_drag_to_point({ L"Welcome.txt" }, L"Welcome.txt", dx, dy) &&
+                ra.menus().size() == 1 && click_menu_label(ra, L"Move here")) {
+                move_ok = dir_has(d_move, L"Welcome.txt") && !dir_has(rdocs, L"Welcome.txt") &&
+                          dir_has(rdocs, L"Notes.txt");
+            }
+        }
+        bool link_ok = false;
+        {
+            ra.navigate(rdocs);
+            int dx = 0, dy = 0;
+            const int di = find_arr_index(ra, L"DestLink");
+            if (di >= 0 && item_center(ra, di, dx, dy) &&
+                right_drag_to_point({ L"Notes.txt" }, L"Notes.txt", dx, dy) &&
+                ra.menus().size() == 1 && click_menu_label(ra, L"Create shortcut here")) {
+                link_ok = dir_has(d_link, L"Notes - Shortcut.lnk") && dir_has(rdocs, L"Notes.txt");
+            }
+        }
+        r.check("right_drop_content_menu_actions",
+                entries_ok && cancel_ok && copy_ok && move_ok && link_ok);
+
+        // Sidebar normal target: Pin here / Cancel; Cancel leaves pins unchanged, Pin here pins.
+        bool sidebar_ok = false;
+        {
+            int qx = 0, qy = 0;
+            const std::wstring notes_path = rdocs + L"\\Notes.txt";
+            const size_t pins_before = ra.pinned_folders().size();
+            if (nav_row_point(NavRow::Kind::Quick, qx, qy) &&
+                right_drag_to_point({ L"Notes.txt" }, L"Notes.txt", qx, qy) &&
+                ra.menus().size() == 1 && ra.menus()[0].kind == MenuKind::RightDragDrop) {
+                const bool labels = menu_item_by_label(ra.menus()[0], L"Pin here") != nullptr &&
+                                    menu_item_by_label(ra.menus()[0], L"Cancel") != nullptr &&
+                                    menu_item_by_label(ra.menus()[0], L"Copy here") == nullptr;
+                const bool cancelled = labels && click_menu_label(ra, L"Cancel") &&
+                                       ra.pinned_folders().size() == pins_before;
+                const bool pinned = right_drag_to_point({ L"Notes.txt" }, L"Notes.txt", qx, qy) &&
+                                    ra.menus().size() == 1 && click_menu_label(ra, L"Pin here") &&
+                                    std::count_if(ra.pinned_folders().begin(), ra.pinned_folders().end(),
+                                                  [&](const std::wstring& p) {
+                                                      return core::iequals(p, notes_path);
+                                                  }) == 1;
+                sidebar_ok = cancelled && pinned;
+            }
+        }
+        r.check("right_drop_sidebar_pin_menu", sidebar_ok);
+
+        // Recycle Bin sidebar row: Move here / Cancel (never Pin here); Move here recycles.
+        bool recycle_ok = false;
+        {
+            int rx = 0, ry = 0;
+            const size_t rec_before = rfake.recycle_items.size();
+            if (nav_row_point(NavRow::Kind::Recycle, rx, ry) &&
+                right_drag_to_point({ L"Budget.xlsx" }, L"Budget.xlsx", rx, ry) &&
+                ra.menus().size() == 1 && ra.menus()[0].kind == MenuKind::RightDragDrop) {
+                const bool labels = menu_item_by_label(ra.menus()[0], L"Move here") != nullptr &&
+                                    menu_item_by_label(ra.menus()[0], L"Cancel") != nullptr &&
+                                    menu_item_by_label(ra.menus()[0], L"Pin here") == nullptr;
+                const bool cancelled = labels && click_menu_label(ra, L"Cancel") &&
+                                       dir_has(rdocs, L"Budget.xlsx") &&
+                                       rfake.recycle_items.size() == rec_before;
+                const bool recycled = right_drag_to_point({ L"Budget.xlsx" }, L"Budget.xlsx", rx, ry) &&
+                                      ra.menus().size() == 1 && click_menu_label(ra, L"Move here") &&
+                                      !dir_has(rdocs, L"Budget.xlsx") &&
+                                      rfake.recycle_items.size() == rec_before + 1;
+                recycle_ok = cancelled && recycled &&
+                             has_op(rfake, L"delete_recycle:");
+            }
+        }
+        r.check("right_drop_recycle_row_recycles", recycle_ok);
+        ra.shutdown();
+    }
+
     fake.explorer_pinned_folders.clear();
     fake.onedrive_folder_path.clear();
     a->shutdown();
@@ -7966,6 +8830,720 @@ void flow_thispc_usage(FlowReport& r)
     app.shutdown();
 }
 
+void flow_recycle_bin(FlowReport& r)
+{
+    AppFixture f;
+    boot(f);
+    ExplorerApp& app = *f.app;
+    tests::FakePlatform& fake = f.fake;
+    const std::vector<core::FileEntry> fixture = fake.recycle_items;
+    const std::wstring docs = L"C:\\Users\\Alex\\Documents";
+
+    // Aliases (shell:RecycleBinFolder, CLSID), sidebar row, history, refresh and Up all stay
+    // inside LightExplorer's own Recycle Bin view (never shell out to explorer.exe).
+    app.navigate(docs);
+    app.navigate(L"shell:RecycleBinFolder");
+    app.relayout();
+    const bool shell_alias_ok = app.in_recycle_bin() && app.tab().path == core::kRecycleBinPath &&
+                                app.tab().entries.size() == 3 && app.folder_title() == L"Recycle Bin" &&
+                                app.layout().crumbs.size() == 1 &&
+                                app.layout().crumbs[0].label == L"Recycle Bin" &&
+                                !has_op(fake, L"shell:");
+    app.go_back();
+    const bool back_ok = core::iequals(app.tab().path, docs);
+    app.go_forward();
+    const bool forward_ok = app.in_recycle_bin() && app.tab().entries.size() == 3;
+    app.refresh();
+    const bool refresh_ok = app.in_recycle_bin() && app.tab().entries.size() == 3;
+    app.navigate(L"::{645FF040-5081-101B-9F08-00AA002F954E}");
+    const bool clsid_ok = app.in_recycle_bin() && app.tab().path == core::kRecycleBinPath;
+    app.navigate(docs);
+    app.relayout();
+    bool sidebar_ok = false;
+    for (const auto& row : app.layout().nav_rows) {
+        if (row.kind == NavRow::Kind::Recycle) {
+            click_rect(app, row.rect);
+            sidebar_ok = app.in_recycle_bin() && app.tab().entries.size() == 3;
+            break;
+        }
+    }
+    app.go_up();
+    const bool up_ok = core::is_this_pc(app.tab().path);
+    r.check("recycle_aliases_sidebar_history_refresh_up",
+            shell_alias_ok && back_ok && forward_ok && refresh_ok && clsid_ok && sidebar_ok && up_ok);
+
+    // Details view uses the fixed Recycle Bin column set through the single-source layout;
+    // header sorting works, toolbar bin actions exist while item edit actions stay disabled.
+    app.navigate(core::kRecycleBinPath);
+    menu_choose(app, app.layout().btn_view, { L"Details" });
+    app.relayout();
+    bool cols_ok = app.tab().view == core::ViewMode::Details && app.layout().detail_cols.size() == 6;
+    int del_col = -1;
+    if (cols_ok) {
+        const core::ColumnId want[] = { core::ColumnId::Name, core::ColumnId::OriginalLocation,
+                                        core::ColumnId::DateDeleted, core::ColumnId::Size,
+                                        core::ColumnId::Type, core::ColumnId::DateModified };
+        for (size_t i = 0; i < 6; ++i) {
+            cols_ok = cols_ok && app.layout().detail_cols[i].id == want[i] &&
+                      app.layout().detail_cols[i].label == core::column_label(want[i]);
+            if (want[i] == core::ColumnId::DateDeleted)
+                del_col = static_cast<int>(i);
+        }
+    }
+    bool sorted_ok = false;
+    if (del_col >= 0) {
+        const RECT hdr = app.layout().detail_cols[static_cast<size_t>(del_col)].rect;
+        click(app, cx(hdr), cy(hdr));
+        app.relayout();
+        sorted_ok = app.tab().sort == core::SortField::DateDeleted &&
+                    app.tab().dir == core::SortDirection::Ascending;
+        uint64_t prev = 0;
+        for (size_t i = 0; sorted_ok && i < app.tab().arrangement.items.size(); ++i) {
+            const int idx = app.tab().arrangement.items[i].index;
+            if (idx < 0 || static_cast<size_t>(idx) >= app.tab().entries.size())
+                continue;
+            const uint64_t dt = app.tab().entries[static_cast<size_t>(idx)].deleted_time;
+            if (i > 0 && dt < prev)
+                sorted_ok = false;
+            prev = dt;
+        }
+    }
+    const bool selecting_item_ok = click_item_by_name(app, L"Notes.txt");
+    const Hit cut_hit = app.hit_test(cx(app.layout().btn_cut), cy(app.layout().btn_cut));
+    const Hit delete_hit = app.hit_test(cx(app.layout().btn_delete), cy(app.layout().btn_delete));
+    const Hit empty_hit = app.hit_test(cx(app.layout().btn_empty_bin), cy(app.layout().btn_empty_bin));
+    const Hit all_hit = app.hit_test(cx(app.layout().btn_restore_all), cy(app.layout().btn_restore_all));
+    const bool toolbar_ok = !IsRectEmpty(&app.layout().btn_empty_bin) &&
+                            !IsRectEmpty(&app.layout().btn_restore_all) &&
+                            cut_hit.kind == Hit::Kind::None && delete_hit.kind == Hit::Kind::None &&
+                            empty_hit.kind == Hit::Kind::CmdEmptyBin &&
+                            all_hit.kind == Hit::Kind::CmdRestoreAll;
+    r.check("recycle_details_columns_sort_toolbar",
+            cols_ok && sorted_ok && selecting_item_ok && toolbar_ok);
+
+    // Recycle Bin command bar uses the exact normal folder hover pill style: enabled buttons
+    // (Empty/Restore + Sort/View/More/Preview) show cmd_hover on hover and clear on leave;
+    // disabled New/Cut/Copy/Paste/Rename/Share/Delete show no hover pill.
+    {
+        auto px_at = [](const std::vector<uint32_t>& v, int x, int y) {
+            return v[static_cast<size_t>(y) * 1200 + static_cast<size_t>(x)];
+        };
+        auto hover_changes = [&](const RECT& r, bool expect_hover) {
+            if (IsRectEmpty(&r))
+                return false;
+            app.mouse_leave();
+            const auto base = render_pixels(app, 1200, 760, 96);
+            app.mouse_move(cx(r), cy(r));
+            const auto hot = render_pixels(app, 1200, 760, 96);
+            app.mouse_leave();
+            const auto back = render_pixels(app, 1200, 760, 96);
+            const int sx = static_cast<int>(r.left) + 3;
+            const int sy = cy(r);
+            const bool changed = px_at(base, sx, sy) != px_at(hot, sx, sy);
+            const bool restored = px_at(hot, sx, sy) != px_at(back, sx, sy);
+            return expect_hover ? (changed && restored) : !changed;
+        };
+        const Layout& L = app.layout();
+        const bool enabled_hover =
+            hover_changes(L.btn_empty_bin, true) && hover_changes(L.btn_restore_all, true) &&
+            hover_changes(L.btn_sort, true) && hover_changes(L.btn_view, true) &&
+            hover_changes(L.btn_more, true) && hover_changes(L.btn_preview, true);
+        const bool disabled_no_hover =
+            hover_changes(L.btn_new, false) && hover_changes(L.btn_cut, false) &&
+            hover_changes(L.btn_copy, false) && hover_changes(L.btn_paste, false) &&
+            hover_changes(L.btn_rename, false) && hover_changes(L.btn_share, false) &&
+            hover_changes(L.btn_delete, false);
+        r.check("recycle_command_bar_hover_styles", enabled_hover && disabled_no_hover);
+    }
+
+    // Per-item context menu: Restore, then Delete permanently with confirmation cancel/confirm.
+    int notes_idx = find_arr_index(app, L"Notes.txt");
+    bool restore_menu_ok = false;
+    if (notes_idx >= 0 && click_item(app, notes_idx, false, false, true)) {
+        const MenuItem* item = nullptr;
+        if (!app.menus().empty())
+            item = menu_item_by_label(app.menus().back(), L"Restore");
+        restore_menu_ok = item && item->enabled && click_menu_label(app, L"Restore");
+    }
+    app.relayout();
+    const bool restored_one = restore_menu_ok && fake.recycle_items.size() == 2 &&
+                              fake.recycle_restore_calls == 1 && app.tab().entries.size() == 2 &&
+                              has_op(fake, L"recycle_restore:") &&
+                              app.notice().find(L"Restored") != std::wstring::npos;
+    int beach_idx = find_arr_index(app, L"Beach.jpg");
+    bool delete_menu_ok = false;
+    if (beach_idx >= 0 && click_item(app, beach_idx, false, false, true)) {
+        const MenuItem* item = nullptr;
+        if (!app.menus().empty())
+            item = menu_item_by_label(app.menus().back(), L"Delete permanently");
+        if (item && item->enabled) {
+            fake.cancel_next_recycle_confirm = true;
+            delete_menu_ok = click_menu_label(app, L"Delete permanently");
+        }
+    }
+    const bool delete_cancel_ok = delete_menu_ok && fake.recycle_delete_calls == 1 &&
+                                  has_op(fake, L"recycle_delete_cancel") &&
+                                  fake.recycle_items.size() == 2 && app.tab().entries.size() == 2 &&
+                                  app.notice() == L"Delete canceled.";
+    bool select_again = click_item_by_name(app, L"Beach.jpg", false, false, true);
+    const bool delete_confirmed = select_again && click_menu_label(app, L"Delete permanently") &&
+                                  fake.recycle_delete_calls == 2 && fake.recycle_items.size() == 1 &&
+                                  app.tab().entries.size() == 1 && has_op(fake, L"recycle_delete:");
+    r.check("recycle_item_restore_delete_permanently",
+            restored_one && delete_cancel_ok && delete_confirmed);
+
+    // Restore all items, then Empty Recycle Bin cancel/confirm via the command bar.
+    const bool restore_all_click = !IsRectEmpty(&app.layout().btn_restore_all);
+    if (restore_all_click)
+        click_rect(app, app.layout().btn_restore_all);
+    app.relayout();
+    const bool restore_all_ok = restore_all_click && fake.recycle_items.empty() &&
+                                app.tab().entries.empty() && fake.recycle_restore_calls == 2 &&
+                                app.notice().find(L"Restored") != std::wstring::npos;
+    fake.recycle_items = fixture;
+    app.navigate(core::kRecycleBinPath);
+    app.relayout();
+    fake.cancel_next_recycle_confirm = true;
+    click_rect(app, app.layout().btn_empty_bin);
+    const bool empty_cancel_ok = fake.recycle_empty_calls == 1 &&
+                                 has_op(fake, L"recycle_empty_cancel") &&
+                                 fake.recycle_items.size() == 3 && app.tab().entries.size() == 3;
+    click_rect(app, app.layout().btn_empty_bin);
+    app.relayout();
+    const bool empty_ok = fake.recycle_empty_calls == 2 && fake.recycle_items.empty() &&
+                          app.tab().entries.empty() &&
+                          app.notice() == L"Recycle Bin emptied.";
+    r.check("recycle_restore_all_and_empty_bin", restore_all_ok && empty_cancel_ok && empty_ok);
+
+    // Empty Recycle Bin: bin actions (Empty/Restore) are disabled -> no hover pill, while
+    // Sort/View/More/Preview stay enabled with the same hover style as normal folders.
+    {
+        auto px_at = [](const std::vector<uint32_t>& v, int x, int y) {
+            return v[static_cast<size_t>(y) * 1200 + static_cast<size_t>(x)];
+        };
+        auto hover_changes = [&](const RECT& r, bool expect_hover) {
+            if (IsRectEmpty(&r))
+                return false;
+            app.mouse_leave();
+            const auto base = render_pixels(app, 1200, 760, 96);
+            app.mouse_move(cx(r), cy(r));
+            const auto hot = render_pixels(app, 1200, 760, 96);
+            app.mouse_leave();
+            const auto back = render_pixels(app, 1200, 760, 96);
+            const int sx = static_cast<int>(r.left) + 3;
+            const int sy = cy(r);
+            const bool changed = px_at(base, sx, sy) != px_at(hot, sx, sy);
+            const bool restored = px_at(hot, sx, sy) != px_at(back, sx, sy);
+            return expect_hover ? (changed && restored) : !changed;
+        };
+        const Layout& L = app.layout();
+        const bool empty_ok_hover =
+            hover_changes(L.btn_empty_bin, false) && hover_changes(L.btn_restore_all, false) &&
+            hover_changes(L.btn_new, false) && hover_changes(L.btn_cut, false) &&
+            hover_changes(L.btn_copy, false) && hover_changes(L.btn_paste, false) &&
+            hover_changes(L.btn_delete, false) && hover_changes(L.btn_sort, true) &&
+            hover_changes(L.btn_view, true) && hover_changes(L.btn_more, true) &&
+            hover_changes(L.btn_preview, true);
+        r.check("recycle_empty_command_bar_hover_styles", empty_ok_hover);
+    }
+
+    // Drag/drop to Recycle Bin: external drop onto bin view, external drop onto Recycle sidebar
+    // row, internal left-drag single/multi to Recycle row; effect is MOVE, no pin; right-drag
+    // onto bin view offers Move here/Cancel (Cancel no-op).
+    {
+        const std::wstring docs = L"C:\\Users\\Alex\\Documents";
+        const size_t rec0 = fake.recycle_items.size();
+        auto dir_has = [&](const std::wstring& dir, const std::wstring& name) {
+            const auto* rows = fake.table(dir);
+            if (!rows)
+                return false;
+            return std::any_of(rows->begin(), rows->end(), [&](const core::FileEntry& e) {
+                return core::iequals(e.name, name);
+            });
+        };
+        auto recycle_row_point = [&](int& ox, int& oy) {
+            for (const auto& row : app.layout().nav_rows) {
+                if (row.kind == NavRow::Kind::Recycle) {
+                    ox = cx(row.rect);
+                    oy = cy(row.rect);
+                    return true;
+                }
+            }
+            return false;
+        };
+        // 1. External left-drop onto bin view (currently in Recycle Bin) recycles the file.
+        app.navigate(core::kRecycleBinPath);
+        app.relayout();
+        const RECT bin_vp = app.layout().content_viewport;
+        const int bx = (bin_vp.left + bin_vp.right) / 2;
+        const int by = (bin_vp.top + bin_vp.bottom) / 2;
+        const uint32_t bin_eff =
+            app.drop_effect_at(bx, by, 3u, false, false, { docs + L"\\Welcome.txt" });
+        const bool bin_drop = app.drop_external_paths_at({ docs + L"\\Welcome.txt" }, bx, by, 2u);
+        app.show_right_drag_drop_menu({ docs + L"\\Notes.txt" }, bx, by);
+        const bool bin_right_menu = app.menus().size() == 1 &&
+                                    app.menus()[0].kind == MenuKind::RightDragDrop &&
+                                    menu_item_by_label(app.menus()[0], L"Move here") != nullptr &&
+                                    menu_item_by_label(app.menus()[0], L"Cancel") != nullptr &&
+                                    menu_item_by_label(app.menus()[0], L"Pin here") == nullptr &&
+                                    click_menu_label(app, L"Cancel") && dir_has(docs, L"Notes.txt");
+        r.check("recycle_drop_bin_view_external_and_right_menu",
+                bin_eff == 2u && bin_drop && !dir_has(docs, L"Welcome.txt") &&
+                    fake.recycle_items.size() == rec0 + 1 && bin_right_menu);
+
+        // 2. External left-drop onto Recycle sidebar row from docs view.
+        app.navigate(docs);
+        app.relayout();
+        int rx = 0, ry = 0;
+        const bool row_ok = recycle_row_point(rx, ry);
+        const uint32_t row_eff =
+            row_ok ? app.drop_effect_at(rx, ry, 3u, false, false, { docs + L"\\Notes.txt" }) : 0;
+        const bool row_drop = row_ok && app.drop_external_paths_at({ docs + L"\\Notes.txt" }, rx, ry, 2u);
+
+        // 3. Internal left-drag single item to Recycle row (highlight state + recycle).
+        app.navigate(docs);
+        app.relayout();
+        const int bi = find_arr_index(app, L"Budget.xlsx");
+        int sx = 0, sy = 0;
+        bool single_drag_ok = false;
+        if (row_ok && bi >= 0 && item_center(app, bi, sx, sy)) {
+            app.mouse_move(sx, sy);
+            app.mouse_down(sx, sy, false, false, false, false);
+            app.mouse_move(rx, ry);
+            single_drag_ok = app.item_drag_active() && app.item_drag_over_sidebar() &&
+                             app.item_drag_over_recycle() && !app.marquee_active();
+            app.mouse_up(rx, ry);
+        }
+        const bool single_recycled = single_drag_ok && !dir_has(docs, L"Budget.xlsx") &&
+                                     app.notice().find(L"Recycle Bin") != std::wstring::npos;
+
+        // 4. Internal left-drag multi-selection to Recycle row recycles both selected files.
+        app.navigate(docs);
+        app.relayout();
+        const int ri = find_arr_index(app, L"Readme.docx");
+        int px = 0, py = 0;
+        bool multi_drag_ok = false;
+        if (row_ok && ri >= 0 && item_center(app, ri, px, py)) {
+            click_item_by_name(app, L"Project Plan.md");
+            click_item_by_name(app, L"Readme.docx", true, false);
+            app.mouse_move(px, py);
+            app.mouse_down(px, py, false, false, false, false);
+            app.mouse_move(rx, ry);
+            multi_drag_ok = app.item_drag_over_recycle() &&
+                            core::selected_count(app.tab().selected) == 2;
+            app.mouse_up(rx, ry);
+        }
+        const bool multi_recycled = multi_drag_ok && !dir_has(docs, L"Project Plan.md") &&
+                                    !dir_has(docs, L"Readme.docx") &&
+                                    fake.recycle_items.size() == rec0 + 5;
+        r.check("recycle_drop_internal_sidebar_row_single_multi",
+                row_ok && row_eff == 2u && row_drop && !dir_has(docs, L"Notes.txt") &&
+                    single_recycled && multi_recycled && has_op(fake, L"delete_recycle:"));
+    }
+    app.shutdown();
+}
+
+namespace {
+
+bool vt_contains(const ui::TerminalVt& vt, const std::wstring& needle)
+{
+    for (int line = 0; line < vt.total_lines(); ++line) {
+        std::wstring text;
+        for (int x = 0; x < vt.cols(); ++x) {
+            const ui::TermCell& cell = vt.cell_at(line, x);
+            if (cell.continuation)
+                continue;
+            text.push_back(cell.ch ? cell.ch : L' ');
+        }
+        if (text.find(needle) != std::wstring::npos)
+            return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+void flow_terminal(FlowReport& r)
+{
+    const std::wstring home = L"C:\\Users\\Alex";
+    const std::wstring docs = home + L"\\Documents";
+    auto pixel = [](COLORREF c) {
+        return 0xFF000000u | (static_cast<uint32_t>(GetRValue(c)) << 16) |
+               (static_cast<uint32_t>(GetGValue(c)) << 8) | static_cast<uint32_t>(GetBValue(c));
+    };
+    auto empty_rect = [](const RECT& rr) { return rr.right <= rr.left || rr.bottom <= rr.top; };
+
+    // Pure VT emulator: SGR colors, title OSC, scrollback, alt screen, resize.
+    {
+        ui::TerminalVt vt;
+        vt.reset(20, 4);
+        vt.feed("hello\r\n\x1b[1;32mOK\x1b[0m \x1b]0;My Title\x07");
+        std::wstring line0, line1;
+        for (int x = 0; x < 20; ++x) {
+            line0.push_back(vt.cell_at(0, x).ch);
+            line1.push_back(vt.cell_at(1, x).ch);
+        }
+        const ui::TermCell& ok = vt.cell_at(1, 0);
+        const bool text_ok = line0.rfind(L"hello", 0) == 0 && line1.rfind(L"OK", 0) == 0 && ok.bold &&
+                             ok.fg_kind == 1 && ok.fg == 2 && vt.title() == L"My Title" &&
+                             vt.cursor_y() == 1 && vt.cursor_x() == 3;
+        vt.feed("\r\n3\r\n4\r\n5");
+        const bool scroll_ok = vt.scrollback_lines() >= 1 && vt.rows() == 4;
+        vt.scroll_lines(1);
+        const bool offset_ok = vt.scroll_offset() == 1;
+        vt.scroll_to_bottom();
+        vt.feed("\x1b[?1049hALT\x1b[?1049l");
+        const bool alt_ok = !vt.alt_screen() && vt.cell_at(0, 0).ch == L'h';
+        vt.resize(30, 6);
+        r.check("vt_emulator_core", text_ok && scroll_ok && offset_ok && alt_ok && vt.cols() == 30 &&
+                                         vt.rows() == 6 && vt.total_lines() >= 6);
+    }
+
+    // Command-bar button, embedded session, input, Preview toggle persistence, cursor blink,
+    // close X (kills), reopen (fresh), menu modes, exit handling and shutdown cleanup.
+    {
+        AppFixture f;
+        boot(f);
+        ExplorerApp& app = *f.app;
+        app.navigate(docs);
+        app.set_caret_blink_override(0);  // solid cursor during pixel checks (like INFINITE)
+        auto fakes = install_fake_terminals(app);
+        auto* tb = fakes->ps;
+        auto* tcmd = fakes->cmd;
+
+        const int btn_y = cy(app.layout().btn_terminal);
+        const bool btn_geom = !empty_rect(app.layout().btn_terminal) &&
+                              app.layout().btn_terminal.right < app.layout().btn_preview.left &&
+                              app.layout().btn_terminal.left > app.layout().btn_more.right &&
+                              app.hit_test(cx(app.layout().btn_terminal), btn_y).kind == Hit::Kind::CmdTerminal &&
+                              app.hit_test(cx(app.layout().btn_preview), btn_y).kind == Hit::Kind::CmdPreview;
+        click_rect(app, app.layout().btn_terminal);
+        const Layout& L = app.layout();
+        const bool open_ok = app.terminal_pane() && app.terminal_visible() && app.terminal_focused() &&
+                             app.terminal_session_started() && tb->starts.size() == 1 &&
+                             tb->starts[0].shell == TerminalShell::PowerShell && tb->starts[0].cwd == docs &&
+                             tb->starts[0].cols == L.terminal_cols && tb->starts[0].rows == L.terminal_rows &&
+                             L.terminal_cols > 5 && L.terminal_rows > 3 &&
+                             L.terminal_header.top == L.pane.top && L.terminal_close.right == L.pane.right &&
+                             L.terminal_close.top == L.terminal_header.top &&
+                             L.terminal_area.bottom == L.pane.bottom &&
+                             app.hit_test(cx(L.terminal_close), cy(L.terminal_close)).kind == Hit::Kind::TerminalClose &&
+                             app.hit_test(cx(L.terminal_area), cy(L.terminal_area)).kind == Hit::Kind::TerminalPane;
+        tb->emit_and_tick(app, "PS> \x1b[32mOK\x1b[0m\r\n");
+        auto px = render_pixels(app, 1200, 760, 96);
+        int bg_pixels = 0;
+        for (int y = L.terminal_area.top + 2; y < L.terminal_area.bottom - 2; ++y)
+            for (int x = L.terminal_area.left + 2; x < L.terminal_area.right - 2; ++x)
+                if (px[static_cast<size_t>(y) * 1200 + x] == pixel(app.theme().terminal_bg))
+                    ++bg_pixels;
+        const bool paint_ok = bg_pixels > 1000 && vt_contains(app.terminal_screen(), L"PS> OK");
+        r.check("terminal_button_open_paint", btn_geom && open_ok && paint_ok);
+
+        tb->writes.clear();
+        app.char_input(L'd');
+        app.char_input(L'i');
+        app.char_input(L'r');
+        app.key_down(VK_RETURN, false, false, false);
+        app.key_down('A', true, false, false);
+        app.key_down(VK_UP, false, false, false);
+        std::string input;
+        for (const auto& w : tb->writes)
+            input += w;
+        const bool input_ok = input == std::string("dir\r") + std::string(1, '\x01') + "\x1b[A";
+        tb->emit_and_tick(app, "result\r\n");
+        r.check("terminal_embedded_input", input_ok && vt_contains(app.terminal_screen(), L"result") &&
+                                               app.terminal_focused());
+
+        // Preview toggle: hides the terminal without killing it; hidden terminal gets no keys;
+        // toggling Preview off brings the same session (and history) back.
+        const int stops0 = tb->stops;
+        click_rect(app, app.layout().btn_preview);
+        const bool hidden_ok = app.preview_pane() && !app.terminal_visible() && !app.terminal_focused() &&
+                               app.terminal_pane() && app.terminal_session_started() && tb->stops == stops0 &&
+                               tb->starts.size() == 1 && app.layout().pane.right > app.layout().pane.left;
+        tb->writes.clear();
+        app.char_input(L'z');
+        app.key_down('A', true, false, false);
+        const bool no_hidden_input = tb->writes.empty();
+        click_rect(app, app.layout().btn_preview);
+        const bool back_ok = !app.preview_pane() && app.terminal_visible() && app.terminal_focused() &&
+                             app.terminal_session_started() && tb->stops == stops0 && tb->starts.size() == 1 &&
+                             vt_contains(app.terminal_screen(), L"result");
+        // Terminal button itself toggles the pane without killing the process.
+        click_rect(app, app.layout().btn_terminal);
+        const bool hidden2 = !app.terminal_pane() && !app.terminal_visible() && app.terminal_session_started();
+        click_rect(app, app.layout().btn_terminal);
+        const bool shown2 = app.terminal_visible() && app.terminal_focused() && app.terminal_session_started() &&
+                            tb->starts.size() == 1 && tb->stops == stops0;
+        r.check("terminal_preview_toggle_keeps_session", hidden_ok && no_hidden_input && back_ok && hidden2 && shown2);
+
+        // Resize: layout + ConPTY + VT grid stay in sync while terminal is visible.
+        tb->resizes.clear();
+        app.set_size(1000, 700);
+        const bool resized = !tb->resizes.empty() && tb->resizes.back().first == app.layout().terminal_cols &&
+                             tb->resizes.back().second == app.layout().terminal_rows &&
+                             app.terminal_screen().cols() == app.layout().terminal_cols &&
+                             app.terminal_screen().rows() == app.layout().terminal_rows;
+        app.set_size(1200, 760);
+        r.check("terminal_resize_sync", resized && app.terminal_visible());
+
+        // Focus/blink: GetCaretBlinkTime model (override), solid on INFINITE, hidden -> no blink.
+        uint64_t clock = 1000;
+        app.set_animation_clock([&clock]() { return clock; });
+        app.set_caret_blink_override(500);
+        click_rect(app, app.layout().terminal_area);
+        const bool blink_solid0 = app.terminal_focused() && app.caret_blinking() &&
+                                  app.terminal_cursor_visible() && app.caret_visible() == false;
+        clock = 1500;
+        const bool blink_off = !app.terminal_cursor_visible();
+        clock = 2000;
+        const bool blink_on = app.terminal_cursor_visible();
+        clock = 2000;
+        app.char_input(L'a');
+        clock = 2400;
+        const bool typing_resets = app.terminal_cursor_visible();
+        app.set_caret_blink_override(0);  // INFINITE / solid
+        clock = 100000;
+        const bool solid_infinite = app.terminal_cursor_visible() && app.caret_blinking();
+        click_rect(app, app.layout().btn_preview);
+        const bool hidden_no_blink = !app.caret_blinking() && !app.terminal_cursor_blinking();
+        click_rect(app, app.layout().btn_preview);
+        app.set_caret_blink_override(-1);
+        r.check("terminal_cursor_blink_caret_setting", blink_solid0 && blink_off && blink_on && typing_resets &&
+                                                        solid_infinite && hidden_no_blink && app.terminal_focused());
+
+        // Close X kills the session and clears the pane; reopening starts a fresh shell.
+        const int stops_before_close = tb->stops;
+        const RECT close_rect = app.layout().terminal_close;
+        app.mouse_move(cx(close_rect), cy(close_rect));
+        const bool close_hover = app.hit_test(cx(close_rect), cy(close_rect)).kind == Hit::Kind::TerminalClose;
+        click_rect(app, close_rect);
+        const bool close_ok = close_hover && !app.terminal_pane() && !app.terminal_visible() &&
+                              !app.terminal_session_started() && !app.terminal_focused() &&
+                              tb->stops > stops_before_close && empty_rect(app.layout().terminal_area) &&
+                              empty_rect(app.layout().terminal_close);
+        click_rect(app, app.layout().btn_terminal);
+        const bool fresh_ok = tb->starts.size() == 2 && app.terminal_session_started() && app.terminal_visible() &&
+                              tb->starts.back().shell == TerminalShell::PowerShell &&
+                              !vt_contains(app.terminal_screen(), L"result");
+        r.check("terminal_close_kills_reopen_fresh", close_ok && fresh_ok);
+        tb->emit_and_tick(app, "PS_MENU_KEEP\r\n");
+
+        // Right-click menu: two non-admin entries in order, checked state reflects the active mode.
+        click(app, cx(app.layout().btn_terminal), cy(app.layout().btn_terminal), false, false, true);
+        const bool menu_open = !app.menus().empty() && app.menus()[0].kind == MenuKind::TerminalMenu &&
+                               app.menus()[0].items.size() == 2;
+        const Menu* tm = app.menus().empty() ? nullptr : &app.menus()[0];
+        const MenuItem* ps_i = tm ? menu_item_by_label(*tm, L"PowerShell") : nullptr;
+        const MenuItem* term_i = tm ? menu_item_by_label(*tm, L"Terminal") : nullptr;
+        const bool menu_items_ok = menu_open && ps_i && term_i &&
+                                   tm->items[0].label == L"PowerShell" && tm->items[1].label == L"Terminal" &&
+                                   ps_i->checked && !term_i->checked && ps_i->enabled && term_i->enabled;
+        const int ps_stops_before_switch = tb->stops;
+        const size_t ps_starts_before_switch = tb->starts.size();
+        const bool chose_cmd = click_menu_label(app, L"Terminal");
+        const bool cmd_ok = chose_cmd && app.terminal_shell() == TerminalShell::Cmd &&
+                            tcmd->starts.size() == 1 && tcmd->starts[0].shell == TerminalShell::Cmd &&
+                            tcmd->starts[0].cwd == docs && app.terminal_visible() &&
+                            app.terminal_session_started() && app.menus().empty() &&
+                            app.terminal_session_started_for(TerminalShell::PowerShell) &&
+                            tb->stops == ps_stops_before_switch && tb->starts.size() == ps_starts_before_switch &&
+                            !tb->active && tcmd->active;
+        click(app, cx(app.layout().btn_terminal), cy(app.layout().btn_terminal), false, false, true);
+        const MenuItem* term_chk = app.menus().empty() ? nullptr : menu_item_by_label(app.menus()[0], L"Terminal");
+        const MenuItem* ps_chk = app.menus().empty() ? nullptr : menu_item_by_label(app.menus()[0], L"PowerShell");
+        const bool checked_ok = term_chk && ps_chk && term_chk->checked && !ps_chk->checked;
+        const bool chose_ps = click_menu_label(app, L"PowerShell");
+        const bool ps_ok = chose_ps && app.terminal_shell() == TerminalShell::PowerShell &&
+                           tb->starts.size() == ps_starts_before_switch && tb->stops == ps_stops_before_switch &&
+                           app.terminal_session_started_for(TerminalShell::PowerShell) &&
+                           app.terminal_session_started_for(TerminalShell::Cmd) &&
+                           tcmd->starts.size() == 1 && tb->active && !tcmd->active &&
+                           vt_contains(app.terminal_screen(), L"PS_MENU_KEEP") && app.terminal_visible();
+        // Switching back to Terminal reuses the existing cmd session (no restart/kill).
+        click(app, cx(app.layout().btn_terminal), cy(app.layout().btn_terminal), false, false, true);
+        const bool chose_cmd_again = click_menu_label(app, L"Terminal");
+        const bool cmd_reused = chose_cmd_again && app.terminal_shell() == TerminalShell::Cmd &&
+                                tcmd->starts.size() == 1 && app.terminal_session_started_for(TerminalShell::Cmd) &&
+                                app.terminal_session_started_for(TerminalShell::PowerShell) &&
+                                tcmd->active && !tb->active && app.terminal_visible();
+        click(app, cx(app.layout().btn_terminal), cy(app.layout().btn_terminal), false, false, true);
+        const bool chose_ps_again = click_menu_label(app, L"PowerShell");
+        const bool ps_reused = chose_ps_again && app.terminal_shell() == TerminalShell::PowerShell &&
+                               tb->starts.size() == ps_starts_before_switch && tb->active && !tcmd->active &&
+                               vt_contains(app.terminal_screen(), L"PS_MENU_KEEP");
+        r.check("terminal_menu_modes", menu_items_ok && cmd_ok && checked_ok && ps_ok && cmd_reused && ps_reused);
+
+        // Shell exit: active session shows exited state, ignores input; reopening starts fresh
+        // while the other mode's live session stays untouched.
+        const size_t starts_before_exit = tb->starts.size();
+        const int cmd_stops_before_exit = tcmd->stops;
+        const int cmd_starts_before_exit = static_cast<int>(tcmd->starts.size());
+        tb->simulate_exit(app);
+        const bool exited_ok = app.terminal_exited() && app.terminal_visible() && !app.caret_blinking();
+        tb->writes.clear();
+        app.char_input(L'q');
+        app.key_down(VK_RETURN, false, false, false);
+        const bool exited_no_input = tb->writes.empty();
+        click_rect(app, app.layout().btn_terminal);
+        const bool exited_hidden = !app.terminal_pane();
+        click_rect(app, app.layout().btn_terminal);
+        const bool exited_reopen = !app.terminal_exited() && app.terminal_session_started() &&
+                                   tb->starts.size() == starts_before_exit + 1 && app.terminal_visible() &&
+                                   app.terminal_session_started_for(TerminalShell::Cmd) &&
+                                   tcmd->stops == cmd_stops_before_exit &&
+                                   static_cast<int>(tcmd->starts.size()) == cmd_starts_before_exit;
+        const int stops_before_shutdown = tb->stops;
+        const int cmd_stops_before_shutdown = tcmd->stops;
+        app.shutdown();
+        const bool shutdown_ok = tb->stops > stops_before_shutdown && tcmd->stops > cmd_stops_before_shutdown &&
+                                 !app.terminal_session_started_for(TerminalShell::PowerShell) &&
+                                 !app.terminal_session_started_for(TerminalShell::Cmd);
+        r.check("terminal_exit_and_shutdown", exited_ok && exited_no_input && exited_hidden && exited_reopen &&
+                                                  shutdown_ok);
+    }
+
+    // Both non-admin menu entries open/switch an embedded session in the right pane and keep
+    // per-mode sessions alive (no external windows; admin entries are intentionally absent).
+    {
+        AppFixture f;
+        boot(f);
+        ExplorerApp& app = *f.app;
+        app.navigate(docs);
+        app.set_caret_blink_override(0);
+        auto fakes = install_fake_terminals(app);
+        auto* tb = fakes->ps;
+        auto* tcmd = fakes->cmd;
+        auto* tpsa = fakes->ps_admin;
+        auto* tcmda = fakes->cmd_admin;
+        const auto open_menu = [&]() {
+            click(app, cx(app.layout().btn_terminal), cy(app.layout().btn_terminal), false, false, true);
+        };
+        open_menu();
+        const bool menu_unchecked = !app.menus().empty() && app.menus()[0].items.size() == 2 &&
+                                    !menu_item_by_label(app.menus()[0], L"Terminal")->checked &&
+                                    !menu_item_by_label(app.menus()[0], L"PowerShell")->checked;
+        const bool chose_term = click_menu_label(app, L"Terminal");
+        const bool terminal_embedded = chose_term && app.terminal_mode() == TerminalMode::Terminal &&
+                                       app.terminal_visible() && tcmd->starts.size() == 1 &&
+                                       tcmd->starts[0].shell == TerminalShell::Cmd && tb->starts.empty();
+        open_menu();
+        const MenuItem* t_chk = app.menus().empty() ? nullptr : menu_item_by_label(app.menus()[0], L"Terminal");
+        const bool term_checked = t_chk && t_chk->checked;
+        const bool chose_ps = click_menu_label(app, L"PowerShell");
+        const bool ps_embedded = chose_ps && app.terminal_mode() == TerminalMode::PowerShell &&
+                                 tb->starts.size() == 1 && tcmd->starts.size() == 1 &&
+                                 app.terminal_session_started_for(TerminalShell::Cmd) && !tcmd->active &&
+                                 app.terminal_visible();
+        open_menu();
+        const bool back_to_term = click_menu_label(app, L"Terminal") &&
+                                  app.terminal_mode() == TerminalMode::Terminal && tcmd->starts.size() == 1 &&
+                                  tcmd->active && !tb->active &&
+                                  app.terminal_session_started_for(TerminalShell::PowerShell);
+        open_menu();
+        const bool ps_reused = click_menu_label(app, L"PowerShell") &&
+                               app.terminal_mode() == TerminalMode::PowerShell && tb->starts.size() == 1 &&
+                               tb->active && !tcmd->active &&
+                               app.terminal_session_started_for(TerminalShell::Cmd);
+        const int ps_stops_before_x = tb->stops;
+        const int cmd_stops_before_x = tcmd->stops;
+        click_rect(app, app.layout().terminal_close);
+        const bool close_all = !app.terminal_pane() && !app.terminal_session_started_for_mode(TerminalMode::PowerShell) &&
+                               !app.terminal_session_started_for_mode(TerminalMode::Terminal) &&
+                               tb->stops > ps_stops_before_x && tcmd->stops > cmd_stops_before_x;
+        open_menu();
+        const bool ps_fresh = click_menu_label(app, L"PowerShell") &&
+                              app.terminal_mode() == TerminalMode::PowerShell && app.terminal_visible() &&
+                              tb->starts.size() == 2 && tb->active;
+        const int ps_stops_before_shutdown = tb->stops;
+        const int cmd_stops_before_shutdown = tcmd->stops;
+        app.shutdown();
+        const bool shutdown_ok = tb->stops > ps_stops_before_shutdown &&
+                                 tcmd->stops > cmd_stops_before_shutdown && tpsa->starts.empty() &&
+                                 tcmda->starts.empty();
+        r.check("terminal_embedded_nonadmin_and_admin_sessions",
+                menu_unchecked && terminal_embedded && term_checked && ps_embedded && back_to_term &&
+                    ps_reused && close_all && ps_fresh && shutdown_ok);
+    }
+
+    // DEV: the menu exposes only the two embedded non-admin entries; no helper process starts.
+    {
+        AppFixture f;
+        boot(f, 1200, 760, 96, 1, true, true);
+        ExplorerApp& app = *f.app;
+        app.navigate(docs);
+        auto fakes = install_fake_terminals(app);
+        auto* tb = fakes->ps;
+        auto* tpsa = fakes->ps_admin;
+        auto* tcmda = fakes->cmd_admin;
+        click(app, cx(app.layout().btn_terminal), cy(app.layout().btn_terminal), false, false, true);
+        const Menu* tm = app.menus().empty() ? nullptr : &app.menus()[0];
+        const MenuItem* ps = tm ? menu_item_by_label(*tm, L"PowerShell") : nullptr;
+        const MenuItem* term = tm ? menu_item_by_label(*tm, L"Terminal") : nullptr;
+        const bool dev_menu = tm && tm->kind == MenuKind::TerminalMenu && tm->items.size() == 2 && ps && term &&
+                              !menu_item_by_label(*tm, L"PowerShell (Admin)") &&
+                              !menu_item_by_label(*tm, L"Terminal (Admin)") && ps->enabled && term->enabled;
+        const bool opened = click_menu_label(app, L"PowerShell") && app.terminal_visible() &&
+                            tb->starts.size() == 1;
+        app.shutdown();
+        r.check("terminal_admin_dev_fail_closed",
+                dev_menu && opened && tpsa->starts.empty() && tcmda->starts.empty());
+    }
+
+    // Start failure: shows a clear error state instead of a blank terminal; retry keeps trying.
+    {
+        AppFixture f;
+        boot(f);
+        ExplorerApp& app = *f.app;
+        app.navigate(docs);
+        auto fakes = install_fake_terminals(app);
+        auto* tb = fakes->ps;
+        tb->start_ok = false;
+        click_rect(app, app.layout().btn_terminal);
+        const bool failed_ok = app.terminal_visible() && !app.terminal_session_started() &&
+                               app.terminal_error() == tb->start_error && !app.caret_blinking();
+        click_rect(app, app.layout().btn_terminal);
+        click_rect(app, app.layout().btn_terminal);
+        const bool retry_ok = tb->starts.size() == 2 && app.terminal_error() == tb->start_error;
+        r.check("terminal_start_failure_state", failed_ok && retry_ok);
+        app.shutdown();
+    }
+
+    // New-session cwd always follows the active tab's real folder (or the profile fallback for
+    // shell roots like This PC); an existing session keeps its cwd across navigation/tabs.
+    {
+        AppFixture f;
+        boot(f);
+        ExplorerApp& app = *f.app;
+        auto fakes = install_fake_terminals(app);
+        auto* tb = fakes->ps;
+        app.navigate(docs);
+        click_rect(app, app.layout().btn_terminal);
+        const bool first_cwd = tb->starts.size() == 1 && tb->starts[0].cwd == docs;
+        app.navigate(home + L"\\Pictures");
+        const bool alive_keeps_cwd = app.terminal_session_started() && tb->starts.size() == 1 &&
+                                     tb->starts[0].cwd == docs && app.terminal_visible();
+        click_rect(app, app.layout().terminal_close);
+        click_rect(app, app.layout().btn_terminal);
+        const bool reopen_cwd = tb->starts.size() == 2 && tb->starts[1].cwd == home + L"\\Pictures";
+        click_rect(app, app.layout().terminal_close);
+        app.navigate(core::kThisPcPath);
+        click_rect(app, app.layout().btn_terminal);
+        const bool fallback_ok = tb->starts.size() == 3 && tb->starts[2].cwd == home;
+        const std::wstring& face = app.fonts().terminal.face;
+        const bool mono_face = face == L"Cascadia Mono" || face == L"Cascadia Code" ||
+                               face == L"Consolas" || face == L"Segoe UI";
+        const bool fonts_ok = face == app.fonts().terminal_bold.face && mono_face &&
+                              app.fonts().terminal.weight == 400 && app.fonts().terminal_bold.weight == 600 &&
+                              app.fonts().terminal.pixel_size == app.fonts().terminal_bold.pixel_size &&
+                              app.layout().terminal_cell_h > 0 && app.layout().terminal_cols > 10;
+        r.check("terminal_cwd_tracks_tab_and_profile_fallback", first_cwd && alive_keeps_cwd && reopen_cwd &&
+                                                                      fallback_ok);
+        r.check("terminal_cascadia_mono_font", fonts_ok);
+        app.shutdown();
+    }
+}
+
 void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
 {
     FlowReport report;
@@ -8046,6 +9624,12 @@ void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
     } else if (name == L"thispc_usage") {
         report.flow = "thispc_usage";
         flow_thispc_usage(report);
+    } else if (name == L"recyclebin") {
+        report.flow = "recyclebin";
+        flow_recycle_bin(report);
+    } else if (name == L"terminal") {
+        report.flow = "terminal";
+        flow_terminal(report);
     }
     reports.push_back(report);
 }
@@ -8059,7 +9643,8 @@ int run_flows(const std::filesystem::path& out_dir, const std::wstring& selector
                                       L"selection", L"marquee", L"icons", L"theme", L"fileops", L"context",
                                       L"delete", L"settings", L"folder_options", L"state_machine", L"lightlink",
                                       L"columns", L"preview", L"edit_context", L"folder_size",
-                                      L"pin_drag", L"quick_access", L"content_view", L"thispc_usage" };
+                                      L"pin_drag", L"quick_access", L"content_view", L"thispc_usage",
+                                      L"recyclebin", L"terminal" };
     if (selector == L"all" || selector.empty()) {
         for (const wchar_t* flow : kFlows)
             run_flow(flow, reports);
@@ -8084,11 +9669,488 @@ int run_flows(const std::filesystem::path& out_dir, const std::wstring& selector
     return failures > 0 ? 1 : 0;
 }
 
+// ---------------------------------------------------------------------------
+// Memory / GDI / handle leak harness (--leaks)
+// ---------------------------------------------------------------------------
+
+struct LeakMetrics {
+    uint64_t priv_bytes = 0;
+    uint64_t ws_bytes = 0;
+    DWORD handles = 0;
+    DWORD gdi = 0;
+    DWORD user = 0;
+    DWORD threads = 0;
+};
+
+LeakMetrics leak_metrics_self()
+{
+    LeakMetrics m;
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+                             sizeof(pmc))) {
+        m.priv_bytes = static_cast<uint64_t>(pmc.PrivateUsage);
+        m.ws_bytes = static_cast<uint64_t>(pmc.WorkingSetSize);
+    }
+    GetProcessHandleCount(GetCurrentProcess(), &m.handles);
+    m.gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    m.user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 te{};
+        te.dwSize = sizeof(te);
+        const DWORD pid = GetCurrentProcessId();
+        if (Thread32First(snap, &te)) {
+            do {
+                if (te.th32OwnerProcessID == pid)
+                    ++m.threads;
+            } while (Thread32Next(snap, &te));
+        }
+        CloseHandle(snap);
+    }
+    return m;
+}
+
+void print_leak_metric(const char* tag, int batch, int iterations, const LeakMetrics& m,
+                       const LeakMetrics& base)
+{
+    const long long d_priv = static_cast<long long>(m.priv_bytes) - static_cast<long long>(base.priv_bytes);
+    const long long d_ws = static_cast<long long>(m.ws_bytes) - static_cast<long long>(base.ws_bytes);
+    const long long d_handles = static_cast<long long>(m.handles) - static_cast<long long>(base.handles);
+    const long long d_gdi = static_cast<long long>(m.gdi) - static_cast<long long>(base.gdi);
+    const long long d_user = static_cast<long long>(m.user) - static_cast<long long>(base.user);
+    std::printf("LEAK_METRIC %s batch=%d iterations=%d priv_bytes=%llu d_priv=%lld ws_bytes=%llu "
+                "d_ws=%lld handles=%lu d_handles=%lld gdi=%lu d_gdi=%lld user=%lu d_user=%lld threads=%lu\n",
+                tag, batch, iterations, static_cast<unsigned long long>(m.priv_bytes), d_priv,
+                static_cast<unsigned long long>(m.ws_bytes), d_ws,
+                static_cast<unsigned long>(m.handles), d_handles, static_cast<unsigned long>(m.gdi), d_gdi,
+                static_cast<unsigned long>(m.user), d_user, static_cast<unsigned long>(m.threads));
+}
+
+const wchar_t* const kLeakScreens[] = {
+    L"thispc", L"folder", L"details", L"details_group", L"more_menu", L"pictures_preview",
+    L"settings", L"folder_options_general", L"search_results", L"content_mixed", L"thispc_usage",
+    L"recyclebin", L"context_modern", L"submenu", L"columns_more", L"tiles", L"list", L"content",
+    L"medium", L"small", L"xl", L"rename", L"group_grid", L"home", L"marquee", L"caption_hover",
+    L"sidebar_resized", L"details_columns", L"large_generic", L"edit_menu", L"folder_size",
+    L"zip_actions", L"thispc_usage_hover", L"thispc_usage_largest", L"column_menu",
+};
+
+// One screen paint path (real ExplorerApp paint into a DIB section, then freed).
+uint64_t leak_screen_workload(int i)
+{
+    const std::wstring screen = kLeakScreens[static_cast<size_t>(i) % std::size(kLeakScreens)];
+    const bool narrow = screen == L"details_hscroll";
+    const int dpi = 96;
+    const int w = narrow ? MulDiv(640, dpi, 96) : MulDiv(1200, dpi, 96);
+    const int h = narrow ? MulDiv(520, dpi, 96) : MulDiv(760, dpi, 96);
+    AppFixture f;
+    boot(f, w, h, dpi, (i % 2) ? 2 : 1);
+    if (!setup_screen(f, screen))
+        return 0;
+    f.app->finish_menu_animations();
+    const auto pixels = render_pixels(*f.app, w, h, dpi);
+    f.app->shutdown();
+    f.app.reset();
+    return pixels.size();
+}
+
+// One representative interaction/lifecycle cycle on a fresh app instance.
+uint64_t leak_action_workload(int i)
+{
+    AppFixture f;
+    boot(f, 1200, 760, 96, (i % 2) ? 2 : 1);
+    ExplorerApp& app = *f.app;
+    tests::FakePlatform& fake = f.fake;
+    (void)fake;
+    const std::wstring home = L"C:\\Users\\Alex";
+    uint64_t sink = 0;
+    auto paint = [&]() {
+        const auto px = render_pixels(app, 1200, 760, 96);
+        sink += px.size();
+    };
+    auto esc = [&]() { app.key_down(VK_ESCAPE, false, false, false); };
+
+    paint();
+    app.navigate(home + L"\\Documents");
+    paint();
+    // Preview pane + selection + hover paint paths.
+    app.navigate(home + L"\\Pictures");
+    click_rect(app, app.layout().btn_preview);
+    click_item(app, 0);
+    paint();
+    click_rect(app, app.layout().btn_preview);
+    paint();
+
+    // Menus open/close (view / sort / more) with animation + paint.
+    click_rect(app, app.layout().btn_view);
+    paint();
+    esc();
+    click_rect(app, app.layout().btn_sort);
+    paint();
+    esc();
+    click_rect(app, app.layout().btn_more);
+    paint();
+    esc();
+
+    // View / sort / group switches.
+    menu_choose(app, app.layout().btn_view, { L"Details" });
+    paint();
+    menu_choose(app, app.layout().btn_sort, { L"More", L"Size" });
+    paint();
+    menu_choose(app, app.layout().btn_sort, { L"Group by", L"Type" });
+    paint();
+    menu_choose(app, app.layout().btn_sort, { L"Group by", L"(None)" });
+    paint();
+
+    // Selection, checkboxes path, search typing.
+    click_item(app, 0);
+    click_item(app, 1, true, false);
+    paint();
+    app.key_down('A', true, false, false);
+    paint();
+    esc();
+    app.key_down(VK_F3, false, false, false);
+    type_text(app, L"a");
+    paint();
+    esc();
+    paint();
+
+    // Tabs: new / navigate / switch / close / reopen.
+    app.new_tab();
+    app.navigate(home);
+    paint();
+    app.activate_tab(0);
+    paint();
+    app.activate_tab(1);
+    paint();
+    app.close_tab(1);
+    paint();
+    app.key_down('T', true, true, false);
+    paint();
+
+    // History + refresh.
+    app.go_back();
+    app.go_forward();
+    app.refresh();
+    paint();
+
+    // Settings overlay, font/toggle changes, theme switch.
+    app.open_settings();
+    paint();
+    click_rect(app, app.layout().settings_font_buttons[0]);
+    paint();
+    click_rect(app, app.layout().settings_toggle_rows[0]);
+    paint();
+    app.close_settings();
+    app.system_theme_changed();
+    paint();
+
+    // Folder Options dialog pages.
+    app.open_folder_options();
+    paint();
+    app.folder_options_select_tab(1);
+    paint();
+    app.close_folder_options();
+    paint();
+
+    // Context menu / delete seam / inline rename / new folder.
+    app.navigate(home + L"\\Documents");
+    paint();
+    click_item(app, 0, false, false, true);
+    paint();
+    esc();
+    paint();
+    app.key_down(VK_DELETE, false, false, false);
+    paint();
+    app.key_down(VK_F2, false, false, false);
+    type_text(app, L"x");
+    paint();
+    esc();
+    paint();
+    menu_choose(app, app.layout().btn_new, { L"Folder" });
+    paint();
+    esc();
+    paint();
+
+    // Internal Recycle Bin view.
+    app.navigate(core::kRecycleBinPath);
+    paint();
+    app.navigate(home);
+    paint();
+
+    app.shutdown();
+    f.app.reset();
+    return sink;
+}
+
+int run_leaks(const std::filesystem::path& out_dir, const std::wstring& selector);
+
+bool run_leaks_process(const std::filesystem::path& out_dir);
+
+int run_leaks_mode(const std::filesystem::path& out_dir, const std::wstring& selector)
+{
+    if (selector == L"process")
+        return run_leaks_process(out_dir) ? 0 : 1;
+    return run_leaks(out_dir, selector);
+}
+
+int run_leaks(const std::filesystem::path& out_dir, const std::wstring& selector)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    const bool full = selector == L"full";
+    const int warmup = full ? 4 : 2;
+    const int batches = full ? 6 : 4;
+    const int per_batch = full ? 4 : 3;
+    std::printf("LEAK_START mode=%s warmup=%d batches=%d iterations_per_batch=%d screens=%zu\n",
+                full ? "full" : "quick", warmup, batches, per_batch, std::size(kLeakScreens));
+    std::fflush(stdout);
+
+    uint64_t sink = 0;
+    int iterations = 0;
+    auto iteration = [&](int n) {
+        sink += leak_screen_workload(n);
+        sink += leak_action_workload(n);
+        ++iterations;
+    };
+    for (int i = 0; i < warmup; ++i)
+        iteration(i);
+    const LeakMetrics base = leak_metrics_self();
+    print_leak_metric("BASELINE", 0, iterations, base, base);
+    std::fflush(stdout);
+
+    const uint64_t max_priv_growth = (full ? 12u : 8u) * 1024u * 1024u;
+    const long long max_gdi_delta = 2;
+    const long long max_user_delta = 2;
+    const long long max_handle_delta = 16;
+    long long worst_gdi = 0, worst_user = 0, worst_handles = 0;
+    long long final_priv_delta = 0;
+    int failures = 0;
+    int checks = 0;
+    for (int b = 1; b <= batches; ++b) {
+        for (int k = 0; k < per_batch; ++k)
+            iteration(warmup + (b - 1) * per_batch + k);
+        const LeakMetrics m = leak_metrics_self();
+        print_leak_metric("BATCH", b, iterations, m, base);
+        std::fflush(stdout);
+        const long long d_gdi = static_cast<long long>(m.gdi) - static_cast<long long>(base.gdi);
+        const long long d_user = static_cast<long long>(m.user) - static_cast<long long>(base.user);
+        const long long d_handles = static_cast<long long>(m.handles) - static_cast<long long>(base.handles);
+        worst_gdi = std::max(worst_gdi, d_gdi);
+        worst_user = std::max(worst_user, d_user);
+        worst_handles = std::max(worst_handles, d_handles);
+        final_priv_delta = static_cast<long long>(m.priv_bytes) - static_cast<long long>(base.priv_bytes);
+        if (b == batches) {
+            ++checks;
+            if (d_gdi > max_gdi_delta) {
+                ++failures;
+                std::printf("LEAK_FAIL check=gdi_growth delta=%lld limit=%lld\n", d_gdi, max_gdi_delta);
+            }
+            ++checks;
+            if (d_user > max_user_delta) {
+                ++failures;
+                std::printf("LEAK_FAIL check=user_growth delta=%lld limit=%lld\n", d_user, max_user_delta);
+            }
+            ++checks;
+            if (d_handles > max_handle_delta) {
+                ++failures;
+                std::printf("LEAK_FAIL check=handle_growth delta=%lld limit=%lld\n", d_handles,
+                            max_handle_delta);
+            }
+            ++checks;
+            if (m.priv_bytes > base.priv_bytes + max_priv_growth) {
+                ++failures;
+                std::printf("LEAK_FAIL check=private_bytes_growth delta=%lld limit=%llu\n", final_priv_delta,
+                            static_cast<unsigned long long>(max_priv_growth));
+            }
+        }
+    }
+    ++checks;
+    if (sink == 0) {
+        ++failures;
+        std::printf("LEAK_FAIL check=workload_executed sink=0\n");
+    }
+    const bool ok = failures == 0;
+    std::printf("LEAK_DONE iterations=%d baseline_priv=%llu final_priv=%llu final_d_priv=%lld "
+                "gdi=%ld->%ld d_gdi=%lld user=%ld->%ld d_user=%lld handles=%lu->%lu d_handles=%lld "
+                "checks=%d failures=%d\n",
+                iterations, static_cast<unsigned long long>(base.priv_bytes),
+                static_cast<unsigned long long>(base.priv_bytes + final_priv_delta), final_priv_delta,
+                static_cast<long>(base.gdi), static_cast<long>(base.gdi + worst_gdi), worst_gdi,
+                static_cast<long>(base.user), static_cast<long>(base.user + worst_user), worst_user,
+                static_cast<unsigned long>(base.handles),
+                static_cast<unsigned long>(base.handles + worst_handles), worst_handles, checks, failures);
+    if (ok)
+        std::printf("LEAK_OK iterations=%d d_priv=%lld worst_d_gdi=%lld worst_d_user=%lld worst_d_handles=%lld\n",
+                    iterations, final_priv_delta, worst_gdi, worst_user, worst_handles);
+    else
+        std::printf("LEAK_FAILED iterations=%d failures=%d\n", iterations, failures);
+    return ok ? 0 : 1;
+}
+
+// ---- Optional DEV real-process open/close smoke (isolated DEV data; restores DEV settings) ----
+
+struct LeakProcessWindowFind {
+    DWORD pid = 0;
+    HWND hwnd = nullptr;
+};
+
+BOOL CALLBACK leak_process_enum_proc(HWND hwnd, LPARAM lp)
+{
+    auto* find = reinterpret_cast<LeakProcessWindowFind*>(lp);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != find->pid)
+        return TRUE;
+    wchar_t cls[128]{};
+    GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+    if (wcscmp(cls, L"LightExplorerDevWindow") == 0 || wcscmp(cls, L"LightExplorerPickerDevWindow") == 0) {
+        find->hwnd = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+std::wstring leak_env_wide(const wchar_t* name)
+{
+    wchar_t buf[32768]{};
+    const DWORD n = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
+    return (n > 0 && n < std::size(buf)) ? std::wstring(buf, n) : std::wstring();
+}
+
+bool run_leaks_process(const std::filesystem::path& out_dir)
+{
+    if (FindWindowW(L"LightExplorerDevWindow", nullptr) || FindWindowW(L"LightExplorerPickerDevWindow", nullptr)) {
+        std::printf("LEAK_PROCESS_SKIP reason=dev_window_running\n");
+        return true;
+    }
+    const std::filesystem::path exe = std::filesystem::path(L"build") / L"LightExplorer-DEV.exe";
+    if (!std::filesystem::exists(exe)) {
+        std::printf("LEAK_PROCESS_FAIL reason=missing_exe path=build\\LightExplorer-DEV.exe\n");
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    const std::wstring exe_abs = std::filesystem::absolute(exe, ec).wstring();
+    const std::wstring dir_abs = std::filesystem::absolute(out_dir, ec).wstring();
+
+    // Back up/restore DEV settings so the smoke never clobbers the developer's DEV session.
+    const std::wstring dev_dir = leak_env_wide(L"LOCALAPPDATA") + L"\\LightExplorer-DEV";
+    const std::wstring settings_path = dev_dir + L"\\settings.ini";
+    const std::wstring backup_path = dev_dir + L"\\settings.ini.leakbak";
+    const bool had_settings = GetFileAttributesW(settings_path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (had_settings)
+        CopyFileW(settings_path.c_str(), backup_path.c_str(), FALSE);
+    else
+        DeleteFileW(backup_path.c_str());
+
+    auto restore_settings = [&]() {
+        if (had_settings) {
+            CopyFileW(backup_path.c_str(), settings_path.c_str(), FALSE);
+            DeleteFileW(backup_path.c_str());
+        } else {
+            DeleteFileW(settings_path.c_str());
+            DeleteFileW(backup_path.c_str());
+        }
+    };
+
+    int failures = 0;
+    int cycles = 3;
+    for (int cycle = 1; cycle <= cycles; ++cycle) {
+        std::wstring cmd = L"\"" + exe_abs + L"\" --dev --new-window --path \"" + dir_abs + L"\"";
+        std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
+        mutable_cmd.push_back(L'\0');
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(exe_abs.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                            dir_abs.c_str(), &si, &pi)) {
+            std::printf("LEAK_PROCESS_FAIL cycle=%d start_error=%lu\n", cycle, GetLastError());
+            ++failures;
+            break;
+        }
+        LeakProcessWindowFind find;
+        find.pid = pi.dwProcessId;
+        const uint64_t start = GetTickCount64();
+        while (!find.hwnd && GetTickCount64() - start < 15000) {
+            EnumWindows(leak_process_enum_proc, reinterpret_cast<LPARAM>(&find));
+            if (!find.hwnd) {
+                if (WaitForSingleObject(pi.hProcess, 40) == WAIT_OBJECT_0)
+                    break;
+            }
+        }
+        if (!find.hwnd) {
+            DWORD code = 0;
+            GetExitCodeProcess(pi.hProcess, &code);
+            std::printf("LEAK_PROCESS_FAIL cycle=%d reason=no_window exit_code=%lu\n", cycle, code);
+            ++failures;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            break;
+        }
+        // Let the first frame settle, then sample the process health.
+        Sleep(350);
+        LeakMetrics m;
+        HANDLE proc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pi.dwProcessId);
+        if (proc) {
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            pmc.cb = sizeof(pmc);
+            if (GetProcessMemoryInfo(proc, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+                m.priv_bytes = static_cast<uint64_t>(pmc.PrivateUsage);
+                m.ws_bytes = static_cast<uint64_t>(pmc.WorkingSetSize);
+            }
+            GetProcessHandleCount(proc, &m.handles);
+            m.gdi = GetGuiResources(proc, GR_GDIOBJECTS);
+            m.user = GetGuiResources(proc, GR_USEROBJECTS);
+            CloseHandle(proc);
+        }
+        PostMessageW(find.hwnd, WM_CLOSE, 0, 0);
+        const DWORD wait = WaitForSingleObject(pi.hProcess, 10000);
+        DWORD exit_code = 1;
+        if (wait == WAIT_OBJECT_0) {
+            GetExitCodeProcess(pi.hProcess, &exit_code);
+        } else {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+            std::printf("LEAK_PROCESS_FAIL cycle=%d reason=close_timeout pid=%lu\n", cycle, pi.dwProcessId);
+            ++failures;
+        }
+        const bool ok = wait == WAIT_OBJECT_0 && exit_code == 0;
+        if (!ok && wait == WAIT_OBJECT_0) {
+            std::printf("LEAK_PROCESS_FAIL cycle=%d reason=exit_code exit_code=%lu\n", cycle, exit_code);
+            ++failures;
+        }
+        std::printf("LEAK_PROCESS cycle=%d pid=%lu priv_bytes=%llu ws_bytes=%llu handles=%lu gdi=%lu "
+                    "user=%lu exit_code=%lu ok=%d\n",
+                    cycle, pi.dwProcessId, static_cast<unsigned long long>(m.priv_bytes),
+                    static_cast<unsigned long long>(m.ws_bytes), static_cast<unsigned long>(m.handles),
+                    static_cast<unsigned long>(m.gdi), static_cast<unsigned long>(m.user), exit_code,
+                    ok ? 1 : 0);
+        std::fflush(stdout);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (!ok)
+            break;
+        Sleep(150);
+    }
+    restore_settings();
+    if (failures == 0) {
+        std::printf("LEAK_PROCESS_OK cycles=%d\n", cycles);
+        return true;
+    }
+    std::printf("LEAK_PROCESS_FAILED failures=%d\n", failures);
+    return false;
+}
+
 void print_usage()
 {
     std::printf("usage:\n"
                 "  LightExplorerRender --render <out_dir> [screen|all]\n"
-                "  LightExplorerRender --flows <out_dir> [flow|all]\n");
+                "  LightExplorerRender --flows <out_dir> [flow|all]\n"
+                "  LightExplorerRender --leaks <out_dir> [quick|full|process]\n");
 }
 
 }  // namespace
@@ -8102,7 +10164,7 @@ int wmain(int argc, wchar_t** argv)
     const std::wstring mode = argv[1];
     const std::filesystem::path out_dir = argv[2];
     const std::wstring selector = argc >= 4 ? argv[3] : L"";
-    if (mode != L"--render" && mode != L"--flows") {
+    if (mode != L"--render" && mode != L"--flows" && mode != L"--leaks") {
         print_usage();
         return 1;
     }
@@ -8116,8 +10178,10 @@ int wmain(int argc, wchar_t** argv)
     int rc = 1;
     if (mode == L"--render")
         rc = run_render(out_dir, selector);
-    else
+    else if (mode == L"--flows")
         rc = run_flows(out_dir, selector);
+    else
+        rc = run_leaks_mode(out_dir, selector);
     text_shutdown();
     if (SUCCEEDED(com))
         CoUninitialize();

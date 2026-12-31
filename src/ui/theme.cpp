@@ -567,6 +567,24 @@ Theme make_theme(bool dark, COLORREF system_accent, const TitleTint& wallpaper_t
     t.cat_development = RGB(42, 157, 143);
     t.cat_design = RGB(181, 101, 29);
     t.cat_other = RGB(154, 160, 166);
+    // Embedded terminal pane: dark console surface in both app themes so ANSI output stays
+    // legible regardless of the file manager palette.
+    t.terminal_bg = RGB(12, 12, 12);
+    t.terminal_fg = RGB(204, 204, 204);
+    t.terminal_cursor = RGB(245, 245, 245);
+    t.terminal_header_bg = RGB(32, 32, 32);
+    t.terminal_header_text = RGB(230, 230, 230);
+    t.terminal_header_border = RGB(56, 56, 56);
+    t.terminal_exited = RGB(150, 150, 150);
+    t.terminal_scrollbar = RGB(96, 96, 96);
+    static const COLORREF ansi[16] = {
+        RGB(12, 12, 12),   RGB(197, 15, 31),  RGB(19, 161, 14),  RGB(193, 156, 0),
+        RGB(0, 55, 218),   RGB(136, 23, 152), RGB(58, 150, 221), RGB(204, 204, 204),
+        RGB(118, 118, 118), RGB(231, 72, 86), RGB(22, 198, 12),  RGB(249, 241, 165),
+        RGB(59, 120, 255), RGB(180, 0, 158),  RGB(97, 214, 214), RGB(242, 242, 242),
+    };
+    for (int i = 0; i < 16; ++i)
+        t.terminal_ansi[i] = ansi[i];
     return t;
 }
 

@@ -43,6 +43,7 @@ constexpr wchar_t Picture = L'\uE8B9';        // image frame (Set as background)
 constexpr wchar_t RotateLeft = L'\uE7A7';     // curved arrow left
 constexpr wchar_t RotateRight = L'\uE7A6';    // curved arrow right
 constexpr wchar_t ZipFolder = L'\uF012';      // zipped folder (Extract all)
+constexpr wchar_t Terminal = L'\uE756';       // command prompt / terminal
 }  // namespace glyph
 
 // Reference icon set (EXPLORER_UI_SPEC.md §17) drawn as vector line art so it stays crisp

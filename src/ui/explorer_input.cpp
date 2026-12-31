@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cwctype>
 
 #include "core/update.h"
 #include "metrics.h"
@@ -266,9 +267,13 @@ Hit ExplorerApp::hit_test(int x, int y) const
         return Hit{ Hit::Kind::Crumb, -1 };
     for (size_t i = 0; i < layout_.crumbs.size(); ++i) {
         const Crumb& c = layout_.crumbs[i];
+        if (c.has_chevron && pt_in(c.chevron, x, y))
+            return Hit{ Hit::Kind::CrumbChevron, static_cast<int>(i) };
         if (!c.is_ellipsis && !c.path.empty() && pt_in(c.rect, x, y))
             return Hit{ Hit::Kind::Crumb, static_cast<int>(i) };
     }
+    if (pt_in(layout_.crumb_trailing_chevron, x, y))
+        return Hit{ Hit::Kind::CrumbChevron, static_cast<int>(layout_.crumbs.size()) };
     if (pt_in(layout_.address, x, y)) return Hit{ Hit::Kind::Address, -1 };
 
     // Command bar (disabled actions are not hit-testable: no hover/pressed highlight).
@@ -292,7 +297,13 @@ Hit ExplorerApp::hit_test(int x, int y) const
         return Hit{ Hit::Kind::CmdSort, -1 };
     if (rect_has_area(layout_.btn_view) && pt_in(layout_.btn_view, x, y))
         return Hit{ Hit::Kind::CmdView, -1 };
+    if (cmd_empty_bin_enabled() && pt_in(layout_.btn_empty_bin, x, y))
+        return Hit{ Hit::Kind::CmdEmptyBin, -1 };
+    if (cmd_restore_all_enabled() && pt_in(layout_.btn_restore_all, x, y))
+        return Hit{ Hit::Kind::CmdRestoreAll, -1 };
     if (pt_in(layout_.btn_more, x, y)) return Hit{ Hit::Kind::CmdMore, -1 };
+    if (rect_has_area(layout_.btn_terminal) && pt_in(layout_.btn_terminal, x, y))
+        return Hit{ Hit::Kind::CmdTerminal, -1 };
     if (pt_in(layout_.btn_preview, x, y)) return Hit{ Hit::Kind::CmdPreview, -1 };
 
     // Navigation pane (divider hot zone wins over the row edge/content beside it).
@@ -315,6 +326,9 @@ Hit ExplorerApp::hit_test(int x, int y) const
         if (pt_in(layout_.preview_prev, x, y)) return Hit{ Hit::Kind::PreviewPrev, -1 };
         if (pt_in(layout_.preview_next, x, y)) return Hit{ Hit::Kind::PreviewNext, -1 };
     }
+    if (terminal_visible() && rect_has_area(layout_.terminal_header) &&
+        pt_in(layout_.terminal_close, x, y))
+        return Hit{ Hit::Kind::TerminalClose, -1 };
 
     // Content items (virtualized layout rects, local coordinates).
     if (rect_has_area(layout_.scrollbar_thumb) && pt_in(layout_.scrollbar_track, x, y))
@@ -345,7 +359,9 @@ Hit ExplorerApp::hit_test(int x, int y) const
         return idx >= 0 ? Hit{ Hit::Kind::Item, idx } : Hit{};
     }
 
-    // Right pane (preview) owns focus clicks; arrows are matched above.
+    // Right pane (terminal / preview) owns focus clicks; close X and arrows are matched above.
+    if (terminal_visible() && pt_in(layout_.terminal_area, x, y))
+        return Hit{ Hit::Kind::TerminalPane, -1 };
     if (preview_pane_ && pt_in(layout_.pane, x, y))
         return Hit{ Hit::Kind::PreviewPane, -1 };
 
@@ -391,7 +407,9 @@ void ExplorerApp::cancel_marquee()
     marquee_base_.clear();
     marquee_additive_ = false;
     marquee_right_ = false;
-    marquee_from_item_ = false;
+    item_drag_single_open_ = false;
+    item_drag_right_ = false;
+    item_drag_over_recycle_ = false;
     item_drag_paths_.clear();
     item_drag_base_selection_.clear();
     item_drag_item_ = -1;
@@ -415,7 +433,7 @@ void ExplorerApp::mouse_capture_lost()
     if (column_resize_active_) {
         column_resize_active_ = false;
         hover_ = Hit{};
-        platform_.save_settings(current_settings());
+        persist_settings();
         invalidate();
         return;
     }
@@ -467,13 +485,50 @@ void ExplorerApp::mouse_capture_lost()
     }
 }
 
+bool ExplorerApp::marquee_autoscroll_ready() const
+{
+    if (!marquee_active_ || tabs_.empty() || scroll_max_ <= 0)
+        return false;
+    const RECT vp = layout_.content_viewport;
+    if (vp.bottom <= vp.top)
+        return false;
+    const int edge = S(22);
+    if (mouse_.y < vp.top + edge)
+        return tab().scroll_y > 0;
+    if (mouse_.y > vp.bottom - edge)
+        return tab().scroll_y < scroll_max_;
+    return false;
+}
+
+void ExplorerApp::marquee_autoscroll_step()
+{
+    if (!marquee_autoscroll_ready())
+        return;
+    TabState& t = tab();
+    const RECT vp = layout_.content_viewport;
+    const int edge = S(22);
+    // Faster when the pointer is dragged beyond the viewport, gentler inside the edge band.
+    const bool outside = mouse_.y < vp.top || mouse_.y >= vp.bottom;
+    const int step = S(outside ? 12 : 6);
+    const int next = std::clamp(mouse_.y < vp.top + edge ? t.scroll_y - step : t.scroll_y + step, 0,
+                                scroll_max_);
+    if (next == t.scroll_y)
+        return;
+    t.scroll_y = next;
+    relayout();
+    update_marquee_selection();
+    invalidate();
+}
+
 void ExplorerApp::update_marquee_selection()
 {
     if (!marquee_active_ || tabs_.empty())
         return;
     TabState& t = tab();
     const size_t count = t.arrangement.items.size();
-    std::vector<char> sel = marquee_base_;
+    // Replace selection for a plain marquee; Ctrl/Shift-additive keeps the captured base.
+    // (marquee_base_ still holds the pre-marquee selection so Esc/capture-loss restores it.)
+    std::vector<char> sel = marquee_additive_ ? marquee_base_ : std::vector<char>();
     sel.resize(count, 0);
     const RECT mr = marquee_rect();
     if (mr.right > mr.left && mr.bottom > mr.top) {
@@ -557,7 +612,7 @@ void ExplorerApp::update_nav_drag_drop(int x, int y)
 void ExplorerApp::update_item_drag_drop(int x, int y)
 {
     (void)x;
-    if (!item_drag_active_ || !item_drag_over_sidebar_ || picker_mode_ != 0) {
+    if (!item_drag_active_ || !item_drag_over_sidebar_ || item_drag_over_recycle_) {
         item_drop_index_ = -1;
         item_drop_y_ = -1;
         return;
@@ -567,30 +622,50 @@ void ExplorerApp::update_item_drag_drop(int x, int y)
     item_drop_y_ = line_y;
 }
 
-void ExplorerApp::start_item_marquee(int x, int y, bool ctrl)
+void ExplorerApp::arm_item_drag(int x, int y, int hit_index, bool right, bool single_open,
+                                bool deferred_collapse)
 {
-    item_drag_pending_ = false;
+    if (tabs_.empty())
+        return;
+    TabState& t = tab();
+    item_drag_pending_ = true;
     item_drag_active_ = false;
     item_drag_over_sidebar_ = false;
-    marquee_active_ = true;
-    marquee_right_ = false;
-    marquee_from_item_ = true;
-    marquee_start_ = item_drag_start_;
-    marquee_end_ = { x, y };
-    marquee_additive_ = ctrl && !picker_single_select();
-    marquee_base_ = item_drag_base_selection_;
-    hover_ = Hit{};
-    if (!tabs_.empty())
-        tab().hover_item = -1;
-    hover_select_armed_ = false;
-    update_marquee_selection();
-    invalidate();
+    item_drag_over_recycle_ = false;
+    item_drag_start_ = { x, y };
+    item_drag_pos_ = { x, y };
+    item_drag_item_ = hit_index;
+    item_drag_deferred_collapse_ = deferred_collapse;
+    item_drag_single_open_ = single_open;
+    item_drag_right_ = right;
+    item_drag_base_selection_ = t.selected;
+    item_drag_base_anchor_ = t.anchor;
+    item_drag_paths_.clear();
+    for (const auto* e : selected_entries()) {
+        if (e && !e->is_drive && !core::is_this_pc(e->path))
+            item_drag_paths_.push_back(e->path);
+    }
+    if (item_drag_paths_.empty() && hit_index >= 0 &&
+        static_cast<size_t>(hit_index) < t.arrangement.items.size()) {
+        const int entry_index = t.arrangement.items[static_cast<size_t>(hit_index)].index;
+        if (entry_index >= 0 && static_cast<size_t>(entry_index) < t.entries.size()) {
+            const core::FileEntry& e = t.entries[static_cast<size_t>(entry_index)];
+            if (!e.is_drive && !core::is_this_pc(e.path))
+                item_drag_paths_.push_back(e.path);
+        }
+    }
+    item_drop_index_ = -1;
+    item_drop_y_ = -1;
 }
 
-void ExplorerApp::begin_item_pin_drag(int x, int y)
+void ExplorerApp::begin_item_drag(int x, int y)
 {
+    if (item_drag_paths_.empty()) {
+        cancel_item_drag();
+        return;
+    }
     marquee_active_ = false;
-    marquee_from_item_ = false;
+    marquee_right_ = false;
     if (!tabs_.empty()) {
         TabState& t = tab();
         if (t.selected != item_drag_base_selection_) {
@@ -603,11 +678,12 @@ void ExplorerApp::begin_item_pin_drag(int x, int y)
     }
     marquee_base_.clear();
     marquee_additive_ = false;
-    marquee_right_ = false;
     item_drag_pending_ = false;
     item_drag_active_ = true;
-    item_drag_over_sidebar_ = true;
+    item_drag_single_open_ = false;
     item_drag_pos_ = { x, y };
+    item_drag_over_sidebar_ = !tabs_.empty() && show_nav_pane_ && pt_in(layout_.nav_pane, x, y);
+    item_drag_over_recycle_ = item_drag_over_sidebar_ && nav_recycle_row_at(x, y);
     update_item_drag_drop(x, y);
     hover_ = Hit{};
     if (!tabs_.empty())
@@ -620,6 +696,7 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
 {
     user_interacted_ = true;
     mouse_ = { x, y };
+    const bool pointer_outside = x < 0 || y < 0 || x >= client_w_ || y >= client_h_;
     if (usage_drag_active_) {
         const int delta_logical =
             MulDiv(usage_drag_start_y_ - y, 96, std::max(1, dpi_));
@@ -657,32 +734,26 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
     }
     if (item_drag_pending_ || item_drag_active_) {
         item_drag_pos_ = { x, y };
+        // Dragging an item out of the window starts a native OLE file drag (copy/move to
+        // Explorer, Desktop, other apps) instead of leaving the marquee/pin gesture armed.
+        if (!from_wheel && picker_mode_ == 0 && !item_drag_paths_.empty() && pointer_outside) {
+            start_file_drag(x, y);
+            return;
+        }
         if (item_drag_pending_ && !from_wheel) {
             if (std::abs(x - item_drag_start_.x) >= S(4) || std::abs(y - item_drag_start_.y) >= S(4)) {
-                // Classic hold-drag inside the content window starts a marquee selection even
-                // when the press began on an item; pin-drag only engages over the nav pane.
-                const bool over_nav = !tabs_.empty() && show_nav_pane_ && picker_mode_ == 0 &&
-                                      pt_in(layout_.nav_pane, x, y);
-                item_drag_pending_ = false;
-                if (!over_nav) {
-                    start_item_marquee(x, y, ctrl);
-                    return;
-                }
-                item_drag_active_ = true;
-                if (item_drag_paths_.empty()) {
-                    cancel_item_drag();
-                    return;
-                }
-                hover_ = Hit{};
-                if (!tabs_.empty())
-                    tab().hover_item = -1;
+                // Press-and-hold drag that started on an item is always a file drag (drag to
+                // sidebar to pin, drag inside content to move/copy, drag out starts OLE), never
+                // a marquee selection.
+                begin_item_drag(x, y);
+                return;
             }
         }
         if (item_drag_active_) {
-            const bool over = !tabs_.empty() && show_nav_pane_ && picker_mode_ == 0 &&
+            const bool over = !tabs_.empty() && show_nav_pane_ &&
                               pt_in(layout_.nav_pane, x, y);
-            if (over != item_drag_over_sidebar_)
-                item_drag_over_sidebar_ = over;
+            item_drag_over_sidebar_ = over;
+            item_drag_over_recycle_ = over && nav_recycle_row_at(x, y);
             update_item_drag_drop(x, y);
             hover_ = Hit{};
             if (!tabs_.empty())
@@ -802,11 +873,6 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
         return;
     }
     if (marquee_active_) {
-        if (marquee_from_item_ && !item_drag_paths_.empty() && !tabs_.empty() && show_nav_pane_ &&
-            picker_mode_ == 0 && pt_in(layout_.nav_pane, x, y)) {
-            begin_item_pin_drag(x, y);
-            return;
-        }
         marquee_end_ = { x, y };
         update_marquee_selection();
         invalidate();
@@ -951,8 +1017,11 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         item_drag_pending_ = false;
         item_drag_active_ = false;
         item_drag_over_sidebar_ = false;
+        item_drag_over_recycle_ = false;
         item_drag_item_ = -1;
         item_drag_deferred_collapse_ = false;
+        item_drag_single_open_ = false;
+        item_drag_right_ = false;
         item_drag_paths_.clear();
     }
     if (!right) {
@@ -1285,6 +1354,30 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             relayout();
         }
         const Hit h = hit_test(x, y);
+        if (h.kind == Hit::Kind::CmdTerminal) {
+            hover_ = h;
+            open_anchored_menu(MenuKind::TerminalMenu);
+            return;
+        }
+        if (h.kind == Hit::Kind::TerminalPane) {
+            // Right-click inside the terminal focuses it and pastes clipboard text (Windows
+            // Terminal convention); the header/close X keep their own hit targets.
+            terminal_focus_ = true;
+            preview_focus_ = false;
+            reset_terminal_caret_clock();
+            terminal_paste_clipboard();
+            invalidate();
+            return;
+        }
+        if (h.kind == Hit::Kind::TerminalClose) {
+            hover_ = h;
+            invalidate();
+            return;
+        }
+        if (terminal_focus_) {
+            terminal_focus_ = false;
+            invalidate();
+        }
         if ((h.kind == Hit::Kind::Tab || h.kind == Hit::Kind::TabClose) && h.index >= 0 &&
             static_cast<size_t>(h.index) < tabs_.size()) {
             if (h.index != active_)
@@ -1301,6 +1394,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
                 nav_context_is_quick_ = row.kind == NavRow::Kind::Quick;
                 nav_context_is_file_ = row.is_file;
                 nav_context_is_default_ = row.folder_kind >= 0;
+                nav_focus_ = h.index;
                 open_menu(MenuKind::NavContext, POINT{ x, y }, true);
             }
             return;
@@ -1339,10 +1433,16 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             return;
         }
         if (h.kind == Hit::Kind::Item && h.index >= 0) {
-            if (tab().selected[static_cast<size_t>(h.index)] == 0 || ctrl)
+            TabState& t = tab();
+            if (h.index >= static_cast<int>(t.selected.size()) ||
+                t.selected[static_cast<size_t>(h.index)] == 0 || ctrl)
                 select_arrangement_item(h.index, ctrl, false);
-            hover_ = hit_test(x, y);
-            open_menu(MenuKind::Context, POINT{ x, y }, true);
+            // Right press on an item arms a right-drag / right-click gesture: the context menu
+            // opens on release without threshold, or a right-drag starts after ~4 px.
+            arm_item_drag(x, y, h.index, true, false, false);
+            pressed_ = Hit{};
+            hover_ = h;
+            invalidate();
             return;
         }
         if (pt_in(layout_.content_viewport, x, y) && !pt_in(layout_.details_header, x, y)) {
@@ -1356,13 +1456,13 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             marquee_start_ = { x, y };
             marquee_end_ = { x, y };
             marquee_additive_ = ctrl && !picker_single_select();
+            marquee_base_ = t.selected;  // captured before clearing so Esc restores it
             if (!marquee_additive_) {
                 std::fill(t.selected.begin(), t.selected.end(), 0);
                 t.anchor = -1;
                 update_preview_text();
                 relayout();
             }
-            marquee_base_ = t.selected;
             hover_ = Hit{};
             t.hover_item = -1;
             invalidate();
@@ -1383,15 +1483,29 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         cancel_path_edit();
         h = hit_test(x, y);
     }
-    if (search_focus_ && h.kind != Hit::Kind::Search && h.kind != Hit::Kind::SearchClear) {
+    if (search_focus_ && h.kind != Hit::Kind::Search && h.kind != Hit::Kind::SearchClear &&
+        h.kind != Hit::Kind::SearchGo) {
         search_focus_ = false;
+        // Leaving the box commits any edited-but-unapplied query (Enter/magnifier also commit),
+        // so the visible list never disagrees with the query text shown in the search box.
+        if (search_pending_ && !tab().search.empty())
+            apply_search_change();
         relayout();
         h = hit_test(x, y);
     }
     hover_ = h;
+    // Clicking anywhere outside the navigation rows/chevrons hands keyboard focus back to the
+    // content view; clicking a nav row/chevron sets nav_focus_ in activate_hit.
+    if (h.kind != Hit::Kind::NavRow && h.kind != Hit::Kind::NavChevron && nav_focus_ >= 0)
+        nav_focus_ = -1;
     if (preview_focus_ && h.kind != Hit::Kind::PreviewPrev && h.kind != Hit::Kind::PreviewNext &&
         h.kind != Hit::Kind::PreviewPane) {
         preview_focus_ = false;
+        invalidate();
+    }
+    if (terminal_focus_ && h.kind != Hit::Kind::TerminalPane && h.kind != Hit::Kind::TerminalClose &&
+        h.kind != Hit::Kind::PaneDivider) {
+        terminal_focus_ = false;
         invalidate();
     }
 
@@ -1400,7 +1514,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         pressed_ = Hit{};
         if (double_click) {
             pane_resize_active_ = false;
-            if (preview_pane_)
+            if (preview_pane_ || terminal_visible())
                 preview_width_ = kPreviewPaneDefaultW;
             else
                 pane_width_ = kPaneDefaultW;
@@ -1409,9 +1523,9 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             return;
         }
         pane_resize_active_ = true;
-        pane_resize_preview_ = preview_pane_;
+        pane_resize_preview_ = preview_pane_ || terminal_visible();
         pane_resize_start_x_ = x;
-        pane_resize_start_w_ = preview_pane_ ? preview_width_ : pane_width_;
+        pane_resize_start_w_ = pane_resize_preview_ ? preview_width_ : pane_width_;
         invalidate();
         return;
     }
@@ -1432,7 +1546,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         column_resize_active_ = true;
         column_resize_id_ = col_id;
         column_resize_start_x_ = x;
-        column_resize_start_width_ = column_width(col_id);
+        column_resize_start_width_ = detail_column_display_width(col_id);
         invalidate();
         return;
     }
@@ -1545,13 +1659,13 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         marquee_start_ = { x, y };
         marquee_end_ = { x, y };
         marquee_additive_ = (ctrl || shift) && !picker_single_select();
+        marquee_base_ = t.selected;  // captured before clearing so Esc restores it
         if (!marquee_additive_) {
             std::fill(t.selected.begin(), t.selected.end(), 0);
             t.anchor = -1;
             update_preview_text();
             relayout();
         }
-        marquee_base_ = t.selected;
         hover_ = Hit{};
         t.hover_item = -1;
         invalidate();
@@ -1563,43 +1677,23 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         // gesture; the threshold is applied in mouse_move so clicks/double-clicks are untouched.
         // Clicking an already-selected item of a multi-selection keeps the selection on press
         // so the whole selection can be dragged; a plain click collapses it on release.
-        const bool arm_drag = !right && !double_click && picker_mode_ == 0 && h.index >= 0;
+        const bool arm_drag = !right && !double_click && h.index >= 0;
+        // Single-click mode opens on release (unless a drag/marquee starts) so press-drag can
+        // still move/copy/pin files; ctrl/shift clicks only extend the selection.
+        const bool single_open = arm_drag && single_click_ && picker_mode_ == 0 && !ctrl && !shift;
         bool deferred_collapse = false;
         TabState& t = tab();
-        if (arm_drag && !ctrl && !shift && !single_click_ &&
+        if (arm_drag && !ctrl && !shift &&
             h.index < static_cast<int>(t.selected.size()) && t.selected[static_cast<size_t>(h.index)] != 0 &&
             core::selected_count(t.selected) > 1) {
             deferred_collapse = true;
+        } else if (arm_drag && single_click_ && picker_mode_ == 0) {
+            select_arrangement_item(h.index, ctrl, shift);
         } else {
             activate_hit(h, ctrl, shift, double_click);
         }
-        if (arm_drag) {
-            item_drag_pending_ = true;
-            item_drag_active_ = false;
-            item_drag_over_sidebar_ = false;
-            item_drag_start_ = { x, y };
-            item_drag_pos_ = { x, y };
-            item_drag_item_ = h.index;
-            item_drag_deferred_collapse_ = deferred_collapse;
-            item_drag_base_selection_ = t.selected;
-            item_drag_base_anchor_ = t.anchor;
-            item_drag_paths_.clear();
-            for (const auto* e : selected_entries()) {
-                if (e && !e->is_drive && !core::is_this_pc(e->path))
-                    item_drag_paths_.push_back(e->path);
-            }
-            if (item_drag_paths_.empty() && h.index >= 0 &&
-                static_cast<size_t>(h.index) < t.arrangement.items.size()) {
-                const int entry_index = t.arrangement.items[static_cast<size_t>(h.index)].index;
-                if (entry_index >= 0 && static_cast<size_t>(entry_index) < t.entries.size()) {
-                    const core::FileEntry& e = t.entries[static_cast<size_t>(entry_index)];
-                    if (!e.is_drive && !core::is_this_pc(e.path))
-                        item_drag_paths_.push_back(e.path);
-                }
-            }
-            item_drop_index_ = -1;
-            item_drop_y_ = -1;
-        }
+        if (arm_drag)
+            arm_item_drag(x, y, h.index, false, single_open, deferred_collapse);
         return;
     }
     if (!right && h.kind == Hit::Kind::NavRow && h.index >= 0 &&
@@ -1627,11 +1721,11 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
     }
 }
 
-void ExplorerApp::mouse_up(int x, int y, bool right)
+void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift)
 {
     if (usage_drag_active_) {
         usage_drag_active_ = false;
-        platform_.save_settings(current_settings());
+        persist_settings();
         relayout();
         invalidate();
         return;
@@ -1659,7 +1753,7 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
                     const std::wstring moved = pinned_[static_cast<size_t>(from)];
                     pinned_.erase(pinned_.begin() + from);
                     pinned_.insert(pinned_.begin() + slot, moved);
-                    platform_.save_settings(current_settings());
+                    persist_settings();
                 }
             }
             relayout();
@@ -1670,28 +1764,83 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
         nav_drag_pending_ = false;
         nav_drag_path_.clear();
     }
-    if (!right && (item_drag_pending_ || item_drag_active_)) {
+    if (right && (item_drag_pending_ || item_drag_active_)) {
         const bool was_active = item_drag_active_;
-        const bool over = was_active && !tabs_.empty() && show_nav_pane_ && picker_mode_ == 0 &&
-                          pt_in(layout_.nav_pane, x, y);
-        const int dragged_item = item_drag_item_;
-        const bool deferred_collapse = item_drag_deferred_collapse_;
-        const int drop_slot = item_drop_index_;
+        const bool was_right = item_drag_right_;
         std::vector<std::wstring> paths = item_drag_paths_;
         item_drag_pending_ = false;
         item_drag_active_ = false;
         item_drag_over_sidebar_ = false;
+        item_drag_over_recycle_ = false;
         item_drag_item_ = -1;
         item_drag_deferred_collapse_ = false;
+        item_drag_single_open_ = false;
+        item_drag_right_ = false;
         item_drag_paths_.clear();
         item_drag_base_selection_.clear();
         item_drag_base_anchor_ = -1;
         item_drop_index_ = -1;
         item_drop_y_ = -1;
-        if (was_active && over && !paths.empty())
+        if (was_active && was_right) {
+            if (!paths.empty())
+                show_right_drag_drop_menu(paths, x, y);
+            invalidate();
+            return;
+        }
+        if (!was_active && was_right) {
+            // Right-click without crossing the drag threshold: standard item context menu.
+            hover_ = hit_test(x, y);
+            if (!tabs_.empty())
+                open_menu(MenuKind::Context, POINT{ x, y }, true);
+            invalidate();
+            return;
+        }
+        invalidate();
+        return;
+    }
+    if (!right && (item_drag_pending_ || item_drag_active_)) {
+        const bool was_active = item_drag_active_;
+        const bool over = was_active && !tabs_.empty() && show_nav_pane_ &&
+                          pt_in(layout_.nav_pane, x, y);
+        const bool over_recycle = over && item_drag_over_recycle_;
+        const int dragged_item = item_drag_item_;
+        const bool deferred_collapse = item_drag_deferred_collapse_;
+        const bool single_open = item_drag_single_open_;
+        const int drop_slot = item_drop_index_;
+        std::vector<std::wstring> paths = item_drag_paths_;
+        item_drag_pending_ = false;
+        item_drag_active_ = false;
+        item_drag_over_sidebar_ = false;
+        item_drag_over_recycle_ = false;
+        item_drag_item_ = -1;
+        item_drag_deferred_collapse_ = false;
+        item_drag_single_open_ = false;
+        item_drag_right_ = false;
+        item_drag_paths_.clear();
+        item_drag_base_selection_.clear();
+        item_drag_base_anchor_ = -1;
+        item_drop_index_ = -1;
+        item_drop_y_ = -1;
+        if (was_active && over_recycle && !paths.empty()) {
+            recycle_drop_paths(paths);
+        } else if (was_active && over && !paths.empty()) {
             pin_paths(paths, drop_slot);
-        else if (!was_active && deferred_collapse && dragged_item >= 0)
-            select_arrangement_item(dragged_item, false, false);
+        } else if (was_active && !paths.empty()) {
+            // Internal drag released over the content view: drop into the folder under the
+            // cursor or the current folder (Ctrl copies, Shift moves, same-drive default move;
+            // releasing over the same folder is a no-op for move and duplicates for copy).
+            const uint32_t effect = drop_effect_at(x, y, 3u, ctrl, shift, paths);
+            if (effect != 0)
+                drop_external_paths_at(paths, x, y, effect);
+        } else if (!was_active) {
+            if (deferred_collapse && dragged_item >= 0)
+                select_arrangement_item(dragged_item, false, false);
+            if (single_open && dragged_item >= 0) {
+                const Hit up = hit_test(x, y);
+                if (up.kind == Hit::Kind::Item && up.index == dragged_item)
+                    open_item(dragged_item);
+            }
+        }
         hover_ = hit_test(x, y);
         invalidate();
         return;
@@ -1819,21 +1968,21 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
     if (column_resize_active_ && !right) {
         column_resize_active_ = false;
         hover_ = hit_test(x, y);
-        platform_.save_settings(current_settings());  // persist the column width once on release
+        persist_settings();  // persist the column width once on release
         invalidate();
         return;
     }
     if (pane_resize_active_ && !right) {
         pane_resize_active_ = false;
         hover_ = hit_test(x, y);
-        platform_.save_settings(current_settings());  // persist preview_pane_width / pane_width
+        persist_settings();  // persist preview_pane_width / pane_width
         invalidate();
         return;
     }
     if (nav_resize_active_ && !right) {
         nav_resize_active_ = false;
         hover_ = hit_test(x, y);
-        platform_.save_settings(current_settings());  // persist the new nav_pane_width
+        persist_settings();  // persist the new nav_pane_width
         invalidate();
         return;
     }
@@ -1854,7 +2003,6 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
     const bool was_right = marquee_right_;
     marquee_active_ = false;
     marquee_right_ = false;
-    marquee_from_item_ = false;
     marquee_base_.clear();
     marquee_additive_ = false;
     item_drag_paths_.clear();
@@ -1875,6 +2023,11 @@ void ExplorerApp::mouse_wheel(int delta, bool horizontal)
 {
     if (delta == 0 || settings_active_ || columns_dialog_active_ || folder_options_active_)
         return;
+    if (terminal_visible() && pt_in(layout_.terminal_area, mouse_.x, mouse_.y)) {
+        active_terminal_session().vt.scroll_lines(delta < 0 ? -3 : 3);
+        invalidate();
+        return;
+    }
     if (horizontal) {
         if (!tabs_.empty() && tab().view == core::ViewMode::Details && menus_.empty()) {
             const int before = detail_h_scroll_;
@@ -1927,6 +2080,8 @@ void ExplorerApp::mouse_wheel(int delta, bool horizontal)
     clamp_scroll(t);
     if (t.scroll_y != before) {
         relayout();
+        if (marquee_active_)
+            update_marquee_selection();  // keep live selection in sync when wheel-scrolling a marquee
         refresh_hover_after_scroll();
         invalidate();
     }
@@ -2204,6 +2359,14 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         }
         return true;
     }
+    // Terminal pane owns the keyboard while it is visible and focused: every key is consumed
+    // here so list shortcuts (Delete/F2/Ctrl+A/C/V/arrows...) never fire behind or type into
+    // a hidden terminal (terminal_focus_ is cleared whenever the pane is hidden).
+    if (terminal_visible() && terminal_focus_) {
+        terminal_key(vk, ctrl, shift, alt);
+        invalidate_caret();
+        return true;
+    }
     if (picker_mode_ != 0 && picker_field_focus_) {
         if (vk == VK_RETURN) {
             picker_field_focus_ = false;
@@ -2242,6 +2405,16 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
             edit_copy_or_cut(true);
         else if ((ctrl && !alt && vk == 'V') || (shift && !ctrl && !alt && vk == VK_INSERT))
             paste_text_into_active_edit();
+        else if ((vk == VK_F6 || vk == VK_TAB) && !ctrl && !alt) {
+            // Leave the address field back to the list (F6/Tab region traversal).
+            cancel_path_edit();
+            nav_focus_ = -1;
+        } else if (ctrl && !alt && (vk == 'E' || vk == 'F')) {
+            // Ctrl+E / Ctrl+F jump from the address bar to the search box (Explorer).
+            path_edit_active_ = false;
+            path_edit_replace_ = false;
+            begin_search();
+        }
         return true;
     }
     if (search_focus_ && vk == VK_RETURN) {
@@ -2270,6 +2443,24 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         paste_text_into_active_edit();
         return true;
     }
+    if (search_focus_ && vk == VK_TAB && !ctrl && !alt) {
+        search_focus_ = false;
+        search_replace_ = false;
+        if (search_pending_ && !tab().search.empty())
+            apply_search_change();
+        relayout();
+        invalidate();
+        return true;
+    }
+    // Ctrl+L / Alt+D move from the search box straight to the address bar (Explorer).
+    if (search_focus_ && ((ctrl && !alt && vk == 'L') || (alt && !ctrl && vk == 'D'))) {
+        if (search_pending_ && !tab().search.empty())
+            apply_search_change();
+        search_focus_ = false;
+        search_replace_ = false;
+        begin_path_edit();
+        return true;
+    }
     // The focused search box owns every editing/navigation key: no file-list shortcuts
     // (Delete/F2/Ctrl+A/C/X/V/arrows/Home/End/Enter etc.) may fire while editing the query.
     if (search_focus_)
@@ -2280,6 +2471,126 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
     }
     if (tabs_.empty())
         return false;
+
+    // F6 / Tab region traversal (main view): content <-> navigation pane <-> address bar.
+    // Picker mode keeps its own focus model (field/buttons) and is left untouched.
+    if ((vk == VK_F6 || vk == VK_TAB) && !ctrl && !alt && picker_mode_ == 0) {
+        if (nav_focus_ >= 0) {
+            nav_focus_ = -1;
+            if (vk == VK_F6)
+                begin_path_edit();  // content -> nav -> address -> content
+            invalidate();
+            return true;
+        }
+        if (vk == VK_F6 && shift) {
+            begin_path_edit();  // Shift+F6 from the list jumps to the address bar
+            return true;
+        }
+        if (show_nav_pane_ && !layout_.nav_rows.empty()) {
+            int focus = 0;
+            for (size_t i = 0; i < layout_.nav_rows.size(); ++i) {
+                if (layout_.nav_rows[i].selected) {
+                    focus = static_cast<int>(i);
+                    break;
+                }
+            }
+            nav_focus_ = focus;
+            preview_focus_ = false;
+            // Keep the newly focused row inside the scrolled nav viewport.
+            const RECT roi = layout_.nav_pane;
+            const RECT rr = layout_.nav_rows[static_cast<size_t>(focus)].rect;
+            if (rr.top < roi.top)
+                nav_scroll_ = std::max(0, nav_scroll_ - static_cast<int>(roi.top - rr.top) - S(4));
+            else if (rr.bottom > roi.bottom)
+                nav_scroll_ += static_cast<int>(rr.bottom - roi.bottom) + S(4);
+            relayout();
+            invalidate();
+            return true;
+        }
+        begin_path_edit();
+        return true;
+    }
+
+    // Navigation pane keyboard focus: Up/Down move between rows, Home/End jump, Right/Left expand
+    // or collapse This PC (Left on a drive row returns to This PC), Enter/Space opens the row.
+    if (nav_focus_ >= 0) {
+        const int rows = static_cast<int>(layout_.nav_rows.size());
+        if (!show_nav_pane_ || rows <= 0) {
+            nav_focus_ = -1;
+        } else if (!ctrl && !alt) {
+            nav_focus_ = std::clamp(nav_focus_, 0, rows - 1);
+            auto ensure_nav_visible = [&]() {
+                const RECT roi = layout_.nav_pane;
+                const RECT row = layout_.nav_rows[static_cast<size_t>(nav_focus_)].rect;
+                if (row.top < roi.top)
+                    nav_scroll_ = std::max(0, nav_scroll_ - static_cast<int>(roi.top - row.top) - S(4));
+                else if (row.bottom > roi.bottom)
+                    nav_scroll_ += static_cast<int>(row.bottom - roi.bottom) + S(4);
+            };
+            if (vk == VK_DOWN || vk == VK_UP) {
+                const int next = std::clamp(nav_focus_ + (vk == VK_DOWN ? 1 : -1), 0, rows - 1);
+                if (next != nav_focus_) {
+                    nav_focus_ = next;
+                    ensure_nav_visible();
+                    relayout();
+                    invalidate();
+                }
+                return true;
+            }
+            if (vk == VK_HOME || vk == VK_END) {
+                const int next = vk == VK_HOME ? 0 : rows - 1;
+                if (next != nav_focus_) {
+                    nav_focus_ = next;
+                    ensure_nav_visible();
+                    relayout();
+                    invalidate();
+                }
+                return true;
+            }
+            if (vk == VK_RIGHT) {
+                const NavRow& row = layout_.nav_rows[static_cast<size_t>(nav_focus_)];
+                if (row.kind == NavRow::Kind::ThisPc && !this_pc_expanded_) {
+                    this_pc_expanded_ = true;
+                    relayout();
+                    invalidate();
+                }
+                return true;
+            }
+            if (vk == VK_LEFT) {
+                const NavRow& row = layout_.nav_rows[static_cast<size_t>(nav_focus_)];
+                if (row.kind == NavRow::Kind::ThisPc && this_pc_expanded_) {
+                    this_pc_expanded_ = false;
+                    relayout();
+                    invalidate();
+                } else if (row.kind == NavRow::Kind::Drive) {
+                    for (size_t i = 0; i < layout_.nav_rows.size(); ++i) {
+                        if (layout_.nav_rows[i].kind == NavRow::Kind::ThisPc) {
+                            nav_focus_ = static_cast<int>(i);
+                            invalidate();
+                            break;
+                        }
+                    }
+                } else if (row.kind != NavRow::Kind::ThisPc) {
+                    nav_focus_ = -1;  // left on a root-level row returns focus to the list
+                    invalidate();
+                }
+                return true;
+            }
+            if (vk == VK_RETURN || vk == VK_SPACE) {
+                const Hit act{ Hit::Kind::NavRow, nav_focus_ };
+                activate_hit(act, false, false, false);
+                invalidate();
+                return true;
+            }
+            if (vk == VK_ESCAPE) {
+                nav_focus_ = -1;
+                invalidate();
+                return true;
+            }
+            if (vk == VK_F2 || vk == VK_DELETE)
+                return true;  // list-item edit/delete stay inert while the tree owns the keyboard
+        }
+    }
 
     // Preview pane focus: Left/Right switch the active preview item without changing the grid
     // selection (carousel wraps; counter updates); Esc returns focus to the list. Every other
@@ -2353,6 +2664,17 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
             return true;
         }
         switch (vk) {
+        case '1': case '2': case '3': case '4': case '5':
+        case '6': case '7': case '8': case '9': {
+            // Win11: Ctrl+1..8 activates that tab, Ctrl+9 activates the last tab.
+            if (picker_mode_ == 0 && !tabs_.empty()) {
+                const int n = static_cast<int>(tabs_.size());
+                const int idx = vk == '9' ? n - 1 : (vk - '1');
+                if (idx >= 0 && idx < n)
+                    activate_tab(idx);
+            }
+            return true;
+        }
         case 'E':
         case 'F': begin_search(); return true;
         case 'Z':
@@ -2456,6 +2778,11 @@ void ExplorerApp::char_input(wchar_t ch)
         return;
     if (picker_mode_ != 0 && (picker_overwrite_active_ || picker_help_active_))
         return;
+    if (terminal_visible() && terminal_focus_) {
+        if (ch >= 32 && ch != 127)
+            terminal_char(ch);
+        return;
+    }
     if (picker_mode_ != 0 && picker_field_focus_) {
         if (ch == L'\b') {
             if (picker_field_replace_) {
@@ -2553,8 +2880,11 @@ void ExplorerApp::char_input(wchar_t ch)
                 t.search.pop_back();
             }
             t.scroll_y = 0;
-            if (t.search.empty())
+            if (t.search.empty()) {
                 apply_search_change();
+            } else {
+                search_pending_ = true;
+            }
         } else if (ch >= 32 && ch != 127) {
             if (search_replace_) {
                 t.search.clear();
@@ -2562,9 +2892,39 @@ void ExplorerApp::char_input(wchar_t ch)
             }
             t.search.push_back(ch);
             t.scroll_y = 0;
+            search_pending_ = true;
         }
         reset_caret_clock();
         invalidate();
+        return;
+    }
+    if (picker_mode_ == 0 && !search_focus_ && nav_focus_ >= 0 && show_nav_pane_ && ch >= 32 &&
+        ch != 127) {
+        // Type-ahead over the focused navigation pane: jump to the next row starting with ch
+        // (repeating the same letter cycles to the following match, wrapping at the end).
+        const int rows = static_cast<int>(layout_.nav_rows.size());
+        if (rows > 0) {
+            const wchar_t lower = static_cast<wchar_t>(std::towlower(ch));
+            const bool repeat_same = nav_typeahead_char_ == lower;
+            const int start = std::clamp(nav_focus_, 0, rows - 1);
+            for (int step = 0; step < rows; ++step) {
+                const int i = repeat_same ? (start + 1 + step) % rows : (start + step) % rows;
+                const std::wstring& label = layout_.nav_rows[static_cast<size_t>(i)].label;
+                if (!label.empty() && static_cast<wchar_t>(std::towlower(label[0])) == lower) {
+                    const RECT roi = layout_.nav_pane;
+                    const RECT rr = layout_.nav_rows[static_cast<size_t>(i)].rect;
+                    if (rr.top < roi.top)
+                        nav_scroll_ = std::max(0, nav_scroll_ - static_cast<int>(roi.top - rr.top) - S(4));
+                    else if (rr.bottom > roi.bottom)
+                        nav_scroll_ += static_cast<int>(rr.bottom - roi.bottom) + S(4);
+                    nav_focus_ = i;
+                    nav_typeahead_char_ = lower;
+                    relayout();
+                    invalidate();
+                    break;
+                }
+            }
+        }
         return;
     }
     if (picker_mode_ == 0 && !search_focus_ && !tabs_.empty() && ch >= 32 && ch != 127)
@@ -2625,13 +2985,29 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
             navigate(core::kThisPcPath);
         } else if (static_cast<size_t>(h.index) < layout_.crumbs.size()) {
             const Crumb c = layout_.crumbs[static_cast<size_t>(h.index)];
-            if (!c.is_ellipsis && !c.path.empty()) {
+            if (c.is_ellipsis) {
+                // "…" hides ancestor segments: its click opens the hidden-ancestor dropdown.
+                open_crumb_drop(h.index, POINT{ static_cast<int>(c.rect.left),
+                                                static_cast<int>(c.rect.bottom) + S(2) });
+            } else if (!c.path.empty()) {
                 search_focus_ = false;
                 cancel_rename();
                 open_folder_target(c.path);
             }
         }
         return;
+    case Hit::Kind::CrumbChevron: {
+        // The ">" before a crumb lists its sibling folders; the trailing ">" lists subfolders of
+        // the current folder (Explorer's breadcrumb dropdown).
+        if (h.index >= 0 && static_cast<size_t>(h.index) <= layout_.crumbs.size()) {
+            RECT slot = layout_.crumb_trailing_chevron;
+            if (static_cast<size_t>(h.index) < layout_.crumbs.size())
+                slot = layout_.crumbs[static_cast<size_t>(h.index)].chevron;
+            open_crumb_drop(h.index, POINT{ static_cast<int>(slot.left),
+                                            static_cast<int>(slot.bottom) + S(2) });
+        }
+        return;
+    }
     case Hit::Kind::Search:
         begin_search();
         return;
@@ -2672,6 +3048,12 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
     case Hit::Kind::CmdDelete:
         if (has_sel) request_delete(shift);
         return;
+    case Hit::Kind::CmdEmptyBin:
+        if (cmd_empty_bin_enabled()) execute_command(Command::EmptyRecycleBin);
+        return;
+    case Hit::Kind::CmdRestoreAll:
+        if (cmd_restore_all_enabled()) execute_command(Command::RestoreAllRecycle);
+        return;
     case Hit::Kind::CmdSetBg:
         if (layout_.show_image_actions) set_background_selected();
         return;
@@ -2696,8 +3078,22 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
     case Hit::Kind::CmdPreview:
         toggle_preview_pane();
         return;
+    case Hit::Kind::CmdTerminal:
+        if (rect_has_area(layout_.btn_terminal))
+            toggle_terminal_pane();
+        return;
+    case Hit::Kind::TerminalClose:
+        close_terminal_pane();
+        return;
+    case Hit::Kind::TerminalPane:
+        terminal_focus_ = true;
+        preview_focus_ = false;
+        reset_terminal_caret_clock();
+        invalidate();
+        return;
     case Hit::Kind::NavChevron:
         if (h.index >= 0 && static_cast<size_t>(h.index) < layout_.nav_rows.size()) {
+            nav_focus_ = h.index;
             const NavRow& row = layout_.nav_rows[static_cast<size_t>(h.index)];
             if (row.kind == NavRow::Kind::ThisPc) {
                 this_pc_expanded_ = !this_pc_expanded_;
@@ -2708,6 +3104,7 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
         return;
     case Hit::Kind::NavRow:
         if (h.index >= 0 && static_cast<size_t>(h.index) < layout_.nav_rows.size()) {
+            nav_focus_ = h.index;
             const NavRow row = layout_.nav_rows[static_cast<size_t>(h.index)];
             switch (row.kind) {
             case NavRow::Kind::Quick:
@@ -2740,7 +3137,9 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
                 platform_.open_shell_folder(L"shell:NetworkPlacesFolder");
                 break;
             case NavRow::Kind::Recycle:
-                platform_.open_shell_folder(L"shell:RecycleBinFolder");
+                search_focus_ = false;
+                cancel_rename();
+                navigate(core::kRecycleBinPath);
                 break;
             }
         }

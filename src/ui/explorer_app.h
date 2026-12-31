@@ -16,6 +16,8 @@
 #include "fonts.h"
 #include "gfx.h"
 #include "icons.h"
+#include "terminal_backend.h"
+#include "terminal_vt.h"
 #include "theme.h"
 
 namespace ui {
@@ -41,6 +43,9 @@ enum class MenuKind {
     NavContext,
     NavRestoreContext,
     TabContext,
+    RightDragDrop,
+    TerminalMenu,
+    CrumbDrop,
 };
 
 enum class Command {
@@ -66,6 +71,8 @@ enum class Command {
     SortType,
     SortSize,
     SortDateCreated,
+    SortDateDeleted,
+    SortOriginalLocation,
     SortAscending,
     SortDescending,
     GroupNone,
@@ -142,6 +149,12 @@ enum class Command {
     CtxSendDesktop,
     CtxSendDocuments,
     CtxSendZip,
+    EmptyRecycleBin,
+    RestoreAllRecycle,
+    CtxRestoreRecycle,
+    CtxDeleteRecycle,
+    CtxEmptyRecycle,
+    CtxRestoreAllRecycle,
     MoreSettings,
     MoreFolderOptions,
     ColumnSizeToFit,
@@ -162,6 +175,16 @@ enum class Command {
     EditCopy,
     EditPaste,
     EditSelectAll,
+    RightDragCopy,
+    RightDragMove,
+    RightDragLink,
+    RightDragPin,
+    RightDragCancel,
+    TerminalPowerShell,
+    TerminalPowerShellAdmin,
+    TerminalTerminal,
+    TerminalTerminalAdmin,
+    CrumbOpen,
 };
 
 // Settings > Updates card state machine (one adaptive primary button + progress bar).
@@ -223,6 +246,8 @@ struct Crumb {
     RECT rect{};
     bool chevron_before = false;
     bool is_ellipsis = false;
+    RECT chevron{};            // clickable ">" slot immediately before this crumb
+    bool has_chevron = false;
 };
 
 struct NavRow {
@@ -271,6 +296,7 @@ struct Layout {
     RECT nav_row{}, back{}, forward{}, up{}, refresh{};
     RECT address{}, search{}, search_clear{}, search_go{}, address_icon{};
     std::vector<Crumb> crumbs;
+    RECT crumb_trailing_chevron{};  // ">" after the last crumb (subfolders dropdown)
 
     RECT command_bar{}, btn_new{}, btn_cut{}, btn_copy{}, btn_paste{}, btn_rename{}, btn_share{},
         btn_delete{};
@@ -278,7 +304,8 @@ struct Layout {
     bool show_zip_actions = false;
     bool cmd_compact_pills = false;  // narrow window: Sort/View are icon-only
     RECT btn_set_bg{}, btn_rotate_left{}, btn_rotate_right{}, btn_extract_all{};
-    RECT btn_sort{}, btn_view{}, btn_more{}, btn_preview{};
+    RECT btn_empty_bin{}, btn_restore_all{};
+    RECT btn_sort{}, btn_view{}, btn_more{}, btn_preview{}, btn_terminal{};
     // Win11 compact picker chrome (literal component: own command bar, footer field/filter/buttons).
     RECT picker_organize{}, picker_new_folder{}, picker_view{}, picker_help{};
     RECT picker_footer{}, picker_label{}, picker_field{}, picker_filter{};
@@ -294,6 +321,13 @@ struct Layout {
     RECT pane_divider{};    // draggable hot zone around the content/right-pane divider
     // Preview pane header controls (multi-selection arrows + counter) and decode box.
     RECT preview_header{}, preview_prev{}, preview_next{}, preview_counter{}, preview_area{};
+    // Embedded terminal pane (same right-pane slot as Preview/Details): header with close X
+    // and the monospace text grid (single source for paint, hit-test, resize and cell metrics).
+    RECT terminal_header{}, terminal_close{}, terminal_area{}, terminal_text_area{};
+    int terminal_cell_w = 0;
+    int terminal_cell_h = 0;
+    int terminal_cols = 0;
+    int terminal_rows = 0;
     std::vector<NavRow> nav_rows;
     int nav_sep_y = 0;
     bool has_nav_sep = false;
@@ -457,12 +491,14 @@ struct MenuStyle {
 struct Hit {
     enum class Kind {
         None,
-        Back, Forward, Up, Refresh, Address, Crumb, Search, SearchClear, SearchGo,
+        Back, Forward, Up, Refresh, Address, Crumb, CrumbChevron, Search, SearchClear, SearchGo,
         Tab, TabClose, NewTab, CaptionMin, CaptionMax, CaptionClose,
         CmdNew, CmdCut, CmdCopy, CmdPaste, CmdRename, CmdShare, CmdDelete,
+        CmdEmptyBin, CmdRestoreAll,
         CmdSetBg, CmdRotateLeft, CmdRotateRight, CmdExtractAll,
-        CmdSort, CmdView, CmdMore, CmdPreview,
+        CmdSort, CmdView, CmdMore, CmdPreview, CmdTerminal,
         NavChevron, NavRow, NavDivider, PaneDivider, PreviewPrev, PreviewNext, PreviewPane,
+        TerminalClose, TerminalPane,
         DetailHeader, DetailDivider, DetailSelectAll, DetailHScroll, VScrollbar, Item,
         StatusDetails, StatusLarge,
         MenuItem, SubMenuItem, MenuCmdBar,
@@ -485,6 +521,7 @@ struct Hit {
 class ExplorerApp {
 public:
     ExplorerApp(core::Platform& platform, core::IconProvider* icons = nullptr);
+    ~ExplorerApp();
 
     void initialize(bool fresh_window = false);
     void set_dpi(int dpi);
@@ -553,7 +590,7 @@ public:
     void mouse_leave();
     void mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click);
     // `right` selects the right-button release path (held right-drag marquee then menu).
-    void mouse_up(int x, int y, bool right = false);
+    void mouse_up(int x, int y, bool right = false, bool ctrl = false, bool shift = false);
     void mouse_wheel(int delta, bool horizontal = false);
     void prewarm_shell_context();
     // Minimized/hidden window: drop warm shell-menu helper processes until the next use.
@@ -564,6 +601,10 @@ public:
 
     // ---- user actions ----
     void navigate(const std::wstring& path, const std::wstring& select_path = {});
+    // External shell reveal/select (IShellWindows / SHOpenFolderAndSelectItems / /select).
+    // Reuses an already-loaded matching tab/folder without re-enumerating from disk.
+    void reveal_items(const std::wstring& folder, const std::vector<std::wstring>& item_paths,
+                      bool deselect_others = true);
     void go_back();
     void go_forward();
     void go_up();
@@ -691,6 +732,9 @@ public:
     int detail_h_scroll() const { return detail_h_scroll_; }
     bool column_visible(core::ColumnId id) const;
     int column_width(core::ColumnId id) const;
+    // Single-source displayed column width (logical px): Recycle Bin uses its own compact
+    // default widths until the user resizes a column (persisted ColumnPref then wins).
+    int detail_column_display_width(core::ColumnId id) const;
     const std::vector<core::ColumnPref>& columns() const { return columns_; }
     bool rename_active() const { return rename_active_; }
     bool path_edit_active() const { return path_edit_active_; }
@@ -712,7 +756,39 @@ public:
     bool preview_pane() const { return preview_pane_; }
     bool details_pane() const { return details_pane_; }
     int preview_width() const { return preview_width_; }
-    int pane_width() const { return preview_pane_ ? preview_width_ : pane_width_; }
+    int pane_width() const { return (preview_pane_ || terminal_visible()) ? preview_width_ : pane_width_; }
+    // ---- embedded terminal pane (right-pane slot, one session per main window) ----
+    bool terminal_pane() const { return terminal_pane_; }
+    bool terminal_visible() const { return terminal_pane_ && !preview_pane_ && !details_pane_; }
+    bool terminal_focused() const { return terminal_focus_; }
+    // Active embedded shell session (PowerShell or Terminal/cmd); each mode keeps its own
+    // persistent session alive while the other mode is displayed.
+    bool terminal_session_started() const;
+    bool terminal_session_started_for(TerminalShell shell) const;
+    bool terminal_session_started_for_mode(TerminalMode mode) const;
+    // Blinking cursor model shared with the edit fields (GetCaretBlinkTime; solid on INFINITE).
+    bool terminal_cursor_blinking() const;
+    bool terminal_cursor_visible() const;
+    bool terminal_exited() const;
+    bool terminal_exited_for(TerminalShell shell) const;
+    bool terminal_exited_for_mode(TerminalMode mode) const;
+    TerminalShell terminal_shell() const { return terminal_mode_shell(terminal_mode_); }
+    TerminalMode terminal_mode() const { return terminal_mode_; }
+    const std::wstring& terminal_error() const;
+    const std::wstring& terminal_error_for(TerminalShell shell) const;
+    const std::wstring& terminal_error_for_mode(TerminalMode mode) const;
+    const TerminalVt& terminal_screen() const;
+    const TerminalVt& terminal_screen_for(TerminalShell shell) const;
+    const TerminalVt& terminal_screen_for_mode(TerminalMode mode) const;
+    TerminalBackend* terminal_backend() const;
+    TerminalBackend* terminal_backend_for(TerminalShell shell) const;
+    TerminalBackend* terminal_backend_for_mode(TerminalMode mode) const;
+    // Injects deterministic backends per embedded mode (render harness); stops any live
+    // sessions and creates one backend object per mode without starting processes.
+    void set_terminal_backend_factory(std::function<std::unique_ptr<TerminalBackend>(TerminalMode)> factory);
+    // Drains backend output into the VT screen (idempotent; paint calls it too).
+    void terminal_tick();
+    void toggle_terminal_pane();
     int preview_index() const { return tabs_.empty() ? 0 : static_cast<int>(tab().preview_index); }
     int preview_count() const { return static_cast<int>(selected_entries().size()); }
     const core::FileEntry* active_preview_entry() const;
@@ -737,6 +813,8 @@ public:
     bool marquee_active() const { return marquee_active_; }
     // True while the active marquee was started by holding the right mouse button.
     bool marquee_from_right() const { return marquee_active_ && marquee_right_; }
+    // Navigation pane keyboard focus row index (-1 = the content list owns the keyboard).
+    int nav_keyboard_focus() const { return nav_focus_; }
     // Internal item drag toward the Quick access sidebar (pin by drop).
     bool item_drag_pending() const { return item_drag_pending_; }
     bool item_drag_active() const { return item_drag_active_; }
@@ -761,8 +839,19 @@ public:
     void content_metadata(const core::FileEntry& entry, std::wstring& left, std::wstring& right) const;
     int columns_dialog_focus() const { return columns_dialog_focus_; }
     bool columns_dialog_focus_visible() const { return columns_dialog_focus_visible_; }
-    // External shell drop (WM_DROPFILES): pins paths only when dropped over the nav sidebar.
-    bool drop_external_paths_at(const std::vector<std::wstring>& paths, int x, int y);
+    // External shell drop (OLE drop target / WM_DROPFILES): pins paths over the nav sidebar,
+    // otherwise copies/moves them into the folder under the cursor (or the current folder).
+    // `effect` is a DROPEFFECT bitmask (1 copy, 2 move).
+    bool drop_external_paths_at(const std::vector<std::wstring>& paths, int x, int y,
+                                uint32_t effect = 1);
+    // Effect to display while dragging external files over the window (0 = none).
+    uint32_t drop_effect_at(int x, int y, uint32_t allowed_effects, bool ctrl, bool shift,
+                            const std::vector<std::wstring>& sources = {}) const;
+    // Right-button drag-drop menu (Copy/Move/Create shortcut/Cancel for content targets, Pin
+    // here/Cancel for sidebar, Move here/Cancel for Recycle Bin targets).
+    void show_right_drag_drop_menu(const std::vector<std::wstring>& paths, int x, int y);
+    bool item_drag_right() const { return item_drag_right_; }
+    bool item_drag_over_recycle() const { return item_drag_over_recycle_; }
     // True while a mouse press owns capture (rubber band, caption button press, nav resize, drag).
     bool mouse_captured() const
     {
@@ -799,6 +888,7 @@ public:
         return value;
     }
     std::wstring folder_title() const;
+    bool in_recycle_bin() const;
 
 private:
     // layout
@@ -847,6 +937,7 @@ private:
     void paint_pane(Canvas& c);
     void paint_preview(Canvas& c, const RECT& area);
     void paint_details_pane(Canvas& c, const RECT& area);
+    void paint_terminal(Canvas& c);
     void paint_status(Canvas& c);
     void paint_rename_overlay(Canvas& c);
     void paint_drag_overlay(Canvas& c);
@@ -870,6 +961,8 @@ private:
     core::ColumnPref* column_pref(core::ColumnId id);
     const core::ColumnPref* column_pref(core::ColumnId id) const;
     void open_header_column_menu(int visible_col_index, POINT anchor);
+    // Breadcrumb chevron dropdown (sibling folders / hidden ancestors / subfolders; drives at root).
+    void open_crumb_drop(int chevron_index, POINT anchor);
     void scroll_detail_horizontal(int logical_delta);
     void open_columns_dialog();
     void close_columns_dialog();
@@ -895,6 +988,7 @@ private:
     void load_tab(int tab_index);
     void on_enum_done(int tab_index, uint64_t generation, core::EnumResult result);
     void on_drives_done(int tab_index, uint64_t generation, std::vector<core::DriveInfo> drives);
+    void reveal_pending_path();
     void rebuild_items(int tab_index, bool keep_selection, bool partial = false);
     void update_preview_text();
     void step_preview_internal(int delta);
@@ -930,6 +1024,11 @@ private:
     void select_arrangement_item(int index, bool ctrl, bool shift);
     void move_selection(int dx, int dy, bool extend);
     void update_marquee_selection();
+    // Edge auto-scroll while a marquee is held near/beyond the viewport top or bottom: the host
+    // animation timer keeps ticking while marquee_autoscroll_ready() is true so holding still at
+    // the edge keeps scrolling (wheel/keyboard scrolling stays independent).
+    bool marquee_autoscroll_ready() const;
+    void marquee_autoscroll_step();
     void clamp_scroll(TabState& t);
     // Clears transient pointer/mouse state (hover, pressed, drags, marquee, point-to-select
     // arming) whenever the active view/tab/navigation/selection context changes so stale
@@ -966,6 +1065,12 @@ private:
     void cmd_extract_here();
     void cmd_edit_notepad();
     void cmd_send_to(core::KnownFolder folder);
+    bool cmd_empty_bin_enabled() const;
+    bool cmd_restore_all_enabled() const;
+    void cmd_empty_recycle_bin();
+    void cmd_restore_all_recycle();
+    void cmd_restore_recycle_selected();
+    void cmd_delete_recycle_selected();
     void refresh_shell_context_menu(bool force_classic = false);
     void release_shell_context();
     void schedule_shell_context_prefetch(bool force = false);
@@ -1014,6 +1119,37 @@ private:
     void set_group(core::GroupField group);
     void toggle_details_pane();
     void toggle_preview_pane();
+    // Embedded terminal lifecycle/actions (right-pane slot; session survives pane switches).
+    struct TerminalSession {
+        std::unique_ptr<TerminalBackend> backend;
+        TerminalVt vt;
+        bool started = false;
+        bool exited = false;
+        std::wstring error;
+    };
+    TerminalSession& terminal_session(TerminalMode mode);
+    const TerminalSession& terminal_session(TerminalMode mode) const;
+    TerminalSession& active_terminal_session() { return terminal_session(terminal_mode_); }
+    const TerminalSession& active_terminal_session() const { return terminal_session(terminal_mode_); }
+    void ensure_terminal_backends();
+    std::wstring terminal_cwd() const;
+    // Starts a fresh session for `mode`; admin starts open a UAC-elevated helper and never
+    // deactivate the previously visible session until they succeed (cancel keeps prior state).
+    bool start_terminal_session(TerminalMode mode, bool deactivate_others);
+    void stop_terminal_session(TerminalMode mode);
+    void stop_all_terminal_sessions();
+    void close_terminal_pane();
+    void select_terminal_mode(TerminalMode mode);
+    void terminal_write(const std::string& bytes);
+    bool terminal_key(int vk, bool ctrl, bool shift, bool alt);
+    void terminal_char(wchar_t ch);
+    void terminal_paste_clipboard();
+    void terminal_sync_size();
+    bool terminal_poll();
+    std::wstring terminal_title() const;
+    uint64_t terminal_clock_now() const;
+    void reset_terminal_caret_clock();
+    RECT terminal_cursor_rect() const;
     void toggle_hidden();
     void toggle_extensions();
     void toggle_nav_pane();
@@ -1021,14 +1157,26 @@ private:
     void toggle_item_check_boxes();
     void toggle_context_menu_modern();
     void add_pinned_path(const std::wstring& path);
+    void persist_settings();
     void unpin_path(const std::wstring& path);
     int known_folder_kind_for_path(const std::wstring& path) const;
     bool quick_path_available(const std::wstring& path, const std::wstring& onedrive) const;
     bool sanitize_quick_model();
     int quick_drop_index_for_y(int y, const std::wstring& exclude_path, int* out_line_y) const;
     void cancel_item_drag();
-    void start_item_marquee(int x, int y, bool ctrl);
-    void begin_item_pin_drag(int x, int y);
+    // Starts the native OLE drag-out for the pressed/selected items (blocking until drop/cancel).
+    bool start_file_drag(int x, int y);
+    bool drop_destination_at(int x, int y, std::wstring* dest) const;
+    bool nav_recycle_row_at(int x, int y) const;
+    bool drop_target_is_recycle_at(int x, int y) const;
+    bool apply_drop_to_folder(const std::vector<std::wstring>& paths, const std::wstring& dest,
+                              uint32_t effect);
+    bool recycle_drop_paths(const std::vector<std::wstring>& paths);
+    bool create_shortcuts_in_folder(const std::vector<std::wstring>& paths,
+                                    const std::wstring& dest);
+    void arm_item_drag(int x, int y, int hit_index, bool right, bool single_open,
+                       bool deferred_collapse);
+    void begin_item_drag(int x, int y);
     void cancel_nav_drag();
     void update_nav_drag_drop(int x, int y);
     void update_item_drag_drop(int x, int y);
@@ -1115,6 +1263,18 @@ private:
     int pane_width_ = 275;
     int preview_width_ = 320;
     bool preview_focus_ = false;
+    // Embedded terminal pane: one persistent session per embedded shell (PowerShell / cmd)
+    // in the main window, preserved across mode switches, Preview/Details toggles and tab
+    // navigation; only the close X (kills all embedded sessions), process exit + reopen, or
+    // app shutdown resets them.
+    std::function<std::unique_ptr<TerminalBackend>(TerminalMode)> terminal_backend_factory_;
+    TerminalSession terminal_sessions_[4];  // indexed by TerminalMode
+    bool terminal_pane_ = false;
+    bool terminal_focus_ = false;
+    TerminalMode terminal_mode_ = TerminalMode::PowerShell;  // active/displayed embedded mode
+    int terminal_cols_ = 0;
+    int terminal_rows_ = 0;
+    uint64_t terminal_caret_epoch_ = 0;
     bool pane_resize_active_ = false;
     bool pane_resize_preview_ = false;
     int pane_resize_start_x_ = 0;
@@ -1186,6 +1346,9 @@ private:
     bool path_edit_replace_ = false;
     bool search_focus_ = false;
     bool search_replace_ = false;
+    // Query text edited while the search box had focus but not yet applied (Enter/magnifier);
+    // leaving the box commits it so the visible list always matches the visible query.
+    bool search_pending_ = false;
 
     bool rename_active_ = false;
     int rename_item_ = -1;
@@ -1201,10 +1364,17 @@ private:
     bool nav_resize_active_ = false;
     int nav_resize_start_x_ = 0;
     int nav_resize_start_w_ = 222;
+    // Navigation pane keyboard focus (-1 = content/list owns the keyboard). Set by clicking a
+    // nav row/chevron or by cycling regions with F6/Tab; cleared when focus returns to content.
+    int nav_focus_ = -1;
+    wchar_t nav_typeahead_char_ = 0;  // last jump letter while the nav pane owns the keyboard
+
+    // Populated by open_crumb_drop while a CrumbDrop menu is open/built.
+    std::vector<std::wstring> crumb_drop_paths_;
+    std::wstring crumb_drop_current_;
 
     bool marquee_active_ = false;
     bool marquee_right_ = false;  // marquee started by the right button (menu opens on release)
-    bool marquee_from_item_ = false;  // left hold-drag started on an item (switches to pin over nav)
     POINT marquee_start_{};
     POINT marquee_end_{};
     bool marquee_additive_ = false;
@@ -1216,6 +1386,9 @@ private:
     POINT item_drag_pos_{};
     int item_drag_item_ = -1;
     bool item_drag_deferred_collapse_ = false;
+    bool item_drag_single_open_ = false;  // single-click mode opens on release unless dragged
+    bool item_drag_right_ = false;        // right-button drag (OLE right drag / right-drop menu)
+    bool item_drag_over_recycle_ = false; // pointer over the sidebar Recycle Bin row
     std::vector<std::wstring> item_drag_paths_;
     std::vector<char> item_drag_base_selection_;
     int item_drag_base_anchor_ = -1;
@@ -1231,6 +1404,12 @@ private:
     bool nav_context_is_quick_ = false;
     bool nav_context_is_file_ = false;
     bool nav_context_is_default_ = false;
+    // Pending right-drag drop menu target (populated when the menu opens, consumed on choose).
+    std::vector<std::wstring> right_drag_drop_paths_;
+    std::wstring right_drag_drop_dest_;
+    bool right_drag_drop_sidebar_ = false;
+    bool right_drag_drop_recycle_ = false;
+    int right_drag_drop_index_ = -1;
     POINT context_anchor_{};  // client point where the open context menu was requested
     bool context_classic_override_ = false;  // one-shot "Show more options" classic reopen
     int tab_context_index_ = -1;  // tab targeted by the open TabContext menu
@@ -1302,6 +1481,8 @@ private:
     std::map<std::wstring, std::shared_ptr<core::CancelToken>> thumb_tokens_;
     std::set<std::wstring> icon_requested_;  // keys already asked from the icon provider
     std::vector<std::wstring> pending_select_;
+    std::wstring pending_reveal_path_;
+    std::vector<std::wstring> pending_reveal_paths_;
     struct ClosedTabRecord {
         std::wstring path;
         core::ViewMode view = core::ViewMode::Tiles;
