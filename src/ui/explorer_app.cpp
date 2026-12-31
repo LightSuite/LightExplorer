@@ -241,7 +241,7 @@ uint64_t ExplorerApp::menu_hover_delay_ms() const
     // Classic Win11 waits SPI_GETMENUSHOWDELAY (~400 ms, and the API fallback was also 400 ms).
     // Our own-drawn popup skips that turtle: a short 90 ms dwell avoids accidental fly-outs
     // while opening submenus almost instantly.
-    return 90;
+    return 200;
 }
 
 double ExplorerApp::menu_open_progress(const Menu& menu) const
