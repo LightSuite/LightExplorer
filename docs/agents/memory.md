@@ -1,5 +1,7 @@
 # LightExplorer — Agent Memory (newest first)
 
+2026-12-31 | Release v0.1.65 | Merged PR #5 (cold-start + incomplete-enumeration fixes), bumped app/setup manifests to 0.1.65; TEST_OK 365, BUILD_OK; installed hash==build `34672A2B…852F5`, PID 15848; GitHub release v0.1.65 published with zip (sha `e978264a…a05c`) and setup (sha `7d14a22d…3b16`) + `.sha256` assets | pending
+
 2026-12-31 | Isolate cold-start and incomplete-enumeration fixes | Deferred Jump List COM work; replaced startup Known Folder shell calls with environment/User Shell Folders lookups; moved stock folder icon resolution off first-paint UI; EnumCache stores progressive + final batches and revisit benchmark asserts full count; TEST_OK 365, `ENUM_CACHE_OK entries=225`, `BENCH_DONE scenarios=19 failures=0`, `BUILD_OK`; process open visible 86–104 ms but optional process-close harness timed out | pending
 
 2026-12-31 | Document local production release workflow | README documents `scripts\release-local-run.ps1` for build, install, SHA-256 verification, and launch | pending
