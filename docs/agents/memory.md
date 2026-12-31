@@ -2,6 +2,8 @@
 
 2026-12-31 | Document local production release workflow | README documents `scripts\release-local-run.ps1` for build, install, SHA-256 verification, and launch | pending
 
+- 2026-12-31 | Release v0.1.64 | Bumped app/setup manifests; raised submenu hover delay 90→200 ms; TEST_OK 365 and BUILD_OK; local release script installed hash==build `5DA0F085…C704F011`, PID 7360; GitHub release published with zip/setup + SHA-256 assets | pending
+
 Format: `date | intent | summary | commit`
 
 - 2026-12-31 | Local production install/run script | Added standalone `scripts\release-local-run.ps1`; release build/package, close old process, install with `--no-launch`, verify SHA-256, then relaunch nonblocking; fixed `Start-Process -Wait` hanging on the Setup-launched app; verified TEST_OK 365, BUILD_OK, installed hash == build `CF28C54B…14A08DD`, PID 18800 | pending
