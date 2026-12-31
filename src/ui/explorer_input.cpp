@@ -230,6 +230,14 @@ Hit ExplorerApp::hit_test(int x, int y) const
                 return Hit{ Hit::Kind::UsageLegendMode, -1 };
             if (pt_in(layout_.usage_header, x, y))
                 return Hit{ Hit::Kind::UsageHandle, -1 };
+            if (usage_has_result() && !layout_.usage_cell_rects.empty()) {
+                // Linear reverse scan over <=240 precomputed rects: only runs while the pointer
+                // is already inside the disk-usage drawer, never during paint or idle.
+                for (size_t i = layout_.usage_cell_rects.size(); i-- > 0;) {
+                    if (pt_in(layout_.usage_cell_rects[i], x, y))
+                        return Hit{ Hit::Kind::UsageCell, static_cast<int>(i) };
+                }
+            }
             if (pt_in(layout_.usage_drawer, x, y))
                 return Hit{};
         }
@@ -1012,6 +1020,18 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             usage_drag_active_ = true;
             usage_drag_start_y_ = y;
             usage_drag_start_h_ = usage_height_;
+            return;
+        }
+        if (h.kind == Hit::Kind::UsageCell) {
+            if (h.index >= 0 && static_cast<size_t>(h.index) < usage_cells_.size()) {
+                const std::wstring target = usage_cells_[static_cast<size_t>(h.index)].path;
+                if (!target.empty()) {
+                    if (ctrl)
+                        open_in_new_tab(target);
+                    else
+                        navigate(target);
+                }
+            }
             return;
         }
         if (pt_in(layout_.usage_drawer, x, y))

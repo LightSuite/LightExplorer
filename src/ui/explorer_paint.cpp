@@ -1213,9 +1213,37 @@ void ExplorerApp::paint_thispc_usage(Canvas& c)
             draw_glyph(c, fonts_.glyph, glyph::ChevronDown, r, theme_.cmd_icon);
     };
 
-    // Title with a small icon like native command-bar commands.
+    refresh_usage_drives();
+    const std::wstring drive_label = usage_drives_.empty()
+                                         ? L"C:\\"
+                                         : usage_drives_[static_cast<size_t>(usage_drive_index_)];
+    // Title with a small icon like native command-bar commands, plus the current drive
+    // capacity / scanned summary right-aligned in the same header band.
     const int title_l = hdr.left + S(12);
-    const RECT title_r{ title_l + S(22), hdr.top, layout_.usage_legend_toggle.left - S(10), hdr.bottom };
+    RECT title_r{ title_l + S(22), hdr.top, layout_.usage_legend_toggle.left - S(10), hdr.bottom };
+    const core::DriveInfo* drive_info = nullptr;
+    for (const core::DriveInfo& drv : drives_) {
+        if (core::iequals(drv.root, drive_label)) {
+            drive_info = &drv;
+            break;
+        }
+    }
+    std::wstring usage_summary;
+    if (drive_info && drive_info->total > 0) {
+        if (usage_has_result_ && usage_tree_)
+            usage_summary += core::format_size(usage_tree_->total_bytes) + L" scanned \u00B7 ";
+        usage_summary += core::format_capacity_line(drive_info->free, drive_info->total);
+    }
+    if (!usage_summary.empty()) {
+        const int sw = static_cast<int>(text_measure(fonts_.sub, usage_summary).cx);
+        const int title_w = static_cast<int>(text_measure(fonts_.cmd, L"Disk usage").cx);
+        if (title_r.right - title_r.left > sw + title_w + S(18)) {
+            c.text(fonts_.sub, usage_summary,
+                   RECT{ title_r.right - sw, title_r.top, title_r.right, title_r.bottom },
+                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.text_secondary);
+            title_r.right -= sw + S(14);
+        }
+    }
     draw_glyph(c, fonts_.glyph, glyph::Monitor,
                RECT{ title_l, (hdr.top + hdr.bottom) / 2 - S(8), title_l + S(16),
                      (hdr.top + hdr.bottom) / 2 + S(8) },
@@ -1227,10 +1255,6 @@ void ExplorerApp::paint_thispc_usage(Canvas& c)
     c.fill_rect(sep_x, hdr.top + S(10), sep_x + std::max(1, S(1)), hdr.bottom - S(10),
                 theme_.cmd_sep);
 
-    refresh_usage_drives();
-    const std::wstring drive_label = usage_drives_.empty()
-                                         ? L"C:\\"
-                                         : usage_drives_[static_cast<size_t>(usage_drive_index_)];
     // Drive selector: label + chevron, flat command-bar hover.
     {
         const RECT r = layout_.usage_drive;
@@ -1301,29 +1325,41 @@ void ExplorerApp::paint_thispc_usage(Canvas& c)
                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                theme_.text_secondary);
     } else if (usage_has_result_ && !usage_cells_.empty()) {
+        const uint64_t scanned_total = usage_tree_ ? usage_tree_->total_bytes : 0;
         for (size_t i = 0; i < usage_cells_.size() && i < usage_cell_rects_.size(); ++i) {
             const core::TreemapCell& cell = usage_cells_[i];
             const RECT r = usage_cell_rects_[i];
-            if (r.right - r.left <= 1 || r.bottom - r.top <= 1)
-                continue;
-            const COLORREF fill =
-                blend_color(theme_.card, category_color(cell.category),
-                            theme_.dark ? 0.60 : 0.72);
-            c.boxed(r.left, r.top, r.right, r.bottom, S(2), fill, theme_.card_border);
             const int w = static_cast<int>(r.right - r.left);
             const int h = static_cast<int>(r.bottom - r.top);
-            // Only label cells large enough for two non-overlapping lines (name + size).
-            if (w >= S(72) && h >= S(28)) {
+            if (w <= 1 || h <= 1)
+                continue;
+            const bool hovered =
+                hover_.kind == Hit::Kind::UsageCell && hover_.index == static_cast<int>(i);
+            const double base = theme_.dark ? 0.58 : 0.70;
+            const double strength = std::clamp(base - 0.035 * std::min(4, cell.depth), 0.44, base);
+            const COLORREF fill = blend_color(theme_.card, category_color(cell.category), strength);
+            c.boxed(r.left, r.top, r.right, r.bottom, S(2), fill,
+                    hovered ? theme_.accent : theme_.card_border);
+            if (w >= S(64) && h >= S(44)) {
+                const int pct = scanned_total > 0
+                                    ? static_cast<int>(std::lround(100.0 * cell.size / scanned_total))
+                                    : 0;
                 c.text(fonts_.small_strong, cell.name,
                        RECT{ r.left + S(5), r.top + S(6), r.right - S(5), r.top + S(6) + S(17) },
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                        theme_.menu_text);
-                if (h >= S(52)) {
-                    c.text(fonts_.small, core::format_size(cell.size),
-                           RECT{ r.left + S(5), r.top + S(25), r.right - S(5), r.top + S(25) + S(17) },
-                           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                           theme_.text_secondary);
-                }
+                const std::wstring line =
+                    core::format_size(cell.size) + L" \u00B7 " + std::to_wstring(pct) + L"%";
+                c.text(fonts_.small, line,
+                       RECT{ r.left + S(5), r.top + S(25), r.right - S(5), r.top + S(25) + S(17) },
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                       theme_.text_secondary);
+            } else if (w >= S(38) && h >= S(18)) {
+                // Compact one-line label so medium tiles still say what folder they are.
+                c.text(fonts_.small, cell.name,
+                       RECT{ r.left + S(4), r.top, r.right - S(4), r.bottom },
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                       theme_.menu_text);
             }
         }
     } else if (usage_scanning_) {
@@ -1351,8 +1387,12 @@ void ExplorerApp::paint_thispc_usage(Canvas& c)
         const bool legend_hdr_hot = hover_.kind == Hit::Kind::UsageLegendMode;
         if (legend_hdr_hot)
             c.fill_rect(legend.left + S(1), lhdr.top, legend.right, lhdr.bottom, theme_.cmd_hover);
-        c.text(fonts_.small_strong,
-               usage_legend_exts_ ? L"Formats \u00B7 Extensions" : L"Formats \u00B7 Types",
+        const wchar_t* legend_title = L"Formats \u00B7 Types";
+        if (usage_legend_mode_ == 1)
+            legend_title = L"Formats \u00B7 Extensions";
+        else if (usage_legend_mode_ == 2)
+            legend_title = L"Formats \u00B7 Largest files";
+        c.text(fonts_.small_strong, legend_title,
                RECT{ lx, lhdr.top, lr, lhdr.bottom },
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                theme_.menu_text);
@@ -1363,7 +1403,7 @@ void ExplorerApp::paint_thispc_usage(Canvas& c)
         if (usage_tree_) {
             int y = lhdr.bottom + S(2);
             const int max_rows = std::max(0, static_cast<int>((legend.bottom - y) / row_h));
-            if (usage_legend_exts_) {
+            if (usage_legend_mode_ == 1) {
                 const auto& exts = usage_tree_->top_extensions;
                 for (int ri = 0; ri < static_cast<int>(exts.size()) && ri < max_rows; ++ri) {
                     const core::ExtensionStat& row = exts[static_cast<size_t>(ri)];
@@ -1382,6 +1422,34 @@ void ExplorerApp::paint_thispc_usage(Canvas& c)
                     y += row_h;
                 }
                 if (exts.empty()) {
+                    c.text(fonts_.small, L"No files yet",
+                           RECT{ lx, y, lr, y + row_h },
+                           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                           theme_.text_secondary);
+                }
+            } else if (usage_legend_mode_ == 2) {
+                const auto& files = usage_tree_->top_files;
+                for (int ri = 0; ri < static_cast<int>(files.size()) && ri < max_rows; ++ri) {
+                    const core::LargestFile& row = files[static_cast<size_t>(ri)];
+                    const size_t slash = row.path.find_last_of(L"\\/");
+                    const std::wstring name = slash == std::wstring::npos
+                                                  ? row.path
+                                                  : row.path.substr(slash + 1);
+                    const int cy = y + row_h / 2;
+                    c.round_fill(lx, cy - S(5), lx + S(10), cy + S(5), S(2),
+                                 category_color(row.category));
+                    const std::wstring size_text = core::format_size(row.size);
+                    const int sw = static_cast<int>(text_measure(fonts_.small, size_text).cx);
+                    c.text(fonts_.small, name,
+                           RECT{ lx + S(16), y, lr - sw - S(8), y + row_h },
+                           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                           theme_.menu_text);
+                    c.text(fonts_.small, size_text, RECT{ lr - sw - S(2), y, lr, y + row_h },
+                           DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                           theme_.text_secondary);
+                    y += row_h;
+                }
+                if (files.empty()) {
                     c.text(fonts_.small, L"No files yet",
                            RECT{ lx, y, lr, y + row_h },
                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1429,6 +1497,72 @@ void ExplorerApp::paint_thispc_usage(Canvas& c)
         }
     }
     c.clear_clip();
+
+    // Hover tooltip for the treemap cell under the pointer. Painted only while a cell is
+    // hovered, fully outside the treemap clip so it can overlap the legend/header.
+    if (!usage_open_ || hover_.kind != Hit::Kind::UsageCell || hover_.index < 0 ||
+        static_cast<size_t>(hover_.index) >= usage_cells_.size() || mouse_.x < 0 || mouse_.y < 0)
+        return;
+    const core::TreemapCell& cell = usage_cells_[static_cast<size_t>(hover_.index)];
+    const uint64_t scanned_total = usage_tree_ ? usage_tree_->total_bytes : 0;
+    const int pct = scanned_total > 0
+                        ? static_cast<int>(std::lround(100.0 * cell.size / scanned_total))
+                        : 0;
+    std::vector<std::wstring> lines;
+    lines.reserve(5);
+    lines.push_back(cell.is_files ? cell.name + L" \u00B7 direct files" : cell.name);
+    std::wstring stats = core::format_size(cell.size) + L" \u00B7 " +
+                         std::to_wstring(pct) + L"% of scanned";
+    if (cell.file_count > 0) {
+        stats += L" \u00B7 " + std::to_wstring(cell.file_count) +
+                 (cell.file_count == 1 ? L" file" : L" files");
+    }
+    lines.push_back(std::move(stats));
+    std::wstring meta = core::file_category_name(cell.category);
+    if (cell.is_files)
+        meta = L"Direct files \u00B7 " + meta;
+    lines.push_back(std::move(meta));
+    lines.push_back(cell.path.empty() ? L"Multiple folders" : cell.path);
+    if (!cell.path.empty())
+        lines.push_back(L"Click to open \u00B7 Ctrl+click for new tab");
+
+    const int pad_x = S(10);
+    const int pad_y = S(8);
+    const int line_h = S(18);
+    const int max_w = std::max(S(140), std::min(S(440), client_w_ - S(8)));
+    int content_w = 0;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const UiFont& f = i == 0 ? fonts_.small_strong : fonts_.small;
+        content_w = std::max(content_w, static_cast<int>(text_measure(f, lines[i]).cx));
+    }
+    const int box_w = std::min(content_w + pad_x * 2, max_w);
+    const int box_h = pad_y * 2 + line_h * static_cast<int>(lines.size());
+    int tx = mouse_.x + S(14);
+    int ty = mouse_.y + S(16);
+    if (tx + box_w > client_w_ - S(4))
+        tx = mouse_.x - box_w - S(10);
+    if (ty + box_h > client_h_ - S(4))
+        ty = mouse_.y - box_h - S(10);
+    tx = std::clamp(tx, S(4), std::max(S(4), client_w_ - box_w - S(4)));
+    ty = std::clamp(ty, S(4), std::max(S(4), client_h_ - box_h - S(4)));
+    const RECT box{ tx, ty, tx + box_w, ty + box_h };
+    draw_diffuse_panel_shadow(c, theme_, box, S(6), S(1));
+    c.boxed(box.left, box.top, box.right, box.bottom, S(6), theme_.menu_bg, theme_.menu_border);
+    int ly = box.top + pad_y;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const UiFont& f = i == 0 ? fonts_.small_strong : fonts_.small;
+        COLORREF col = theme_.text_secondary;
+        if (i == 0)
+            col = theme_.menu_text;
+        else if (i == 3 && !cell.path.empty())
+            col = theme_.menu_text;
+        else if (i == 4)
+            col = theme_.text_secondary;
+        c.text(f, lines[i],
+               RECT{ box.left + pad_x, ly, box.right - pad_x, ly + line_h },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, col);
+        ly += line_h;
+    }
 }
 
 void ExplorerApp::paint_this_pc(Canvas& c, const TabState& t, const Visual& v, const core::FileEntry& entry,

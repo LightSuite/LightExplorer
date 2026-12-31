@@ -835,6 +835,12 @@ core::DiskUsageTree FakePlatform::make_default_disk_usage_tree(const std::wstrin
         { L".zip", 3 * GB, 40, FileCategory::Archives },
         { L".iso", 8 * GB, 3, FileCategory::DiskImages },
     };
+    const std::wstring rroot = root.back() == L'\\' ? root : root + L"\\";
+    t.top_files = {
+        { rroot + L"Games\\Common\\packed.pak", 18 * GB, FileCategory::Games },
+        { rroot + L"Windows\\System32\\shell32.dll", 14 * GB, FileCategory::System },
+        { rroot + L"Backups\\image.iso", 8 * GB, FileCategory::DiskImages },
+    };
     return t;
 }
 

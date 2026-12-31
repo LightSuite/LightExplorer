@@ -607,6 +607,9 @@ public:
     bool usage_scanning() const { return usage_scanning_; }
     bool usage_has_result() const { return usage_has_result_; }
     size_t usage_cell_count() const { return usage_cells_.size(); }
+    const std::vector<core::TreemapCell>& usage_cells() const { return usage_cells_; }
+    int usage_hover_cell() const { return hover_.kind == Hit::Kind::UsageCell ? hover_.index : -1; }
+    int usage_legend_mode() const { return usage_legend_mode_; }
     uint64_t usage_entries() const { return usage_entries_; }
     const std::wstring& usage_root() const { return usage_current_root_; }
     bool settings_update_enabled() const;
@@ -1347,7 +1350,7 @@ private:
     bool usage_scanning_ = false;
     bool usage_has_result_ = false;
     bool usage_legend_open_ = true;
-    bool usage_legend_exts_ = false;
+    int usage_legend_mode_ = 0; // 0 = Types, 1 = Extensions, 2 = Largest files
     uint64_t usage_entries_ = 0;
     uint64_t usage_bytes_ = 0;
     std::shared_ptr<core::DiskUsageTree> usage_tree_;

@@ -509,6 +509,37 @@ void test_names_selection_settings()
             sum += c.size;
         }
         check(bounds && cells.size() <= 400 && sum <= t.root_node.size, "disk_usage.treemap_bounds");
+        core::DiskUsageTree gt;
+        gt.ok = true;
+        gt.root = L"C:\\";
+        gt.root_node.name = L"C:";
+        for (int i = 0; i < 20; ++i) {
+            core::DiskUsageNode c;
+            c.name = L"Dir" + std::to_wstring(i);
+            c.path = L"C:\\" + c.name;
+            c.size = static_cast<uint64_t>((i + 1) * 10);
+            gt.root_node.children.push_back(std::move(c));
+            gt.root_node.size += static_cast<uint64_t>((i + 1) * 10);
+        }
+        core::DiskUsageNode files;
+        files.name = L"Docs";
+        files.path = L"C:\\Docs";
+        files.size = 500;
+        files.is_dir = false;
+        files.is_files = true;
+        files.file_count = 4;
+        gt.root_node.children.push_back(std::move(files));
+        gt.root_node.size += 500;
+        gt.total_bytes = gt.root_node.size;
+        const auto gcells = core::treemap_layout(gt, 800, 400, 60);
+        bool grouped = false, files_ok = false;
+        for (const auto& c : gcells) {
+            if (c.name == L"Other (10 items)" && c.size == 550)
+                grouped = true;
+            if (c.name == L"Docs" && c.is_files && c.file_count == 4)
+                files_ok = true;
+        }
+        check(grouped && files_ok && gcells.size() <= 20, "disk_usage.treemap_grouping_files_meta");
         check(core::classify_file_category(L"x.rpf") == core::FileCategory::Games &&
                   core::classify_file_category(L"x.pak") == core::FileCategory::Archives &&
                   core::classify_file_category(L"x.psd") == core::FileCategory::Design &&

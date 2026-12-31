@@ -3148,7 +3148,7 @@ void ExplorerApp::toggle_usage_legend()
 
 void ExplorerApp::toggle_usage_legend_mode()
 {
-    usage_legend_exts_ = !usage_legend_exts_;
+    usage_legend_mode_ = (usage_legend_mode_ + 1) % 3;
     invalidate();
 }
 
@@ -3202,7 +3202,7 @@ void ExplorerApp::layout_usage_cells()
         return;
     const int bw = std::max(1, static_cast<int>(layout_.usage_body.right - layout_.usage_body.left));
     const int bh = std::max(1, static_cast<int>(layout_.usage_body.bottom - layout_.usage_body.top));
-    usage_cells_ = core::treemap_layout(*usage_tree_, bw, bh, 400);
+    usage_cells_ = core::treemap_layout(*usage_tree_, bw, bh, 240);
     usage_cell_rects_.reserve(usage_cells_.size());
     for (const core::TreemapCell& cell : usage_cells_) {
         RECT r{ layout_.usage_body.left + cell.left, layout_.usage_body.top + cell.top,

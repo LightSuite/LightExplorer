@@ -36,6 +36,7 @@ struct StoredDir {
     int parent = -1;
     uint64_t files_bytes = 0;
     uint64_t files_count = 0;
+    uint64_t subtree_files = 0;
     uint64_t size = 0;
     std::array<uint64_t, kCatCount> cat{};
     std::array<uint64_t, kCatCount> sub_cat{};
@@ -156,10 +157,15 @@ core::DiskUsageTree scan_disk_usage_tree(
     std::vector<CatTotals> thread_cats(static_cast<size_t>(worker_count));
     using ExtMap = std::unordered_map<std::wstring, std::pair<uint64_t, uint64_t>>;
     std::vector<ExtMap> thread_exts(static_cast<size_t>(worker_count));
+    constexpr size_t kTopFiles = 20;
+    std::vector<std::vector<core::LargestFile>> thread_top_files(static_cast<size_t>(worker_count));
 
     auto worker = [&](int wi) {
         CatTotals& totals = thread_cats[static_cast<size_t>(wi)];
         ExtMap& exts = thread_exts[static_cast<size_t>(wi)];
+        std::vector<core::LargestFile>& top_files =
+            thread_top_files[static_cast<size_t>(wi)];
+        top_files.reserve(kTopFiles);
         while (true) {
             Task task;
             {
@@ -247,6 +253,27 @@ core::DiskUsageTree scan_disk_usage_tree(
                                 e.first += sz;
                                 e.second += 1;
                                 total_bytes.fetch_add(sz);
+                                // Keep only the worker-local top 20: the path is built and
+                                // allocated only for a file that actually qualifies.
+                                if (top_files.size() < kTopFiles ||
+                                    sz > top_files.back().size) {
+                                    core::LargestFile lf;
+                                    lf.path = dir.back() == L'\\' ? dir + fd.cFileName
+                                                                 : dir + L"\\" + fd.cFileName;
+                                    lf.size = sz;
+                                    lf.category = cat;
+                                    auto pos = std::lower_bound(
+                                        top_files.begin(), top_files.end(), lf,
+                                        [](const core::LargestFile& a,
+                                           const core::LargestFile& b) {
+                                            if (a.size != b.size)
+                                                return a.size > b.size;
+                                            return a.path < b.path;
+                                        });
+                                    top_files.insert(pos, std::move(lf));
+                                    if (top_files.size() > kTopFiles)
+                                        top_files.pop_back();
+                                }
                             }
                         } while (FindNextFileW(find, &fd));
                         FindClose(find);
@@ -353,8 +380,26 @@ core::DiskUsageTree scan_disk_usage_tree(
             stats.resize(16);
         tree.top_extensions = std::move(stats);
     }
+    // Merge worker-local largest-file lists (bounded 20 per worker).
+    {
+        std::vector<core::LargestFile> merged;
+        merged.reserve(static_cast<size_t>(worker_count) * kTopFiles);
+        for (auto& list : thread_top_files)
+            for (core::LargestFile& f : list)
+                merged.push_back(std::move(f));
+        std::sort(merged.begin(), merged.end(),
+                  [](const core::LargestFile& a, const core::LargestFile& b) {
+                      if (a.size != b.size)
+                          return a.size > b.size;
+                      return a.path < b.path;
+                  });
+        if (merged.size() > kTopFiles)
+            merged.resize(kTopFiles);
+        tree.top_files = std::move(merged);
+    }
     for (StoredDir& r : nodes) {
         r.size = r.files_bytes;
+        r.subtree_files = r.files_count;
         r.sub_cat = r.cat;
     }
     for (size_t i = nodes.size(); i-- > 1;) {
@@ -363,6 +408,7 @@ core::DiskUsageTree scan_disk_usage_tree(
             continue;
         StoredDir& parent = nodes[static_cast<size_t>(child.parent)];
         parent.size += child.size;
+        parent.subtree_files += child.subtree_files;
         for (size_t c = 0; c < kCatCount; ++c)
             parent.sub_cat[c] += child.sub_cat[c];
     }
@@ -385,15 +431,19 @@ core::DiskUsageTree scan_disk_usage_tree(
             built[i].name = nodes[i].name;
             built[i].path = nodes[i].path;
             built[i].size = nodes[i].size;
+            built[i].file_count = nodes[i].subtree_files;
             built[i].is_dir = true;
             built[i].category = nodes[i].category;
             if (nodes[i].files_count > 0) {
                 core::DiskUsageNode files_node;
-                files_node.name = std::to_wstring(nodes[i].files_count) +
-                                  (nodes[i].files_count == 1 ? L" file" : L" files");
+                // Label the direct-files tile with its parent folder name instead of the
+                // anonymous "N files" text; tooltip paints the count and "direct files".
+                files_node.name = nodes[i].name;
                 files_node.path = nodes[i].path;
                 files_node.size = nodes[i].files_bytes;
+                files_node.file_count = nodes[i].files_count;
                 files_node.is_dir = false;
+                files_node.is_files = true;
                 files_node.category = nodes[i].category;
                 built[i].children.push_back(std::move(files_node));
             }

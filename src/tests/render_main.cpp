@@ -369,7 +369,8 @@ bool is_known_screen(const std::wstring& screen)
         L"preview_multi", L"preview_resized", L"preview_clicked", L"details_hscroll",
         L"folder_options_general", L"folder_options_view", L"single_click_hover",
         L"tabs_overflow", L"large_generic", L"edit_menu", L"folder_size", L"pin_drag",
-        L"folder_size_menu", L"content_mixed", L"thispc_usage",
+        L"folder_size_menu", L"content_mixed", L"thispc_usage", L"thispc_usage_hover",
+        L"thispc_usage_largest",
     };
     for (const wchar_t* name : kAll)
         if (screen == name)
@@ -390,6 +391,22 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         app.relayout();
         return app.thispc_usage_open() && app.usage_has_result() &&
                app.usage_cell_count() > 0;
+    }
+    if (screen == L"thispc_usage_hover" || screen == L"thispc_usage_largest") {
+        click_rect(app, app.layout().usage_toggle);
+        fake.complete_disk_usage_scan();
+        app.relayout();
+        if (!app.thispc_usage_open() || app.usage_cell_count() == 0)
+            return false;
+        if (screen == L"thispc_usage_largest") {
+            click_rect(app, app.layout().usage_legend_header);
+            click_rect(app, app.layout().usage_legend_header);
+            app.relayout();
+            return app.usage_legend_mode() == 2;
+        }
+        const RECT cr = app.layout().usage_cell_rects[0];
+        app.mouse_move(cx(cr), cy(cr));
+        return app.usage_hover_cell() == 0;
     }
     if (screen == L"folder") {
         app.navigate(L"C:\\");
@@ -7802,6 +7819,30 @@ void flow_thispc_usage(FlowReport& r)
     }
     r.check("thispc_usage_expand_streams_cells", scanning && progress_seen && cells_ok);
 
+    // Legend cycles Types -> Extensions -> Largest files without rescanning; hovering a cell
+    // resolves to its precomputed hit index (tooltip uses the same cell metadata).
+    bool legend_modes_ok = app.usage_legend_mode() == 0 &&
+                           fake.make_default_disk_usage_tree(L"C:\\").top_files.size() >= 2;
+    for (int m = 1; m <= 3; ++m) {
+        click_rect(app, app.layout().usage_legend_header);
+        legend_modes_ok = legend_modes_ok && app.usage_legend_mode() == (m % 3);
+    }
+    size_t click_idx = 0;
+    bool found_existing = false;
+    for (size_t i = 0; i < app.usage_cells().size(); ++i) {
+        if (fake.dir_exists(app.usage_cells()[i].path)) {
+            click_idx = i;
+            found_existing = true;
+            break;
+        }
+    }
+    bool hover_ok = false;
+    if (found_existing && click_idx < app.layout().usage_cell_rects.size()) {
+        const RECT cr = app.layout().usage_cell_rects[click_idx];
+        app.mouse_move(cx(cr), cy(cr));
+        hover_ok = app.usage_hover_cell() == static_cast<int>(click_idx);
+    }
+
     // Collapse stops the worker and hides the result; re-expanding the same drive is instant
     // from the session cache (no re-scan), so C -> D -> C never scans C twice.
     click_rect(app, app.layout().usage_toggle);
@@ -7826,6 +7867,16 @@ void flow_thispc_usage(FlowReport& r)
     const bool drive_c_cached = app.usage_root() == L"C:\\" &&
                                 app.usage_has_result() && !app.usage_scanning() &&
                                 fake.disk_usage_requests == req_before_expand + 3;
+    // Clicking a cell opens its folder in the current tab without rescanning.
+    std::wstring clicked_target;
+    bool cell_clicked = false;
+    if (found_existing && click_idx < app.layout().usage_cell_rects.size()) {
+        clicked_target = app.usage_cells()[click_idx].path;
+        click_rect(app, app.layout().usage_cell_rects[click_idx]);
+        cell_clicked = core::iequals(app.tab().path, clicked_target);
+        app.navigate(core::kThisPcPath);
+        app.relayout();
+    }
     // Leaving This PC cancels a running scan and hides the drawer.
     click_rect(app, app.layout().usage_rescan);  // explicit rescan of C starts a worker
     const int cancels_before = fake.disk_usage_cancels;
@@ -7837,6 +7888,8 @@ void flow_thispc_usage(FlowReport& r)
     r.check("thispc_usage_cycle_drives_scans_new", drive_d_scan && drive_e_scan);
     r.check("thispc_usage_return_cached_drive", drive_c_cached);
     r.check("thispc_usage_hide_cancels", hidden_cancels);
+    r.check("thispc_usage_legend_hover_modes", legend_modes_ok && hover_ok);
+    r.check("thispc_usage_cell_click_navigates", found_existing && cell_clicked);
     app.shutdown();
 }
 

@@ -30,6 +30,12 @@ struct ExtensionStat {
     FileCategory category = FileCategory::Other;
 };
 
+struct LargestFile {
+    std::wstring path;
+    uint64_t size = 0;
+    FileCategory category = FileCategory::Other;
+};
+
 constexpr int kFileCategoryCount = static_cast<int>(FileCategory::Count);
 const wchar_t* file_category_name(FileCategory category);
 FileCategory classify_file_category(const std::wstring& file_name);
@@ -40,7 +46,9 @@ struct DiskUsageNode {
     std::wstring name;
     std::wstring path;
     uint64_t size = 0;
+    uint64_t file_count = 0; // direct files for an is_files leaf, recursive total for folders
     bool is_dir = true;
+    bool is_files = false; // synthetic direct-files aggregate of the parent folder
     FileCategory category = FileCategory::Other;
     std::vector<DiskUsageNode> children;
 };
@@ -57,6 +65,7 @@ struct DiskUsageTree {
     std::array<uint64_t, kFileCategoryCount> category_bytes{};
     std::array<uint64_t, kFileCategoryCount> category_files{};
     std::vector<ExtensionStat> top_extensions; // largest file extensions across the scan
+    std::vector<LargestFile> top_files;        // top 20 largest files (path + size only)
 };
 
 struct TreemapCell {
@@ -67,8 +76,10 @@ struct TreemapCell {
     std::wstring name;
     std::wstring path;
     uint64_t size = 0;
+    uint64_t file_count = 0;
     int depth = 0;
     bool is_dir = false;
+    bool is_files = false;
     FileCategory category = FileCategory::Other;
 };
 

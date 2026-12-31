@@ -109,6 +109,96 @@ double worst_ratio(const std::vector<double>& sizes, size_t begin, size_t end, d
     return std::max((side2 * mx) / sum2, sum2 / (side2 * mn));
 }
 
+constexpr size_t kMaxChildrenPerNode = 12;
+
+// Collects the visible children of n sorted by size. When a folder has too many direct
+// children, everything past the top 11 is folded into one synthetic "Other (N items)" tile
+// so the treemap stays readable and bounded without allocating more than one extra node.
+void collect_children(const DiskUsageNode& n, std::vector<DiskUsageNode>& storage,
+                      std::vector<const DiskUsageNode*>& out)
+{
+    out.clear();
+    std::vector<const DiskUsageNode*> raw;
+    raw.reserve(n.children.size());
+    for (const DiskUsageNode& c : n.children)
+        if (c.size > 0)
+            raw.push_back(&c);
+    std::sort(raw.begin(), raw.end(), [](const DiskUsageNode* a, const DiskUsageNode* b) {
+        if (a->size != b->size)
+            return a->size > b->size;
+        return a->name < b->name;
+    });
+    if (raw.size() <= kMaxChildrenPerNode) {
+        out = std::move(raw);
+        return;
+    }
+    const size_t keep = kMaxChildrenPerNode - 1;
+    uint64_t other_size = 0;
+    uint64_t other_files = 0;
+    for (size_t i = keep; i < raw.size(); ++i) {
+        other_size += raw[i]->size;
+        other_files += raw[i]->file_count;
+    }
+    storage.reserve(1);
+    DiskUsageNode other;
+    other.name = L"Other (" + std::to_wstring(raw.size() - keep) + L" items)";
+    other.path = n.path;
+    other.size = other_size;
+    other.file_count = other_files;
+    other.is_dir = true;
+    other.category = FileCategory::Other;
+    storage.push_back(std::move(other));
+    out.reserve(kMaxChildrenPerNode);
+    for (size_t i = 0; i < keep; ++i)
+        out.push_back(raw[i]);
+    out.push_back(&storage.back());
+}
+
+void layout_items(const std::vector<const DiskUsageNode*>& items,
+                  const std::vector<double>& sizes, Rect r, int depth, size_t max_cells,
+                  std::vector<TreemapCell>& out);
+
+void layout_one(const DiskUsageNode& n, Rect r, int depth, size_t max_cells,
+                std::vector<TreemapCell>& out)
+{
+    if (out.size() >= max_cells)
+        return;
+    // Subdivide directory tiles only while the cell is still comfortably readable.
+    if (n.is_dir && !n.children.empty() && r.w >= 48 && r.h >= 36 && depth < 5 &&
+        out.size() < max_cells) {
+        std::vector<DiskUsageNode> grouped;
+        std::vector<const DiskUsageNode*> kids;
+        collect_children(n, grouped, kids);
+        if (!kids.empty()) {
+            std::vector<double> ks;
+            ks.reserve(kids.size());
+            for (const DiskUsageNode* k : kids)
+                ks.push_back(static_cast<double>(k->size));
+            layout_items(kids, ks, r, depth + 1, max_cells, out);
+            return;
+        }
+    }
+    if (out.size() >= max_cells)
+        return;
+    TreemapCell cell;
+    cell.left = static_cast<int>(std::lround(r.x));
+    cell.top = static_cast<int>(std::lround(r.y));
+    cell.right = std::max(cell.left + 1, static_cast<int>(std::lround(r.x + r.w)));
+    cell.bottom = std::max(cell.top + 1, static_cast<int>(std::lround(r.y + r.h)));
+    // Drop sub-2px slivers: they cannot show paint or labels and only add noise.
+    if (cell.right - cell.left < 2 || cell.bottom - cell.top < 2)
+        return;
+    cell.name = n.name;
+    cell.path = n.path;
+    cell.size = n.size;
+    cell.file_count = n.file_count;
+    cell.depth = depth;
+    cell.is_dir = n.is_dir;
+    cell.is_files = n.is_files;
+    cell.category = n.category;
+    out.push_back(std::move(cell));
+}
+
 void layout_items(const std::vector<const DiskUsageNode*>& items,
                   const std::vector<double>& sizes, Rect r, int depth, size_t max_cells,
                   std::vector<TreemapCell>& out)
@@ -116,41 +206,7 @@ void layout_items(const std::vector<const DiskUsageNode*>& items,
     if (items.empty() || r.w <= 0.5 || r.h <= 0.5 || out.size() >= max_cells)
         return;
     if (items.size() == 1) {
-        const DiskUsageNode& n = *items[0];
-        // Subdivide directory tiles when the cell is still comfortably clickable.
-        if (n.is_dir && !n.children.empty() && r.w >= 48 && r.h >= 36 && depth < 5 && out.size() < max_cells) {
-            std::vector<const DiskUsageNode*> kids;
-            for (const DiskUsageNode& c : n.children)
-                if (c.size > 0)
-                    kids.push_back(&c);
-            std::sort(kids.begin(), kids.end(), [](const DiskUsageNode* a, const DiskUsageNode* b) {
-                if (a->size != b->size)
-                    return a->size > b->size;
-                return a->name < b->name;
-            });
-            if (!kids.empty()) {
-                std::vector<double> ks;
-                ks.reserve(kids.size());
-                for (const DiskUsageNode* k : kids)
-                    ks.push_back(static_cast<double>(k->size));
-                layout_items(kids, ks, r, depth + 1, max_cells, out);
-                return;
-            }
-        }
-        if (out.size() >= max_cells)
-            return;
-        TreemapCell cell;
-        cell.left = static_cast<int>(std::lround(r.x));
-        cell.top = static_cast<int>(std::lround(r.y));
-        cell.right = std::max(cell.left + 1, static_cast<int>(std::lround(r.x + r.w)));
-        cell.bottom = std::max(cell.top + 1, static_cast<int>(std::lround(r.y + r.h)));
-        cell.name = n.name;
-        cell.path = n.path;
-        cell.size = n.size;
-        cell.depth = depth;
-        cell.is_dir = n.is_dir;
-        cell.category = n.category;
-        out.push_back(std::move(cell));
+        layout_one(*items[0], r, depth, max_cells, out);
         return;
     }
 
@@ -198,7 +254,7 @@ void layout_items(const std::vector<const DiskUsageNode*>& items,
                 cell.w = r.w * share;
             }
             offset += sizes[i];
-            layout_items({ items[i] }, { sizes[i] }, cell, depth + 1, max_cells, out);
+            layout_one(*items[i], cell, depth + 1, max_cells, out);
         }
         if (vertical_column) {
             r.x += thickness;
@@ -224,12 +280,10 @@ std::vector<TreemapCell> treemap_layout(const DiskUsageTree& tree, int width, in
     if (!tree.ok && root->children.empty() && root->size == 0)
         return out;
 
+    std::vector<DiskUsageNode> grouped;
     std::vector<const DiskUsageNode*> items;
-    if (!root->children.empty()) {
-        for (const DiskUsageNode& c : root->children)
-            if (c.size > 0)
-                items.push_back(&c);
-    }
+    if (!root->children.empty())
+        collect_children(*root, grouped, items);
     if (items.empty()) {
         // Root only (or empty tree): a single cell keeps the panel informative.
         TreemapCell cell;
@@ -240,17 +294,13 @@ std::vector<TreemapCell> treemap_layout(const DiskUsageTree& tree, int width, in
         cell.name = root->name.empty() ? tree.root : root->name;
         cell.path = root->path.empty() ? tree.root : root->path;
         cell.size = root->size;
+        cell.file_count = root->file_count;
         cell.depth = 0;
         cell.is_dir = true;
         cell.category = root->category;
         out.push_back(std::move(cell));
         return out;
     }
-    std::sort(items.begin(), items.end(), [](const DiskUsageNode* a, const DiskUsageNode* b) {
-        if (a->size != b->size)
-            return a->size > b->size;
-        return a->name < b->name;
-    });
     std::vector<double> sizes;
     sizes.reserve(items.size());
     for (const DiskUsageNode* n : items)
