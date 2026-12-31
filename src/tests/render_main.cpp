@@ -2069,6 +2069,79 @@ void flow_selection(FlowReport& r)
         app.relayout();
     }
 
+    // Reloads triggered from the context menu (shell verbs), refresh and hidden toggle keep the
+    // scrolled view position and selection instead of jumping back to the first item.
+    {
+        app.set_size(900, 520);
+        app.navigate(L"C:\\");
+        app.key_down(VK_END, false, false, false);
+        app.key_down(VK_UP, false, true, false);
+        const int scrolled = app.tab().scroll_y;
+        const size_t sel_count = core::selected_count(app.tab().selected);
+        app.refresh();
+        r.check("refresh_keeps_scroll_selection",
+                scrolled > 0 && sel_count > 1 && app.tab().scroll_y == scrolled &&
+                    core::selected_count(app.tab().selected) == sel_count);
+        core::ShellMenuEntry cpath;
+        cpath.label = L"Copy as path";
+        cpath.command_id = 61;
+        f.fake.shell_context_menu_entries = { cpath };
+        f.fake.shell_context_menu_enabled = true;
+        int selected_visible = -1;
+        const RECT cvp = app.layout().content_viewport;
+        for (int i = 0; i < static_cast<int>(app.tab().selected.size()); ++i) {
+            int ix = 0, iy = 0;
+            if (app.tab().selected[static_cast<size_t>(i)] && item_center(app, i, ix, iy) &&
+                iy >= cvp.top && iy < cvp.bottom) {
+                selected_visible = i;
+                break;
+            }
+        }
+        click_item(app, selected_visible, false, false, true);
+        const bool open = app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context &&
+                          menu_item_by_label(app.menus()[0], L"Copy as path") != nullptr;
+        const bool invoked = open && click_menu_label(app, L"Copy as path");
+        r.check("shell_context_verb_keeps_scroll",
+                invoked && app.tab().scroll_y == scrolled &&
+                    core::selected_count(app.tab().selected) == sel_count);
+        f.fake.shell_context_menu_entries.clear();
+        f.fake.shell_context_menu_enabled = false;
+    }
+
+    // Hold-click drag inside the content window draws a marquee multi-selection (classic);
+    // it must not jump straight into drag-to-pin while the pointer stays in the content pane.
+    {
+        app.set_size(900, 520);
+        app.navigate(L"C:\\");
+        app.tab().scroll_y = 0;
+        app.relayout();
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        const RECT hold_vp = app.layout().content_viewport;
+        bool centers = item_center(app, 0, x0, y0);
+        if (centers) {
+            centers = false;
+            for (int i = 1; i < 16; ++i) {
+                int ix = 0, iy = 0;
+                if (item_center(app, i, ix, iy) && iy > y0 + 8 && iy < hold_vp.bottom - 4 &&
+                    std::abs(ix - x0) > 8) {
+                    x1 = ix;
+                    y1 = iy;
+                    centers = true;
+                    break;
+                }
+            }
+        }
+        app.mouse_move(x0, y0);
+        app.mouse_down(x0, y0, false, false, false, false);
+        app.mouse_move(x1, y1);
+        const bool marquee_on = app.marquee_active() && !app.item_drag_active() &&
+                                core::selected_count(app.tab().selected) >= 2;
+        app.mouse_up(x1, y1);
+        r.check("hold_drag_marquees_not_pin",
+                centers && marquee_on && !app.marquee_active() && !app.item_drag_active() &&
+                    core::selected_count(app.tab().selected) >= 2);
+    }
+
     // Item checkboxes: 14x14 paint/hit rect shared; header select-all toggles all/clear.
     {
         const std::wstring docs = L"C:\\Users\\Alex\\Documents";

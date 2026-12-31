@@ -391,6 +391,10 @@ void ExplorerApp::cancel_marquee()
     marquee_base_.clear();
     marquee_additive_ = false;
     marquee_right_ = false;
+    marquee_from_item_ = false;
+    item_drag_paths_.clear();
+    item_drag_base_selection_.clear();
+    item_drag_item_ = -1;
     invalidate();
 }
 
@@ -563,6 +567,55 @@ void ExplorerApp::update_item_drag_drop(int x, int y)
     item_drop_y_ = line_y;
 }
 
+void ExplorerApp::start_item_marquee(int x, int y, bool ctrl)
+{
+    item_drag_pending_ = false;
+    item_drag_active_ = false;
+    item_drag_over_sidebar_ = false;
+    marquee_active_ = true;
+    marquee_right_ = false;
+    marquee_from_item_ = true;
+    marquee_start_ = item_drag_start_;
+    marquee_end_ = { x, y };
+    marquee_additive_ = ctrl && !picker_single_select();
+    marquee_base_ = item_drag_base_selection_;
+    hover_ = Hit{};
+    if (!tabs_.empty())
+        tab().hover_item = -1;
+    hover_select_armed_ = false;
+    update_marquee_selection();
+    invalidate();
+}
+
+void ExplorerApp::begin_item_pin_drag(int x, int y)
+{
+    marquee_active_ = false;
+    marquee_from_item_ = false;
+    if (!tabs_.empty()) {
+        TabState& t = tab();
+        if (t.selected != item_drag_base_selection_) {
+            t.selected = item_drag_base_selection_;
+            t.selected.resize(t.arrangement.items.size(), 0);
+            t.anchor = item_drag_base_anchor_;
+            update_preview_text();
+            relayout();
+        }
+    }
+    marquee_base_.clear();
+    marquee_additive_ = false;
+    marquee_right_ = false;
+    item_drag_pending_ = false;
+    item_drag_active_ = true;
+    item_drag_over_sidebar_ = true;
+    item_drag_pos_ = { x, y };
+    update_item_drag_drop(x, y);
+    hover_ = Hit{};
+    if (!tabs_.empty())
+        tab().hover_item = -1;
+    hover_select_armed_ = false;
+    invalidate();
+}
+
 void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_wheel)
 {
     user_interacted_ = true;
@@ -606,25 +659,16 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
         item_drag_pos_ = { x, y };
         if (item_drag_pending_ && !from_wheel) {
             if (std::abs(x - item_drag_start_.x) >= S(4) || std::abs(y - item_drag_start_.y) >= S(4)) {
+                // Classic hold-drag inside the content window starts a marquee selection even
+                // when the press began on an item; pin-drag only engages over the nav pane.
+                const bool over_nav = !tabs_.empty() && show_nav_pane_ && picker_mode_ == 0 &&
+                                      pt_in(layout_.nav_pane, x, y);
                 item_drag_pending_ = false;
-                item_drag_active_ = true;
-                item_drag_paths_.clear();
-                if (!tabs_.empty()) {
-                    for (const auto* e : selected_entries()) {
-                        if (e && !e->is_drive && !core::is_this_pc(e->path))
-                            item_drag_paths_.push_back(e->path);
-                    }
-                    TabState& t = tab();
-                    if (item_drag_paths_.empty() && item_drag_item_ >= 0 &&
-                        static_cast<size_t>(item_drag_item_) < t.arrangement.items.size()) {
-                        const int entry_index = t.arrangement.items[static_cast<size_t>(item_drag_item_)].index;
-                        if (entry_index >= 0 && static_cast<size_t>(entry_index) < t.entries.size()) {
-                            const core::FileEntry& e = t.entries[static_cast<size_t>(entry_index)];
-                            if (!e.is_drive && !core::is_this_pc(e.path))
-                                item_drag_paths_.push_back(e.path);
-                        }
-                    }
+                if (!over_nav) {
+                    start_item_marquee(x, y, ctrl);
+                    return;
                 }
+                item_drag_active_ = true;
                 if (item_drag_paths_.empty()) {
                     cancel_item_drag();
                     return;
@@ -758,6 +802,11 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
         return;
     }
     if (marquee_active_) {
+        if (marquee_from_item_ && !item_drag_paths_.empty() && !tabs_.empty() && show_nav_pane_ &&
+            picker_mode_ == 0 && pt_in(layout_.nav_pane, x, y)) {
+            begin_item_pin_drag(x, y);
+            return;
+        }
         marquee_end_ = { x, y };
         update_marquee_selection();
         invalidate();
@@ -1532,7 +1581,22 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             item_drag_pos_ = { x, y };
             item_drag_item_ = h.index;
             item_drag_deferred_collapse_ = deferred_collapse;
+            item_drag_base_selection_ = t.selected;
+            item_drag_base_anchor_ = t.anchor;
             item_drag_paths_.clear();
+            for (const auto* e : selected_entries()) {
+                if (e && !e->is_drive && !core::is_this_pc(e->path))
+                    item_drag_paths_.push_back(e->path);
+            }
+            if (item_drag_paths_.empty() && h.index >= 0 &&
+                static_cast<size_t>(h.index) < t.arrangement.items.size()) {
+                const int entry_index = t.arrangement.items[static_cast<size_t>(h.index)].index;
+                if (entry_index >= 0 && static_cast<size_t>(entry_index) < t.entries.size()) {
+                    const core::FileEntry& e = t.entries[static_cast<size_t>(entry_index)];
+                    if (!e.is_drive && !core::is_this_pc(e.path))
+                        item_drag_paths_.push_back(e.path);
+                }
+            }
             item_drop_index_ = -1;
             item_drop_y_ = -1;
         }
@@ -1620,6 +1684,8 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
         item_drag_item_ = -1;
         item_drag_deferred_collapse_ = false;
         item_drag_paths_.clear();
+        item_drag_base_selection_.clear();
+        item_drag_base_anchor_ = -1;
         item_drop_index_ = -1;
         item_drop_y_ = -1;
         if (was_active && over && !paths.empty())
@@ -1788,8 +1854,12 @@ void ExplorerApp::mouse_up(int x, int y, bool right)
     const bool was_right = marquee_right_;
     marquee_active_ = false;
     marquee_right_ = false;
+    marquee_from_item_ = false;
     marquee_base_.clear();
     marquee_additive_ = false;
+    item_drag_paths_.clear();
+    item_drag_base_selection_.clear();
+    item_drag_item_ = -1;
     if (was_right) {
         // Right-button release opens the context menu for the current selection: file/folder
         // verbs when the marquee selected items, background verbs when it selected none.

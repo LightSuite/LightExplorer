@@ -1,5 +1,11 @@
 # LightExplorer — Agent Memory (newest first)
 
+2026-12-31 | Release v0.1.66 | Bumped app/setup manifests to 0.1.66 with scroll-preservation and hold-drag marquee fixes; TEST_OK 365, selection 33/0, pin_drag 15/0, BUILD_OK; GitHub release published | pending
+
+2026-12-31 | Hold-click drag in content marquees instead of jumping to pin | Pressing an item and dragging inside the content viewport now starts a classic marquee multi-selection (`start_item_marquee`, `marquee_from_item_`); drag-to-pin only engages once the pointer enters the nav pane (`begin_item_pin_drag`, restoring the pre-drag selection and paths captured on press). New check `selection.hold_drag_marquees_not_pin`; selection 33/0, pin_drag 15/0, TEST_OK 365, BUILD_OK | pending
+
+2026-12-31 | Keep scroll position across in-place reloads (right-click Copy path / shell verbs / refresh / hidden toggle) | Root cause: `load_tab` reset `scroll_y=0`, so shell `CtxShellCommand` → `refresh_with_selection` snapped the list to the first item; added `TabState::pending_scroll_y` restored after the full rebuild in `rebuild_items`, explicit scroll reset on navigate/back/forward, simplified new checks `selection.refresh_keeps_scroll_selection` and `selection.shell_context_verb_keeps_scroll`; TEST_OK 365, BUILD_OK, selection flow 32/0 | pending
+
 2026-12-31 | Release v0.1.65 | Merged PR #5 (cold-start + incomplete-enumeration fixes), bumped app/setup manifests to 0.1.65; TEST_OK 365, BUILD_OK; installed hash==build `34672A2B…852F5`, PID 15848; GitHub release v0.1.65 published with zip (sha `e978264a…a05c`) and setup (sha `7d14a22d…3b16`) + `.sha256` assets | pending
 
 2026-12-31 | Isolate cold-start and incomplete-enumeration fixes | Deferred Jump List COM work; replaced startup Known Folder shell calls with environment/User Shell Folders lookups; moved stock folder icon resolution off first-paint UI; EnumCache stores progressive + final batches and revisit benchmark asserts full count; TEST_OK 365, `ENUM_CACHE_OK entries=225`, `BENCH_DONE scenarios=19 failures=0`, `BUILD_OK`; process open visible 86–104 ms but optional process-close harness timed out | pending

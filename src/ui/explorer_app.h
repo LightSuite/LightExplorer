@@ -186,6 +186,7 @@ struct TabState {
     core::GroupField group = core::GroupField::None;
     std::wstring search;
     int scroll_y = 0;
+    int pending_scroll_y = -1;  // view position restored after an in-place reload finishes
 
     // Recursive async search state (cached folder index on workers; streaming batches).
     std::vector<core::FileEntry> search_results;
@@ -1026,6 +1027,8 @@ private:
     bool sanitize_quick_model();
     int quick_drop_index_for_y(int y, const std::wstring& exclude_path, int* out_line_y) const;
     void cancel_item_drag();
+    void start_item_marquee(int x, int y, bool ctrl);
+    void begin_item_pin_drag(int x, int y);
     void cancel_nav_drag();
     void update_nav_drag_drop(int x, int y);
     void update_item_drag_drop(int x, int y);
@@ -1201,6 +1204,7 @@ private:
 
     bool marquee_active_ = false;
     bool marquee_right_ = false;  // marquee started by the right button (menu opens on release)
+    bool marquee_from_item_ = false;  // left hold-drag started on an item (switches to pin over nav)
     POINT marquee_start_{};
     POINT marquee_end_{};
     bool marquee_additive_ = false;
@@ -1213,6 +1217,8 @@ private:
     int item_drag_item_ = -1;
     bool item_drag_deferred_collapse_ = false;
     std::vector<std::wstring> item_drag_paths_;
+    std::vector<char> item_drag_base_selection_;
+    int item_drag_base_anchor_ = -1;
     int item_drop_index_ = -1;
     int item_drop_y_ = -1;
     bool nav_drag_pending_ = false;  // press on a Quick access row, threshold not reached yet

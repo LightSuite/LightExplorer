@@ -477,6 +477,7 @@ void ExplorerApp::reset_pointer_state()
     hover_select_armed_ = false;
     marquee_active_ = false;
     marquee_right_ = false;
+    marquee_from_item_ = false;
     marquee_base_.clear();
     marquee_additive_ = false;
     header_press_active_ = false;
@@ -493,6 +494,8 @@ void ExplorerApp::reset_pointer_state()
     item_drag_item_ = -1;
     item_drag_deferred_collapse_ = false;
     item_drag_paths_.clear();
+    item_drag_base_selection_.clear();
+    item_drag_base_anchor_ = -1;
     item_drop_index_ = -1;
     item_drop_y_ = -1;
     nav_drag_pending_ = false;
@@ -517,6 +520,8 @@ void ExplorerApp::cancel_item_drag()
     item_drag_item_ = -1;
     item_drag_deferred_collapse_ = false;
     item_drag_paths_.clear();
+    item_drag_base_selection_.clear();
+    item_drag_base_anchor_ = -1;
     item_drop_index_ = -1;
     item_drop_y_ = -1;
     invalidate();
@@ -855,6 +860,9 @@ void ExplorerApp::load_tab(int tab_index)
     t.selected.clear();
     t.anchor = -1;
     t.hover_item = -1;
+    // In-place reloads (refresh, shell verb, hidden toggle, file operations) keep the current
+    // view position; navigation resets scroll_y before calling load_tab.
+    t.pending_scroll_y = std::max(0, t.scroll_y);
     t.scroll_y = 0;
     std::wstring().swap(t.preview_text);
     t.preview_text_path.clear();
@@ -1072,6 +1080,10 @@ void ExplorerApp::rebuild_items(int tab_index, bool keep_selection, bool partial
         }
     }
     if (tab_index == active_ && !partial) {
+        if (t.pending_scroll_y >= 0) {
+            t.scroll_y = t.pending_scroll_y;
+            t.pending_scroll_y = -1;
+        }
         update_preview_text();
         relayout();
         update_folder_size_requests();
@@ -1680,6 +1692,7 @@ void ExplorerApp::navigate(const std::wstring& path, const std::wstring& select_
         t.back.erase(t.back.begin());
     t.forward.clear();
     t.path = target;
+    t.scroll_y = 0;
     t.search.clear();
     notice_.clear();
     notice_error_ = false;
@@ -1712,6 +1725,7 @@ void ExplorerApp::go_back()
     t.back.pop_back();
     t.forward.push_back(t.path);
     t.path = target;
+    t.scroll_y = 0;
     t.search.clear();
     prepare_navigation();
     pending_select_.clear();
@@ -1737,6 +1751,7 @@ void ExplorerApp::go_forward()
     t.forward.pop_back();
     t.back.push_back(t.path);
     t.path = target;
+    t.scroll_y = 0;
     t.search.clear();
     prepare_navigation();
     pending_select_.clear();
@@ -2131,6 +2146,7 @@ void ExplorerApp::apply_search_change()
     t.search_folder.clear();
     t.search_preserve = selected_paths();
     t.scroll_y = 0;
+    t.pending_scroll_y = -1;
     const uint64_t gen = next_generation_++;
     t.search_generation = gen;
     if (t.search.empty() || core::is_this_pc(t.path)) {
