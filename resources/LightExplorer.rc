@@ -18,7 +18,7 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "CompanyName", "LightExplorer"
-      VALUE "FileDescription", "LightExplorer"
+      VALUE "FileDescription", "LightExplorer - fast native Windows file manager"
       VALUE "FileVersion", LIGHTEXPLORER_VERSION_ANSI
       VALUE "InternalName", "LightExplorer"
       VALUE "OriginalFilename", "LightExplorer.exe"

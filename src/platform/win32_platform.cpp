@@ -3460,6 +3460,11 @@ bool Win32Platform::shell_folder_verb_registered() const
     return true;
 }
 
+bool Win32Platform::shell_integration_active() const
+{
+    return reg_value_exists(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"HooksEnabled");
+}
+
 bool Win32Platform::shell_default_manager() const
 {
     const std::wstring exe = exe_path();

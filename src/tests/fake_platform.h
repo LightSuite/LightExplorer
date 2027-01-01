@@ -128,6 +128,7 @@ public:
     core::OpResult rotate_image(const std::wstring& image_path, bool left) override;
     bool shell_folder_verb_registered() const override { return folder_verb; }
     bool shell_default_manager() const override { return default_manager; }
+    bool shell_integration_active() const override { return integration_active; }
     core::OpResult set_shell_integration(bool folder_verb, bool default_manager) override;
     core::OpResult set_taskbar_integration(bool enable) override;
 
@@ -192,6 +193,7 @@ public:
     std::wstring onedrive_folder_path = L"C:\\Users\\Alex\\OneDrive";
     bool folder_verb = false;
     bool default_manager = false;
+    bool integration_active = false;
     bool taskbar_integration = false;
     bool taskbar_manual_needed = false;
     bool fail_integration = false;

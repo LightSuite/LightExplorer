@@ -203,6 +203,106 @@ UINT preferred_drop_effect_format()
     return format;
 }
 
+UINT shell_idlist_format()
+{
+    static const UINT format = RegisterClipboardFormatW(L"Shell IDList Array");
+    return format;
+}
+
+bool drag_parent_path(const std::wstring& path, std::wstring& parent)
+{
+    if (path.size() < 3)
+        return false;
+    const bool unc = path[0] == L'\\' && path[1] == L'\\';
+    const bool drive = iswalpha(path[0]) && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/');
+    if (!unc && !drive)
+        return false;
+    std::wstring clean = path;
+    while (clean.size() > 3 && (clean.back() == L'\\' || clean.back() == L'/'))
+        clean.pop_back();
+    const size_t pos = clean.find_last_of(L"\\/");
+    if (pos == std::wstring::npos)
+        return false;
+    if (drive && pos == 2) {
+        parent = clean.substr(0, 3);
+        return true;
+    }
+    if (pos == 0 || (unc && pos <= 1))
+        return false;
+    parent = clean.substr(0, pos);
+    return !parent.empty();
+}
+
+// Shell IDList Array (CIDA): one parent folder PIDL + each transferred item as a child PIDL
+// relative to it. Explorer needs this format (not just CF_HDROP) to offer "Create shortcut
+// here" on right-button drops.
+HGLOBAL build_shell_idlist(const std::vector<std::wstring>& paths)
+{
+    if (paths.empty())
+        return nullptr;
+    std::wstring parent_path;
+    if (!drag_parent_path(paths.front(), parent_path))
+        return nullptr;
+    for (size_t i = 1; i < paths.size(); ++i) {
+        std::wstring p;
+        if (!drag_parent_path(paths[i], p) || _wcsicmp(p.c_str(), parent_path.c_str()) != 0)
+            return nullptr;
+    }
+    PIDLIST_ABSOLUTE parent_pidl = nullptr;
+    if (FAILED(SHParseDisplayName(parent_path.c_str(), nullptr, &parent_pidl, 0, nullptr)) ||
+        !parent_pidl)
+        return nullptr;
+    std::vector<PIDLIST_ABSOLUTE> items;
+    items.reserve(paths.size());
+    bool ok = true;
+    for (const auto& path : paths) {
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        if (FAILED(SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr)) || !pidl) {
+            ok = false;
+            break;
+        }
+        items.push_back(pidl);
+    }
+    HGLOBAL h = nullptr;
+    if (ok) {
+        const size_t count = items.size();
+        const size_t header = offsetof(CIDA, aoffset) + sizeof(UINT) * (count + 1);
+        const size_t parent_size = ILGetSize(parent_pidl);
+        size_t total = header + parent_size;
+        for (auto* pidl : items) {
+            const PCUITEMID_CHILD child = ILFindLastID(pidl);
+            total += child ? ILGetSize(child) : 0;
+        }
+        h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total);
+        if (h) {
+            auto* cida = static_cast<CIDA*>(GlobalLock(h));
+            if (!cida) {
+                GlobalFree(h);
+                h = nullptr;
+            } else {
+                auto* base = reinterpret_cast<unsigned char*>(cida);
+                cida->cidl = static_cast<UINT>(count);
+                size_t off = header;
+                cida->aoffset[0] = static_cast<UINT>(off);
+                memcpy(base + off, parent_pidl, parent_size);
+                off += parent_size;
+                for (size_t i = 0; i < count; ++i) {
+                    const PCUITEMID_CHILD child = ILFindLastID(items[i]);
+                    const size_t child_size = ILGetSize(child);
+                    cida->aoffset[i + 1] = static_cast<UINT>(off);
+                    memcpy(base + off, child, child_size);
+                    off += child_size;
+                }
+                GlobalUnlock(h);
+            }
+        }
+    }
+    for (auto* pidl : items)
+        CoTaskMemFree(pidl);
+    CoTaskMemFree(parent_pidl);
+    return h;
+}
+
 HGLOBAL alloc_hglobal(const void* data, size_t bytes)
 {
     HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
@@ -323,6 +423,15 @@ public:
         if (!format || !medium)
             return E_POINTER;
         medium->pUnkForRelease = nullptr;
+        if (format->cfFormat == static_cast<WORD>(shell_idlist_format()) &&
+            (format->tymed & TYMED_HGLOBAL)) {
+            HGLOBAL h = build_shell_idlist(paths_);
+            if (!h)
+                return DV_E_FORMATETC;
+            medium->tymed = TYMED_HGLOBAL;
+            medium->hGlobal = h;
+            return S_OK;
+        }
         if (format->cfFormat == CF_HDROP && (format->tymed & TYMED_HGLOBAL)) {
             size_t chars = 0;
             for (const auto& p : paths_)
@@ -389,6 +498,7 @@ public:
         if (!(format->tymed & TYMED_HGLOBAL))
             return DV_E_TYMED;
         if (format->cfFormat == CF_HDROP || format->cfFormat == CF_UNICODETEXT ||
+            format->cfFormat == static_cast<WORD>(shell_idlist_format()) ||
             format->cfFormat == static_cast<WORD>(preferred_drop_effect_format()))
             return S_OK;
         return DV_E_FORMATETC;
@@ -417,6 +527,7 @@ public:
             f.tymed = TYMED_HGLOBAL;
             formats.push_back(f);
         };
+        add(static_cast<WORD>(shell_idlist_format()));
         add(CF_HDROP);
         add(CF_UNICODETEXT);
         add(static_cast<WORD>(preferred_drop_effect_format()));

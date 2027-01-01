@@ -181,18 +181,31 @@ if ((Test-Path $fdlgSrc) -and (!(Test-Path $fdlgDll) -or ((Get-Item $fdlgSrc).La
 # ---- 4c. Global user hook DLL + hidden hook host (legacy comdlg32 + desktop menu) ----
 $ghookSrc  = 'src\shell_hook\hook_dll.cpp'
 $ghookDll  = Join-Path $Build 'LightExplorerHook.dll'
+$ghookRes  = Join-Path $Build 'lightexplorer_hook.res'
 $hostSrc   = 'src\hook_host\main.cpp'
 $hostExe   = Join-Path $Build 'LightExplorerHookHost.exe'
+$hostRes   = Join-Path $Build 'lightexplorer_hookhost.res'
 $ghookFlags = @('-std=c++17','-O2','-shared','-municode','-static',"-specs=$specs",'-DUNICODE','-D_UNICODE','-D_WIN32_WINNT=0x0A00','-DWINVER=0x0A00')
 $ghookLibs  = @('-lshell32','-lshlwapi','-lole32','-loleaut32','-luuid','-lpsapi','-lcomctl32','-luser32','-lgdi32','-lgdiplus')
-if ((Test-Path $ghookSrc) -and (!(Test-Path $ghookDll) -or ((Get-Item $ghookSrc).LastWriteTime -gt (Get-Item $ghookDll).LastWriteTime))) {
+$ghookIconInputs = @(Get-ChildItem 'resources\hook_icons' -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+if (Needs-Resource $ghookRes (@('resources\LightExplorerHook.rc') + $ghookIconInputs)) {
+    Write-Host '  RC resources\LightExplorerHook.rc'
+    & windres -I src -I resources resources\LightExplorerHook.rc -O coff -o $ghookRes
+    if ($LASTEXITCODE -ne 0) { throw 'global hook resource compile failed' }
+}
+if ((Test-Path $ghookSrc) -and (Test-NeedsLink $ghookDll @($ghookSrc, $ghookRes))) {
     Write-Host '  LINK build\LightExplorerHook.dll'
-    & g++ @ghookFlags $ghookSrc -o $ghookDll @ghookLibs
+    & g++ @ghookFlags $ghookSrc $ghookRes -o $ghookDll @ghookLibs
     if ($LASTEXITCODE -ne 0) { throw 'global hook DLL link failed' }
 } else { Write-Host 'LightExplorerHook.dll up to date' }
-if ((Test-Path $hostSrc) -and (!(Test-Path $hostExe) -or ((Get-Item $hostSrc).LastWriteTime -gt (Get-Item $hostExe).LastWriteTime))) {
+if (Needs-Resource $hostRes @('resources\LightExplorerHookHost.rc', 'resources\LightExplorer.ico', 'src\app_version.h')) {
+    Write-Host '  RC resources\LightExplorerHookHost.rc'
+    & windres -I src -I resources resources\LightExplorerHookHost.rc -O coff -o $hostRes
+    if ($LASTEXITCODE -ne 0) { throw 'hook host resource compile failed' }
+}
+if ((Test-Path $hostSrc) -and (Test-NeedsLink $hostExe @($hostSrc, $hostRes))) {
     Write-Host '  LINK build\LightExplorerHookHost.exe'
-    & g++ -std=c++17 -O2 -municode -mwindows -static "-specs=$specs" $hostSrc -o $hostExe -luser32 -lkernel32
+    & g++ -std=c++17 -O2 -municode -mwindows -static "-specs=$specs" $hostSrc $hostRes -o $hostExe -luser32 -lkernel32
     if ($LASTEXITCODE -ne 0) { throw 'hook host link failed' }
     Assert-StaticRuntime $hostExe
 } else { Write-Host 'LightExplorerHookHost.exe up to date' }

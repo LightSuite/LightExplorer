@@ -969,6 +969,7 @@ private:
     void apply_columns_dialog();
     uint64_t menu_clock_now() const;
     uint64_t menu_hover_delay_ms() const;
+    int menu_close_target_at(int x, int y) const;
     double menu_open_progress(const Menu& menu) const;
     void draw_menu(Canvas& c, const Menu& menu, int level);
     void draw_menu_content(Canvas& c, const Menu& menu, int level);
@@ -1300,7 +1301,10 @@ private:
     int pending_submenu_row_ = -1;
     int pending_submenu_level_ = -1;
     uint64_t pending_submenu_since_ = 0;
-    uint64_t pending_submenu_delay_ms_ = 200;
+    uint64_t pending_submenu_delay_ms_ = 150;
+    // Grace window before an open submenu closes after the pointer leaves its origin row.
+    int pending_close_level_ = -1;
+    uint64_t pending_close_since_ = 0;
 
     void apply_search_change();
     void cancel_tab_search(TabState& t);

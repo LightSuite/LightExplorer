@@ -392,6 +392,7 @@ public:
     // HKCU-only Explorer integration (reversible, blocked in DEV).
     virtual bool shell_folder_verb_registered() const = 0;
     virtual bool shell_default_manager() const = 0;
+    virtual bool shell_integration_active() const = 0;
     virtual OpResult set_shell_integration(bool folder_verb, bool default_manager) = 0;
     virtual OpResult set_taskbar_integration(bool enable) = 0;
 

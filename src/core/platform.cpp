@@ -64,7 +64,17 @@ IntegrationResult run_explorer_integration(Platform& platform, bool enable, bool
         result.message = L"Explorer integration changes are blocked in the LightExplorer DEV sandbox.";
         return result;
     }
-    const bool want_folder_verb = folder_verb < 0 ? enable : folder_verb != 0;
+    // Once the user turned the optional folder-menu verb off, unqualified enable/rebuilds
+    // (--explorer-on without --folder-verb) must preserve that choice instead of re-adding it.
+    bool want_folder_verb;
+    if (folder_verb >= 0)
+        want_folder_verb = folder_verb != 0;
+    else if (!enable)
+        want_folder_verb = false;
+    else
+        want_folder_verb = platform.shell_integration_active()
+                               ? platform.shell_folder_verb_registered()
+                               : true;
     const OpResult op = platform.set_shell_integration(want_folder_verb, enable);
     if (!op.ok) {
         result.exit_code = kExplorerCliError;

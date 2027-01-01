@@ -880,6 +880,17 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
     }
     Hit h = hit_test(x, y);
     if (!menus_.empty()) {
+        // Leaving every popup panel keeps the open submenus; only moving inside a menu can
+        // schedule a close, always after the grace window (never instantly).
+        const int close_target = menu_close_target_at(x, y);
+        if (close_target >= 0) {
+            if (pending_close_level_ != close_target) {
+                pending_close_level_ = close_target;
+                pending_close_since_ = menu_clock_now();
+            }
+        } else {
+            pending_close_level_ = -1;
+        }
         if (h.kind == Hit::Kind::MenuItem || h.kind == Hit::Kind::SubMenuItem) {
             const int level = h.kind == Hit::Kind::MenuItem ? 0 : h.level;
             if (level >= 0 && static_cast<size_t>(level) < menus_.size() &&
@@ -906,33 +917,10 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
                     }
                 } else {
                     pending_submenu_kind_ = MenuKind::None;
-                    if (menus_.size() > static_cast<size_t>(level + 1)) {
-                        while (menus_.size() > static_cast<size_t>(level + 1))
-                            menus_.pop_back();
-                        position_menus();
-                        relayout();
-                        invalidate();  // popped submenu panel area needs a clean backdrop repaint
-                    }
                 }
             }
-        } else if (h.kind == Hit::Kind::MenuCmdBar) {
+        } else {
             pending_submenu_kind_ = MenuKind::None;
-        } else if (h.kind == Hit::Kind::None) {
-            bool inside_panel = false;
-            for (const auto& m : menus_) {
-                if (pt_in(m.rect, x, y)) {
-                    inside_panel = true;
-                    break;
-                }
-            }
-            pending_submenu_kind_ = MenuKind::None;
-            if (!inside_panel && menus_.size() > 1) {
-                while (menus_.size() > 1)
-                    menus_.pop_back();
-                position_menus();
-                relayout();
-                invalidate();
-            }
         }
         h = hit_test(x, y);
     }
@@ -989,6 +977,11 @@ void ExplorerApp::mouse_leave()
     const Hit old = hover_;
     bool changed = hover_.kind != empty.kind || hover_.index != empty.index;
     hover_ = empty;
+    if (!menus_.empty()) {
+        // Pointer left the window: keep the open submenu stack untouched.
+        pending_submenu_kind_ = MenuKind::None;
+        pending_close_level_ = -1;
+    }
     hover_select_armed_ = false;
     if (nav_hover_) {
         nav_hover_ = false;

@@ -9,6 +9,7 @@
 #include "app_version.h"
 #include "core/caret_blink.h"
 #include "core/diag_log.h"
+#include "core/menu_timing.h"
 #include "core/update.h"
 #include "metrics.h"
 
@@ -268,10 +269,40 @@ uint64_t ExplorerApp::menu_clock_now() const
 
 uint64_t ExplorerApp::menu_hover_delay_ms() const
 {
-    // Classic Win11 waits SPI_GETMENUSHOWDELAY (~400 ms, and the API fallback was also 400 ms).
-    // Our own-drawn popup skips that turtle: a short 90 ms dwell avoids accidental fly-outs
-    // while opening submenus almost instantly.
-    return 200;
+    return core::kSubmenuHoverDelayMs;
+}
+
+int ExplorerApp::menu_close_target_at(int x, int y) const
+{
+    if (menus_.size() <= 1)
+        return -1;
+    bool inside_any = false;
+    for (const auto& m : menus_) {
+        if (x >= m.rect.left && x < m.rect.right && y >= m.rect.top && y < m.rect.bottom) {
+            inside_any = true;
+            break;
+        }
+    }
+    // Leaving every popup panel never closes anything (native menu behavior: click/Esc does).
+    if (!inside_any)
+        return -1;
+    const Hit h = hit_test(x, y);
+    bool kept[32]{};
+    const size_t count = std::min<size_t>(menus_.size(), 32);
+    kept[0] = true;
+    for (size_t k = 1; k < count; ++k) {
+        const Menu& child = menus_[k];
+        const bool inside_child =
+            x >= child.rect.left && x < child.rect.right && y >= child.rect.top && y < child.rect.bottom;
+        bool on_origin_row = false;
+        const int parent_level = static_cast<int>(k) - 1;
+        if (parent_level == 0 && h.kind == Hit::Kind::MenuItem)
+            on_origin_row = h.index == child.parent_row;
+        else if (parent_level > 0 && h.kind == Hit::Kind::SubMenuItem && h.level == parent_level)
+            on_origin_row = h.index == child.parent_row;
+        kept[k] = inside_child || on_origin_row;
+    }
+    return core::submenu_close_parent_level(static_cast<int>(count), kept);
 }
 
 double ExplorerApp::menu_open_progress(const Menu& menu) const
@@ -289,7 +320,7 @@ double ExplorerApp::menu_open_progress(const Menu& menu) const
 
 bool ExplorerApp::menu_animating() const
 {
-    if (pending_submenu_kind_ != MenuKind::None)
+    if (pending_submenu_kind_ != MenuKind::None || pending_close_level_ >= 0)
         return true;
     if (marquee_autoscroll_ready())
         return true;
@@ -319,6 +350,19 @@ void ExplorerApp::animation_tick()
                 open_submenu(kind, false, row, level);
                 opened_pending = true;
             }
+        }
+    }
+    if (pending_close_level_ >= 0 && now >= pending_close_since_ &&
+        now - pending_close_since_ >= core::kSubmenuCloseGraceMs) {
+        const int level = pending_close_level_;
+        pending_close_level_ = -1;
+        if (level >= 0 && menus_.size() > static_cast<size_t>(level) + 1 &&
+            menu_close_target_at(mouse_.x, mouse_.y) == level) {
+            while (menus_.size() > static_cast<size_t>(level) + 1)
+                menus_.pop_back();
+            position_menus();
+            relayout();
+            invalidate();
         }
     }
     // While only waiting for the hover dwell no visual frame changes. Animations repaint only
@@ -1669,6 +1713,14 @@ int ExplorerApp::item_at(int x, int y) const
     const TabState& t = tab();
     const int lx = x - vp.left;
     const int ly = y - vp.top + t.scroll_y;
+    if (t.view == core::ViewMode::Details && !layout_.detail_cols.empty()) {
+        // Empty space to the right of the last column is background (marquee), like Explorer.
+        int cols_right = static_cast<int>(vp.left);
+        for (const auto& col : layout_.detail_cols)
+            cols_right = std::max(cols_right, static_cast<int>(col.rect.right));
+        if (x >= cols_right)
+            return -1;
+    }
     // Visuals are laid out top-to-bottom with non-decreasing rect.top/rect.bottom, so binary
     // search the first candidate at/below ly instead of scanning every item on each move.
     size_t lo = 0;
@@ -5029,6 +5081,7 @@ bool ExplorerApp::picker_confirm()
 void ExplorerApp::clear_menu_ui()
 {
     pending_submenu_kind_ = MenuKind::None;
+    pending_close_level_ = -1;
     if (menus_.empty())
         return;
     menus_.clear();
@@ -5090,6 +5143,7 @@ void ExplorerApp::open_anchored_menu(MenuKind kind)
 void ExplorerApp::open_menu(MenuKind kind, POINT anchor, bool from_context)
 {
     pending_submenu_kind_ = MenuKind::None;
+    pending_close_level_ = -1;
     clear_typeahead();
     release_shell_context();
     menus_.clear();
@@ -5135,6 +5189,7 @@ void ExplorerApp::open_menu(MenuKind kind, POINT anchor, bool from_context)
 void ExplorerApp::open_submenu(MenuKind kind, bool focus_first, int parent_row, int parent_level)
 {
     pending_submenu_kind_ = MenuKind::None;
+    pending_close_level_ = -1;
     if (kind == MenuKind::None) {
         if (menus_.size() > 1) {
             const size_t level = menus_.size() - 2;
@@ -5194,7 +5249,7 @@ void ExplorerApp::open_submenu(MenuKind kind, bool focus_first, int parent_row, 
     sub.kind = kind;
     sub.classic_style = parent_menu.classic_style;
     sub.parent_row = parent_index;
-    sub.anchor = { static_cast<int>(parent_menu.rect.right) - S(2),
+    sub.anchor = { static_cast<int>(parent_menu.rect.right),
                    static_cast<int>(parent_item->rect.top) };
     sub.items = std::move(sub_items);
     sub.animating = true;
@@ -5270,6 +5325,7 @@ void ExplorerApp::menu_move_focus(int delta)
     hover_ = Hit{ which == 0 ? Hit::Kind::MenuItem : Hit::Kind::SubMenuItem, row,
                   static_cast<int>(which) };
     pending_submenu_kind_ = MenuKind::None;
+    pending_close_level_ = -1;
     // Keep the keyboard-focused row inside the scrolled viewport.
     if (m.scrollable) {
         const int view_h = static_cast<int>(m.rect.bottom - m.rect.top);

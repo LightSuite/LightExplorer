@@ -143,6 +143,7 @@ public:
 
     bool shell_folder_verb_registered() const override;
     bool shell_default_manager() const override;
+    bool shell_integration_active() const override;
     core::OpResult set_shell_integration(bool folder_verb, bool default_manager) override;
     core::OpResult set_taskbar_integration(bool enable) override;
 

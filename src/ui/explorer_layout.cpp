@@ -1811,14 +1811,21 @@ void ExplorerApp::position_menus()
             const MenuItem* pitem = nullptr;
             if (m.parent_row >= 0 && static_cast<size_t>(m.parent_row) < parent.items.size())
                 pitem = &parent.items[static_cast<size_t>(m.parent_row)];
-            const int overlap = S(2);  // touch/slightly overlap the parent panel edge like Win11
+            const int overlap = 0;  // submenus never cover their parent panel
             if (pitem) {
                 // Open to the right, top aligned with the hovered item; flip left when there is
                 // no room on the right, then clamp vertically into the usable area.
-                left = static_cast<int>(parent.rect.right) - overlap;
+                left = static_cast<int>(parent.rect.right);
                 if (left + w > bounds.right) {
-                    const int flipped = static_cast<int>(parent.rect.left) - w + overlap;
-                    left = flipped >= bounds.left ? flipped : static_cast<int>(bounds.right) - w;
+                    const int flipped = static_cast<int>(parent.rect.left) - w;
+                    if (flipped >= bounds.left) {
+                        left = flipped;
+                    } else {
+                        const int space_right = static_cast<int>(bounds.right) - static_cast<int>(parent.rect.right);
+                        const int space_left = static_cast<int>(parent.rect.left) - static_cast<int>(bounds.left);
+                        left = space_right >= space_left ? static_cast<int>(parent.rect.right)
+                                                         : static_cast<int>(parent.rect.left) - w;
+                    }
                 }
                 left = std::clamp(left, static_cast<int>(bounds.left),
                                   std::max(static_cast<int>(bounds.left), static_cast<int>(bounds.right) - w));

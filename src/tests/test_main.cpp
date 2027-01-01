@@ -1226,6 +1226,14 @@ void test_explorer_integration_cli()
     check(on2.exit_code == core::kExplorerCliOk && fake.shell_folder_verb_registered() &&
               fake.shell_default_manager() && fake.taskbar_integration,
           "cli.on_idempotent");
+    const auto off_verb = core::run_explorer_integration(fake, true, true, 0);
+    check(off_verb.exit_code == core::kExplorerCliOk && !fake.shell_folder_verb_registered() &&
+              fake.shell_default_manager(),
+          "cli.folder_verb_off");
+    const auto keep_off = core::run_explorer_integration(fake, true);
+    check(keep_off.exit_code == core::kExplorerCliOk && !fake.shell_folder_verb_registered() &&
+              fake.shell_default_manager(),
+          "cli.folder_verb_preserved");
     const auto off = core::run_explorer_integration(fake, false);
     check(off.exit_code == core::kExplorerCliOk && !off.error && !fake.shell_folder_verb_registered() &&
               !fake.shell_default_manager() && !fake.taskbar_integration &&

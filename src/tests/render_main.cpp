@@ -1733,6 +1733,112 @@ void flow_menus(FlowReport& r)
     app.key_down(VK_ESCAPE, false, false, false);
     r.check("view_menu_escape", app.menus().empty() && !app.menu_animating());
 
+    // Submenu timing contract: 150 ms hover open, 200 ms close grace, return/enter cancels,
+    // leaving every panel never closes, and a different submenu row switches after the delay.
+    {
+        click_rect(app, app.layout().btn_view);
+        const MenuItem* show_item =
+            app.menus().empty() ? nullptr : menu_item_by_label(app.menus()[0], L"Show");
+        const MenuItem* extra_item =
+            app.menus().empty() ? nullptr : menu_item_by_label(app.menus()[0], L"Extra large icons");
+        bool armed = false, not_yet = false, opened = false, grace_holds = false, grace_mid = false;
+        bool return_cancels = false, canceled = false, rearmed = false, hold_199 = false, closed_200 = false;
+        if (show_item && extra_item) {
+            const RECT show_rc = show_item->rect;
+            const RECT extra_rc = extra_item->rect;
+            app.mouse_move(cx(show_rc), cy(show_rc));
+            armed = app.menus().size() == 1 && app.menu_animating();
+            clock_ms += 149;
+            app.animation_tick();
+            not_yet = app.menus().size() == 1;
+            clock_ms += 1;
+            app.animation_tick();
+            opened = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::ShowSub;
+            app.mouse_move(cx(extra_rc), cy(extra_rc));
+            grace_holds = app.menus().size() == 2 && app.menu_animating();
+            clock_ms += 100;
+            app.animation_tick();
+            grace_mid = app.menus().size() == 2;
+            app.mouse_move(cx(show_rc), cy(show_rc));
+            return_cancels = app.menus().size() == 2 && !app.menu_animating();
+            clock_ms += 250;
+            app.animation_tick();
+            canceled = app.menus().size() == 2;
+            app.mouse_move(cx(extra_rc), cy(extra_rc));
+            rearmed = app.menus().size() == 2 && app.menu_animating();
+            clock_ms += 199;
+            app.animation_tick();
+            hold_199 = app.menus().size() == 2;
+            clock_ms += 1;
+            app.animation_tick();
+            closed_200 = app.menus().size() == 1;
+        }
+        r.check("submenu_hover_grace_timing",
+                armed && not_yet && opened && grace_holds && grace_mid && return_cancels &&
+                    canceled && rearmed && hold_199 && closed_200);
+        app.key_down(VK_ESCAPE, false, false, false);
+
+        // Entering the open submenu cancels a pending grace close.
+        click_rect(app, app.layout().btn_view);
+        const MenuItem* show2 = app.menus().empty() ? nullptr : menu_item_by_label(app.menus()[0], L"Show");
+        const MenuItem* extra2 =
+            app.menus().empty() ? nullptr : menu_item_by_label(app.menus()[0], L"Extra large icons");
+        bool enter_ok = false;
+        if (show2 && extra2) {
+            const RECT show_rc = show2->rect;
+            const RECT extra_rc = extra2->rect;
+            app.mouse_move(cx(show_rc), cy(show_rc));
+            clock_ms += 150;
+            app.animation_tick();
+            const bool open2 = app.menus().size() == 2;
+            app.mouse_move(cx(extra_rc), cy(extra_rc));
+            const MenuItem* child =
+                app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Hidden items") : nullptr;
+            if (child) app.mouse_move(cx(child->rect), cy(child->rect));
+            clock_ms += 250;
+            app.animation_tick();
+            enter_ok = open2 && child && app.menus().size() == 2;
+        }
+        r.check("submenu_enter_cancels_close", enter_ok);
+        app.key_down(VK_ESCAPE, false, false, false);
+        app.key_down(VK_ESCAPE, false, false, false);
+
+        // Switching to another submenu row keeps the child open during the grace window and
+        // opens the new submenu after the hover delay without ever entering the old child.
+        click_rect(app, app.layout().btn_sort);
+        const MenuItem* group =
+            app.menus().size() == 1 ? menu_item_by_label(app.menus()[0], L"Group by") : nullptr;
+        const MenuItem* more =
+            app.menus().size() == 1 ? menu_item_by_label(app.menus()[0], L"More") : nullptr;
+        bool switched_ok = false;
+        if (group && more) {
+            app.mouse_move(cx(group->rect), cy(group->rect));
+            clock_ms += 150;
+            app.animation_tick();
+            const bool group_open = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::GroupSub;
+            app.mouse_move(cx(more->rect), cy(more->rect));
+            const bool grace_keeps_old = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::GroupSub &&
+                                         app.menu_animating();
+            clock_ms += 149;
+            app.animation_tick();
+            const bool still_old = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::GroupSub;
+            clock_ms += 1;
+            app.animation_tick();
+            const bool new_open = app.menus().size() == 2 && app.menus()[1].kind == MenuKind::MoreSort;
+            switched_ok = group_open && grace_keeps_old && still_old && new_open;
+        }
+        r.check("submenu_hover_switch", switched_ok);
+
+        // Leaving every panel keeps the submenu stack; clicking outside still closes.
+        app.mouse_move(-50, -50);
+        clock_ms += 400;
+        app.animation_tick();
+        const bool outside_keeps = app.menus().size() == 2;
+        click(app, static_cast<int>(app.layout().content_viewport.left + 40),
+              static_cast<int>(app.layout().content_viewport.bottom - 30));
+        r.check("submenu_outside_keeps_until_click", outside_keeps && app.menus().empty());
+    }
+
     r.check("view_menu_extra_large", menu_choose(app, app.layout().btn_view, { L"Extra large icons" }) &&
                                          app.tab().view == core::ViewMode::ExtraLarge);
     r.check("view_menu_details", menu_choose(app, app.layout().btn_view, { L"Details" }) &&
@@ -2558,8 +2664,8 @@ void flow_selection(FlowReport& r)
                 pin_armed && pin_count(docs + L"\\Welcome.txt") == 1 &&
                     pin_count(docs + L"\\Notes.txt") == 1);
 
-        // Blank area to the right of the columns within a Details row is still the row:
-        // click selects it and press+drag drags it (never marquee).
+        // Empty white space to the right of the last Detail column is background: press+drag
+        // starts the marquee, while pressing on an actual row cell still drags the item.
         const RECT dvp = d.layout().content_viewport;
         const Visual* av = nullptr;
         for (const auto& vv : d.visuals()) {
@@ -2568,24 +2674,35 @@ void flow_selection(FlowReport& r)
                 break;
             }
         }
-        const int blank_x = static_cast<int>(dvp.right) - 30;
+        int cols_right = static_cast<int>(dvp.left);
+        for (const auto& col : d.layout().detail_cols)
+            cols_right = std::max(cols_right, static_cast<int>(col.rect.right));
+        const bool has_blank_right = cols_right + 8 < dvp.right;
+        const int blank_x = std::min(static_cast<int>(dvp.right) - 4, cols_right + 12);
+        const int item_x = static_cast<int>(dvp.left) + 60;
         const int row_y = av ? static_cast<int>(dvp.top + (av->rect.top + av->rect.bottom) / 2) -
                                    d.tab().scroll_y
                              : 0;
         const Hit hb = d.hit_test(blank_x, row_y);
-        click_item_by_name(d, L"Budget.xlsx");
         d.mouse_move(blank_x, row_y);
         d.mouse_down(blank_x, row_y, false, false, false, false);
+        const bool blank_marquee = d.marquee_active() && !d.item_drag_pending() &&
+                                   !d.item_drag_active();
+        d.mouse_move(blank_x - 20, row_y - 16);
+        d.mouse_up(blank_x - 20, row_y - 16);
+        click_item_by_name(d, L"Budget.xlsx");
+        d.mouse_move(item_x, row_y);
+        d.mouse_down(item_x, row_y, false, false, false, false);
         const bool row_sel = core::selected_count(d.tab().selected) == 1 && d.tab().selected[ai] != 0 &&
                              d.item_drag_pending() && !d.marquee_active();
-        d.mouse_move(blank_x - 10, row_y);
+        d.mouse_move(item_x + 10, row_y);
         const bool row_drag = d.item_drag_active() && !d.marquee_active();
-        d.mouse_up(blank_x, row_y);
-        r.check("details_blank_row_selects_drags_not_marquee",
-                av && hb.kind == Hit::Kind::Item && hb.index == ai && row_sel && row_drag &&
-                    !d.item_drag_active() && !d.marquee_active());
+        d.mouse_up(item_x, row_y);
+        r.check("details_blank_whitespace_marquee_and_cell_drag",
+                av && has_blank_right && hb.kind == Hit::Kind::None && blank_marquee && row_sel &&
+                    row_drag && !d.item_drag_active() && !d.marquee_active());
 
-        // Marquee only on true whitespace below the last row; updates live, keeps on release;
+        // Marquee also works below the last row; updates live, keeps on release;
         // right-hold marquee opens the context menu on release; Esc cancels and restores.
         int lowest = static_cast<int>(dvp.top);
         for (const auto& vv : d.visuals())

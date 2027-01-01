@@ -1800,6 +1800,7 @@ core::OpResult FakePlatform::set_shell_integration(bool folder_verb, bool defaul
     }
     this->folder_verb = folder_verb;
     this->default_manager = default_manager;
+    this->integration_active = folder_verb || default_manager;
     result.ok = true;
     return result;
 }

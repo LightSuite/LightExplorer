@@ -30,6 +30,8 @@
 #include <algorithm>
 #include <unordered_map>
 
+#include "../core/menu_timing.h"
+
 namespace {
 
 // ---- diagnostics (only when LIGHTEXPLORER_DIAG_LOG is set) ----
@@ -107,12 +109,15 @@ std::wstring exe_path()
     return L"LightExplorer.exe";
 }
 
-std::wstring exe_base_name()
+const std::wstring& exe_base_name()
 {
-    wchar_t buf[MAX_PATH * 2]{};
-    GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
-    const wchar_t* b = wcsrchr(buf, L'\\');
-    return b ? b + 1 : buf;
+    static const std::wstring name = []() {
+        wchar_t buf[MAX_PATH * 2]{};
+        GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+        const wchar_t* b = wcsrchr(buf, L'\\');
+        return std::wstring(b ? b + 1 : buf);
+    }();
+    return name;
 }
 
 std::wstring desktop_path()
@@ -906,6 +911,7 @@ struct DeskShellMenu {
 DeskShellMenu g_cached_shell;
 bool g_cached_shell_valid = false;
 std::vector<DeskMenuItem> g_cached_root;
+std::vector<DeskMenuItem> g_cached_raw_root;
 bool g_host_com_ready = false;
 
 std::wstring clean_menu_label(const std::wstring& raw, std::wstring* shortcut)
@@ -919,10 +925,23 @@ std::wstring clean_menu_label(const std::wstring& raw, std::wstring* shortcut)
         label.push_back(c);
     }
     while (!label.empty() && label.back() == L' ') label.pop_back();
-    while (!label.empty() && label.front() == L' ') label.erase(label.begin());
+    size_t lead = 0;
+    while (lead < label.size() && label[lead] == L' ') ++lead;
+    if (lead) label.erase(0, lead);
+    // Shell labels sometimes carry padded double spaces ("Microsoft  PowerPoint ...").
+    size_t w = 0;
+    for (size_t r = 0; r < label.size(); ++r) {
+        const wchar_t c = label[r];
+        if (c == L' ' && w > 0 && label[w - 1] == L' ')
+            continue;
+        label[w++] = c;
+    }
+    label.resize(w);
     if (shortcut) {
         while (!shortcut->empty() && shortcut->back() == L' ') shortcut->pop_back();
-        while (!shortcut->empty() && shortcut->front() == L' ') shortcut->erase(shortcut->begin());
+        size_t slead = 0;
+        while (slead < shortcut->size() && (*shortcut)[slead] == L' ') ++slead;
+        if (slead) shortcut->erase(0, slead);
     }
     return label;
 }
@@ -978,6 +997,10 @@ bool label_starts(const std::wstring& a, const wchar_t* b)
 {
     const size_t n = wcslen(b);
     return a.size() >= n && _wcsnicmp(a.c_str(), b, n) == 0;
+}
+bool label_has(const std::wstring& a, const wchar_t* b)
+{
+    return !a.empty() && StrStrIW(a.c_str(), b) != nullptr;
 }
 
 int icon_kind_for_label(const std::wstring& label)
@@ -1156,11 +1179,11 @@ void draw_menu_icon(gp::Graphics& g, int kind, float cx, float cy, float S, cons
     const float u = S / 16.0f;
     auto X = [&](float p) { return cx + (p - 8.0f) * u; };
     auto Y = [&](float p) { return cy + (p - 8.0f) * u; };
-    gp::Pen pen(col, 1.5f * u);
+    gp::Pen pen(col, 1.15f * u);
     pen.SetStartCap(gp::LineCapRound);
     pen.SetEndCap(gp::LineCapRound);
     pen.SetLineJoin(gp::LineJoinRound);
-    gp::Pen ap(accent, 1.6f * u);
+    gp::Pen ap(accent, 1.3f * u);
     ap.SetStartCap(gp::LineCapRound);
     ap.SetEndCap(gp::LineCapRound);
     ap.SetLineJoin(gp::LineJoinRound);
@@ -1170,12 +1193,27 @@ void draw_menu_icon(gp::Graphics& g, int kind, float cx, float cy, float S, cons
     auto rect = [&](gp::Pen& p, float x, float y, float w, float h) {
         g.DrawRectangle(&p, X(x), Y(y), w * u, h * u);
     };
+    auto rrect = [&](gp::Pen& p, float x, float y, float w, float h, float r) {
+        gp::GraphicsPath path;
+        const float d = std::min(r * 2.0f, std::min(w, h)) * u;
+        const float x0 = X(x), y0 = Y(y), ww = w * u, hh = h * u;
+        if (d <= 0.5f) {
+            path.AddRectangle(gp::RectF(x0, y0, ww, hh));
+        } else {
+            path.AddArc(x0, y0, d, d, 180, 90);
+            path.AddArc(x0 + ww - d, y0, d, d, 270, 90);
+            path.AddArc(x0 + ww - d, y0 + hh - d, d, d, 0, 90);
+            path.AddArc(x0, y0 + hh - d, d, d, 90, 90);
+            path.CloseFigure();
+        }
+        g.DrawPath(&p, &path);
+    };
     switch (kind) {
-    case 1: {  // View: four rounded squares
-        gp::Pen p(col, 1.4f * u);
+    case 1: {  // View / Small icons: four rounded squares
+        gp::Pen p(col, 1.15f * u);
         for (int r = 0; r < 2; ++r)
             for (int c = 0; c < 2; ++c)
-                g.DrawRectangle(&p, X(2.5f + c * 6.2f), Y(2.5f + r * 6.2f), 4.6f * u, 4.6f * u);
+                rrect(p, 2.7f + c * 6.2f, 2.7f + r * 6.2f, 4.4f, 4.4f, 1.0f);
         break;
     }
     case 2: {  // Sort: up arrow + accent down arrow
@@ -1291,40 +1329,40 @@ void draw_menu_icon(gp::Graphics& g, int kind, float cx, float cy, float S, cons
         g.FillPolygon(&ab, tri, 3);
         break;
     }
-    case 16: {  // Large icons: monitor/frame outline
-        rect(pen, 2.4f, 3.0f, 11.2f, 8.4f);
-        line(pen, 4.6f, 13.4f, 11.4f, 13.4f);
+    case 16: {  // Extra large icons: rounded display + centered stand bar
+        rrect(pen, 2.6f, 2.6f, 10.8f, 8.2f, 1.5f);
+        line(pen, 6.0f, 13.0f, 10.0f, 13.0f);
         break;
     }
-    case 17: {  // Medium icons: frame + two caption lines (matches desktop View)
-        rect(pen, 2.6f, 2.4f, 10.8f, 7.8f);
-        line(pen, 4.2f, 11.8f, 11.8f, 11.8f);
-        line(pen, 4.2f, 14.0f, 10.0f, 14.0f);
+    case 17: {  // Medium icons: display + two caption lines
+        rrect(pen, 2.8f, 2.4f, 10.4f, 7.4f, 1.4f);
+        line(pen, 4.8f, 11.8f, 11.2f, 11.8f);
+        line(pen, 4.8f, 13.9f, 9.8f, 13.9f);
         break;
     }
-    case 18: {  // Auto arrange icons: frame with accent lightning bolt
-        rect(pen, 2.2f, 2.8f, 11.6f, 10.4f);
+    case 18: {  // Auto arrange icons: rounded frame with accent lightning bolt
+        rrect(pen, 2.6f, 2.6f, 10.8f, 10.8f, 1.6f);
         gp::SolidBrush ab(accent);
-        gp::PointF bolt[6] = { gp::PointF(X(8.8f), Y(4.4f)), gp::PointF(X(5.4f), Y(8.6f)),
-                               gp::PointF(X(7.8f), Y(8.6f)), gp::PointF(X(7.0f), Y(11.8f)),
-                               gp::PointF(X(10.6f), Y(7.4f)), gp::PointF(X(8.2f), Y(7.4f)) };
+        gp::PointF bolt[6] = { gp::PointF(X(9.1f), Y(4.3f)), gp::PointF(X(5.6f), Y(8.7f)),
+                               gp::PointF(X(7.8f), Y(8.7f)), gp::PointF(X(6.9f), Y(11.7f)),
+                               gp::PointF(X(10.4f), Y(7.3f)), gp::PointF(X(8.2f), Y(7.3f)) };
         g.FillPolygon(&ab, bolt, 6);
         break;
     }
-    case 19: {  // Align icons to grid: accent crop L + outlined square
-        gp::Pen bp(accent, 1.7f * u);
+    case 19: {  // Align icons to grid: accent crop L + rounded square
+        gp::Pen bp(accent, 1.3f * u);
         bp.SetStartCap(gp::LineCapRound);
         bp.SetEndCap(gp::LineCapRound);
-        line(bp, 4.6f, 2.2f, 4.6f, 8.2f);
-        line(bp, 4.6f, 8.2f, 10.6f, 8.2f);
-        g.DrawRectangle(&pen, X(5.8f), Y(5.8f), 7.2f * u, 7.2f * u);
+        line(bp, 4.8f, 2.4f, 4.8f, 8.2f);
+        line(bp, 4.8f, 8.2f, 10.6f, 8.2f);
+        rrect(pen, 6.0f, 5.8f, 7.0f, 7.0f, 1.3f);
         break;
     }
-    case 20: {  // Show desktop icons: monitor with accent circle
-        rect(pen, 2.2f, 3.0f, 11.6f, 9.2f);
+    case 20: {  // Show desktop icons: rounded monitor with accent circle
+        rrect(pen, 2.5f, 2.8f, 11.0f, 8.6f, 1.5f);
+        line(pen, 6.0f, 13.3f, 10.0f, 13.3f);
         gp::SolidBrush ab(accent);
-        g.FillEllipse(&ab, X(6.4f), Y(5.4f), 5.2f * u, 5.2f * u);
-        line(pen, 2.2f, 13.4f, 13.8f, 13.4f);
+        g.FillEllipse(&ab, X(5.9f), Y(5.3f), 4.2f * u, 4.2f * u);
         break;
     }
     case 21: {  // List: bullets + lines
@@ -1398,7 +1436,171 @@ void draw_menu_icon(gp::Graphics& g, int kind, float cx, float cy, float S, cons
     (void)dark;
 }
 
-enum class DeskPanelStyle { ModernRoot, Flyout };
+enum class DeskPanelStyle { ModernRoot, Flyout, ClassicRoot, ClassicFlyout };
+
+gp::Bitmap* premultiply_icon_bitmap(gp::Bitmap* src)
+{
+    if (!src || src->GetLastStatus() != gp::Ok)
+        return nullptr;
+    const int w = static_cast<int>(src->GetWidth());
+    const int h = static_cast<int>(src->GetHeight());
+    if (w <= 0 || h <= 0)
+        return nullptr;
+    gp::Bitmap* dst = new gp::Bitmap(w, h, PixelFormat32bppPARGB);
+    if (!dst || dst->GetLastStatus() != gp::Ok) {
+        delete dst;
+        return nullptr;
+    }
+    gp::Rect rc(0, 0, w, h);
+    gp::BitmapData sd{}, dd{};
+    if (src->LockBits(&rc, gp::ImageLockModeRead, PixelFormat32bppARGB, &sd) != gp::Ok) {
+        delete dst;
+        return nullptr;
+    }
+    if (dst->LockBits(&rc, gp::ImageLockModeWrite, PixelFormat32bppPARGB, &dd) != gp::Ok) {
+        src->UnlockBits(&sd);
+        delete dst;
+        return nullptr;
+    }
+    for (int y = 0; y < h; ++y) {
+        const unsigned char* s = static_cast<const unsigned char*>(sd.Scan0) + y * sd.Stride;
+        unsigned char* d = static_cast<unsigned char*>(dd.Scan0) + y * dd.Stride;
+        for (int x = 0; x < w; ++x) {
+            const unsigned a = s[x * 4 + 3];
+            d[x * 4 + 0] = static_cast<unsigned char>(s[x * 4 + 0] * a / 255);
+            d[x * 4 + 1] = static_cast<unsigned char>(s[x * 4 + 1] * a / 255);
+            d[x * 4 + 2] = static_cast<unsigned char>(s[x * 4 + 2] * a / 255);
+            d[x * 4 + 3] = static_cast<unsigned char>(a);
+        }
+    }
+    dst->UnlockBits(&dd);
+    src->UnlockBits(&sd);
+    return dst;
+}
+
+int icon_size_index_for(float S)
+{
+    const int target = static_cast<int>(std::lround(16.0f * S));
+    if (target <= 16) return 0;
+    if (target <= 20) return 1;
+    if (target <= 24) return 2;
+    return 3;
+}
+
+int new_icon_slot_for_label(const std::wstring& label)
+{
+    if (label_has(label, L"compress") || label_has(label, L"zip") || label_has(label, L"archive")) return 7;
+    if (label_has(label, L"shortcut")) return 1;
+    if (label_has(label, L"bitmap") || label_has(label, L"image")) return 3;
+    if (label_has(label, L"word")) return 4;
+    if (label_has(label, L"powerpoint")) return 5;
+    if (label_has(label, L"excel")) return 6;
+    if (label_has(label, L"access") || label_has(label, L"database")) return 8;
+    if (label_has(label, L"text") || label_has(label, L"rich") || label_has(label, L"document")) return 2;
+    if (label_has(label, L"folder") || label_has(label, L"library")) return 0;
+    return -1;
+}
+
+enum ViewAssetSlot {
+    VA_EXTRA_LARGE = 0, VA_LARGE = 1, VA_MEDIUM = 2, VA_SMALL = 3, VA_LIST = 4,
+    VA_DETAILS = 5, VA_TILES = 6, VA_CONTENT = 7, VA_AUTO_ARRANGE = 8,
+    VA_ALIGN_GRID = 9, VA_SHOW_ICONS = 10, VA_DETAILS_PANE = 11, VA_PREVIEW_PANE = 12,
+    VA_CHECK = 13, VA_RADIO = 14, VA_SORT = 15, VA_GROUP = 16, VA_REFRESH = 17,
+    VA_NEW = 18, VA_MORE_OPTIONS = 19, VA_COLLAPSE = 20, VA_EXPAND = 21,
+    VA_DISPLAY = 22, VA_PERSONALIZE = 23, VA_NETWORK = 24, VA_GPU = 25,
+    VA_TERMINAL = 26, VA_WALLPAPER = 27, VA_NEXT_WALLPAPER = 28, VA_WRENCH = 29,
+};
+
+int view_asset_resource_id(int slot, int size_idx, bool dark)
+{
+    return 3000 + (dark ? 1 : 0) * 120 + slot * 4 + size_idx;
+}
+
+int flyout_icon_asset_id(const std::wstring& label, bool dark, int size_idx)
+{
+    int slot = -1;
+    if (label_starts(label, L"Extra large icons")) slot = VA_EXTRA_LARGE;
+    else if (label_starts(label, L"Large icons")) slot = VA_LARGE;
+    else if (label_starts(label, L"Medium icons")) slot = VA_MEDIUM;
+    else if (label_starts(label, L"Small icons")) slot = VA_SMALL;
+    else if (label_is(label, L"List")) slot = VA_LIST;
+    else if (label_starts(label, L"Details pane")) slot = VA_DETAILS_PANE;
+    else if (label_starts(label, L"Preview pane")) slot = VA_PREVIEW_PANE;
+    else if (label_is(label, L"Details")) slot = VA_DETAILS;
+    else if (label_is(label, L"Tiles")) slot = VA_TILES;
+    else if (label_is(label, L"Content")) slot = VA_CONTENT;
+    else if (label_starts(label, L"Auto arrange")) slot = VA_AUTO_ARRANGE;
+    else if (label_starts(label, L"Align icons")) slot = VA_ALIGN_GRID;
+    else if (label_starts(label, L"Show desktop icons")) slot = VA_SHOW_ICONS;
+    return slot >= 0 ? view_asset_resource_id(slot, size_idx, dark) : -1;
+}
+
+int root_icon_asset_id(const std::wstring& label, bool dark, int size_idx)
+{
+    if (label_starts(label, L"Open in LightExplorer"))
+        return 2000 + size_idx;  // new/folder asset
+    int slot = -1;
+    if (label_is(label, L"View")) slot = VA_SMALL;
+    else if (label_starts(label, L"Sort by")) slot = VA_SORT;
+    else if (label_starts(label, L"Group by")) slot = VA_GROUP;
+    else if (label_starts(label, L"Refresh")) slot = VA_REFRESH;
+    else if (label_is(label, L"New")) slot = VA_NEW;
+    else if (label_starts(label, L"Next background") || label_starts(label, L"Next desktop background"))
+        slot = VA_NEXT_WALLPAPER;
+    else if (label_has(label, L"background")) slot = VA_WALLPAPER;
+    else if (label_starts(label, L"Display settings")) slot = VA_DISPLAY;
+    else if (label_starts(label, L"Personalize")) slot = VA_PERSONALIZE;
+    else if (label_starts(label, L"Open in Terminal")) slot = VA_TERMINAL;
+    else if (label_starts(label, L"Show more")) slot = VA_MORE_OPTIONS;
+    else if (label_starts(label, L"Properties")) slot = VA_WRENCH;
+    else if (label_has(label, L"amd") || label_has(label, L"radeon") || label_has(label, L"nvidia") ||
+             label_has(label, L"intel"))
+        slot = VA_GPU;
+    return slot >= 0 ? view_asset_resource_id(slot, size_idx, dark) : -1;
+}
+
+HINSTANCE hook_module_instance()
+{
+    static HINSTANCE inst = nullptr;
+    if (!inst) {
+        HMODULE mod = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&hook_module_instance), &mod))
+            inst = mod;
+    }
+    return inst;
+}
+
+gp::Bitmap* hook_asset_bitmap(int resource_id)
+{
+    static std::unordered_map<int, gp::Bitmap*> cache;
+    auto it = cache.find(resource_id);
+    if (it != cache.end()) return it->second;
+    gp::Bitmap* bmp = nullptr;
+    HINSTANCE inst = hook_module_instance();
+    if (inst) {
+        HRSRC res = FindResourceW(inst, MAKEINTRESOURCEW(resource_id), RT_RCDATA);
+        if (res) {
+            const DWORD size = SizeofResource(inst, res);
+            HGLOBAL handle = LoadResource(inst, res);
+            const void* data = handle ? LockResource(handle) : nullptr;
+            if (data && size > 0) {
+                IStream* stream = SHCreateMemStream(static_cast<const BYTE*>(data), size);
+                gp::Bitmap* raw = stream ? gp::Bitmap::FromStream(stream, FALSE) : nullptr;
+                if (stream) stream->Release();
+                bmp = premultiply_icon_bitmap(raw);
+                delete raw;
+                if (bmp && bmp->GetLastStatus() != gp::Ok) {
+                    delete bmp;
+                    bmp = nullptr;
+                }
+            }
+        }
+    }
+    cache[resource_id] = bmp;
+    return bmp;
+}
 
 gp::Bitmap* shell_icon_for_label(const std::wstring& label)
 {
@@ -1439,9 +1641,13 @@ gp::Bitmap* shell_icon_for_label(const std::wstring& label)
     SHFILEINFOW sfi{};
     gp::Bitmap* bmp = nullptr;
     if (SHGetFileInfoW(sample.c_str(), attrs, &sfi, sizeof(sfi),
-                       SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES) && sfi.hIcon) {
-        bmp = gp::Bitmap::FromHICON(sfi.hIcon);
+                       SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES) && sfi.hIcon) {
+        // Use the 32 px shell icon and premultiply its alpha so downscaling to the menu size
+        // (16 logical px, DPI scaled) never pulls black fringes from transparent pixels.
+        gp::Bitmap* raw = gp::Bitmap::FromHICON(sfi.hIcon);
         DestroyIcon(sfi.hIcon);
+        bmp = premultiply_icon_bitmap(raw);
+        delete raw;
         if (bmp && bmp->GetLastStatus() != gp::Ok) { delete bmp; bmp = nullptr; }
     }
     cache[key] = bmp;
@@ -1453,6 +1659,7 @@ struct DeskPanel {
     int x = 0, y = 0, w = 0, h = 0;
     int hover = -1;
     int open_sub = -1;
+    int parent_row = -1;      // parent panel row that opened this submenu (-1 for root)
     std::vector<int> row_y;   // relative to panel y
     std::vector<int> row_h;
     // Style metrics copied from the in-app folder context menu (MenuStyle).
@@ -1494,6 +1701,8 @@ struct DeskMenuSession {
     SIZE win_size{};
     std::vector<DeskPanel> panels;
     std::vector<DeskMenuItem> curated;
+    const std::vector<DeskMenuItem>* raw_root = nullptr;
+    bool classic = false;
     DeskShellMenu* shell = nullptr;
     HWND owner = nullptr;
     HMENU root_menu = nullptr;
@@ -1517,6 +1726,14 @@ struct DeskMenuSession {
     gp::Color fly_text{255, 26, 26, 26};
     gp::Color fly_disabled{255, 160, 160, 160};
     gp::Color fly_chev{255, 160, 160, 160};
+    // Classic shell palette ("Show more options": Win11 classic context menu).
+    gp::Color cls_bg{255, 249, 249, 249};
+    gp::Color cls_border{255, 229, 229, 229};
+    gp::Color cls_hover{255, 229, 229, 229};
+    gp::Color cls_sep{255, 229, 229, 229};
+    gp::Color cls_text{255, 0, 0, 0};
+    gp::Color cls_disabled{255, 120, 120, 120};
+    gp::Color cls_chev{255, 80, 80, 80};
 
     // Animation / hover timing (copied from the app: 150 ms ease-out root, 200 ms submenu dwell).
     bool animating = false;
@@ -1525,11 +1742,21 @@ struct DeskMenuSession {
     int pending_sub_panel = -1;
     int pending_sub_item = -1;
     DWORD pending_sub_since = 0;
+    int pending_close_parent = -1;
+    DWORD pending_close_since = 0;
     HBITMAP layered_dib = nullptr;
     HDC layered_dc = nullptr;
     unsigned char* layered_bits = nullptr;
     int layered_w = 0;
     int layered_h = 0;
+    gp::Bitmap* frame_bmp = nullptr;
+    int frame_w = 0;
+    int frame_h = 0;
+    ~DeskMenuSession()
+    {
+        release_layered();
+        delete frame_bmp;
+    }
 
     gp::FontFamily* family = nullptr;
     gp::FontFamily* family_fallback = nullptr;
@@ -1547,6 +1774,70 @@ struct DeskMenuSession {
 
     void configure_panel(DeskPanel& p, bool root, const std::wstring& parent_label)
     {
+        p.shell_icons = false;
+        p.bullet_style = true;
+        if (classic) {
+            if (root) {
+                p.style = DeskPanelStyle::ClassicRoot;
+                p.style_width = 286;
+                p.row_h_logical = 24;
+                p.sep_h_logical = 7;
+                p.pad_top_logical = 4;
+                p.pad_bottom_logical = 4;
+                p.icon_x_logical = 20;
+                p.icon_size_logical = 16;
+                p.text_x_logical = 38;
+                p.chevron_right_logical = 14;
+                p.sep_inset_logical = 8;
+                p.shortcut_x_logical = 0;
+                p.mark_x_logical = 0;
+                p.full_sep = false;
+                p.show_icons = true;
+                p.bullet_marks = false;
+                return;
+            }
+            p.style = DeskPanelStyle::ClassicFlyout;
+            p.row_h_logical = 24;
+            p.sep_h_logical = 7;
+            p.pad_top_logical = 4;
+            p.pad_bottom_logical = 4;
+            p.sep_inset_logical = 8;
+            p.full_sep = false;
+            p.chevron_right_logical = 14;
+            p.mark_x_logical = 0;
+            p.icon_x_logical = 0;
+            p.icon_size_logical = 16;
+            p.text_x_logical = 38;
+            p.show_icons = false;
+            p.bullet_marks = false;
+            if (label_is(parent_label, L"View")) {
+                p.style_width = 210;
+                p.mark_x_logical = 22;
+                p.icon_x_logical = 44;
+                p.text_x_logical = 64;
+                p.show_icons = true;
+                p.bullet_marks = true;
+            } else if (label_is(parent_label, L"Sort by")) {
+                p.style_width = 184;
+                p.mark_x_logical = 22;
+                p.text_x_logical = 44;
+                p.bullet_marks = true;
+            } else if (label_is(parent_label, L"Group by")) {
+                p.style_width = 184;
+                p.mark_x_logical = 22;
+                p.text_x_logical = 44;
+                p.bullet_marks = true;
+            } else if (label_is(parent_label, L"New")) {
+                p.style_width = 300;
+                p.icon_x_logical = 20;
+                p.text_x_logical = 40;
+                p.show_icons = true;
+                p.shell_icons = true;
+            } else {
+                p.style_width = 220;
+            }
+            return;
+        }
         if (root) {
             p.style = DeskPanelStyle::ModernRoot;
             p.style_width = 326;
@@ -1581,10 +1872,10 @@ struct DeskMenuSession {
         p.show_icons = false;
         p.bullet_marks = false;
         if (label_is(parent_label, L"View")) {
-            p.style_width = 189;
+            p.style_width = 236;
             p.mark_x_logical = 21;
             p.icon_x_logical = 51;
-            p.icon_size_logical = 18;
+            p.icon_size_logical = 16;
             p.text_x_logical = 71;
             p.chevron_right_logical = 22;
             p.show_icons = true;
@@ -1596,12 +1887,16 @@ struct DeskMenuSession {
             p.chevron_right_logical = 22;
             p.bullet_marks = true;
         } else if (label_is(parent_label, L"Group by")) {
-            p.style_width = 148;
+            p.style_width = 168;
+            p.mark_x_logical = 21;
             p.text_x_logical = 44;
+            p.chevron_right_logical = 22;
+            p.bullet_marks = true;
+            p.bullet_style = true;
         } else if (label_is(parent_label, L"New")) {
-            p.style_width = 273;
+            p.style_width = 300;
             p.icon_x_logical = 23;
-            p.icon_size_logical = 18;
+            p.icon_size_logical = 16;
             p.text_x_logical = 44;
             p.show_icons = true;
             p.shell_icons = true;
@@ -1639,12 +1934,19 @@ struct DeskMenuSession {
 
     void place_child(DeskPanel& child, const DeskPanel& parent, int parent_item_idx)
     {
-        const int overlap = static_cast<int>(std::lround(2.0f * S));
         const int item_top = parent.y + parent.row_y[static_cast<size_t>(parent_item_idx)];
-        int x = parent.x + parent.w - overlap;
+        // Never cover the parent panel: sit flush against its right edge, or flip left when
+        // the right side has no room.
+        int x = parent.x + parent.w;
         if (x + child.w > work.right) {
-            const int flipped = parent.x - child.w + overlap;
-            x = flipped >= work.left ? flipped : work.right - child.w;
+            const int flipped = parent.x - child.w;
+            if (flipped >= work.left) {
+                x = flipped;
+            } else {
+                const int space_right = static_cast<int>(work.right) - (parent.x + parent.w);
+                const int space_left = parent.x - static_cast<int>(work.left);
+                x = space_right >= space_left ? parent.x + parent.w : parent.x - child.w;
+            }
         }
         x = std::clamp(x, static_cast<int>(work.left), std::max(static_cast<int>(work.left),
                                                                  static_cast<int>(work.right) - child.w));
@@ -1662,7 +1964,9 @@ struct DeskMenuSession {
     void release_layered();
     void update_window_rect_and_paint();
     void open_submenu_for(int panel_idx, int item_idx);
+    void open_classic_full_menu();
     void close_submenus_below(int keep_count);
+    int close_target_at(POINT pt) const;
     void on_move(POINT pt);
     void on_click(POINT pt);
     void on_key(UINT vk);
@@ -1721,30 +2025,105 @@ void DeskMenuSession::close_submenus_below(int keep_count)
     }
 }
 
+int DeskMenuSession::close_target_at(POINT pt) const
+{
+    if (panels.size() <= 1)
+        return -1;
+    bool inside_any = false;
+    for (const auto& p : panels) {
+        if (pt.x >= p.x && pt.x < p.x + p.w && pt.y >= p.y && pt.y < p.y + p.h) {
+            inside_any = true;
+            break;
+        }
+    }
+    if (!inside_any)
+        return -1;  // leaving every menu never closes anything
+    bool small[32]{};
+    const size_t n = std::min<size_t>(panels.size(), 32);
+    small[0] = true;
+    for (size_t k = 1; k < n; ++k) {
+        const DeskPanel& child = panels[k];
+        const bool inside_child =
+            pt.x >= child.x && pt.x < child.x + child.w && pt.y >= child.y && pt.y < child.y + child.h;
+        bool on_origin_row = false;
+        const DeskPanel& parent = panels[k - 1];
+        if (pt.x >= parent.x && pt.x < parent.x + parent.w && pt.y >= parent.y && pt.y < parent.y + parent.h) {
+            const int row = row_at(parent, pt.y);
+            on_origin_row = row >= 0 && row == child.parent_row;
+        }
+        small[k] = inside_child || on_origin_row;
+    }
+    return core::submenu_close_parent_level(static_cast<int>(n), small);
+}
+
 void DeskMenuSession::open_submenu_for(int panel_idx, int item_idx)
 {
     pending_sub_panel = -1;
     pending_sub_item = -1;
     if (panel_idx < 0 || panel_idx >= static_cast<int>(panels.size())) return;
-    auto& item = panels[static_cast<size_t>(panel_idx)].items[static_cast<size_t>(item_idx)];
+    if (item_idx < 0 || item_idx >= static_cast<int>(panels[static_cast<size_t>(panel_idx)].items.size()))
+        return;
+    DeskPanel& parent = panels[static_cast<size_t>(panel_idx)];
+    auto& item = parent.items[static_cast<size_t>(item_idx)];
     if (!item.sub || !shell) return;
     populate_submenu(*shell, item);
     std::vector<DeskMenuItem> children;
     for (auto& c : item.children) children.push_back(c);
     if (children.empty()) {
-        if (panels[static_cast<size_t>(panel_idx)].open_sub == item_idx) {
-            panels[static_cast<size_t>(panel_idx)].open_sub = -1;
+        if (parent.open_sub == item_idx) {
+            parent.open_sub = -1;
             close_submenus_below(panel_idx + 1);
+            pending_close_parent = -1;
         }
         return;
     }
+    pending_close_parent = -1;
     panels.resize(static_cast<size_t>(panel_idx + 1));
     panels[static_cast<size_t>(panel_idx)].open_sub = item_idx;
     DeskPanel child;
     child.items = std::move(children);
+    child.parent_row = item_idx;
     layout_panel(child, false, item.label);
     place_child(child, panels[static_cast<size_t>(panel_idx)], item_idx);
     panels.push_back(std::move(child));
+    update_window_rect_and_paint();
+}
+
+void DeskMenuSession::open_classic_full_menu()
+{
+    if (!raw_root || raw_root->empty())
+        return;
+    pending_sub_panel = -1;
+    pending_sub_item = -1;
+    pending_close_parent = -1;
+    classic = true;
+    panels.clear();
+    DeskPanel root;
+    root.items = *raw_root;
+    layout_panel(root, true);
+    int x = click_pt.x;
+    int y = click_pt.y;
+    if (x + root.w > work.right) {
+        const int flipped = click_pt.x - root.w;
+        x = flipped >= work.left ? flipped : static_cast<int>(work.right) - root.w;
+    }
+    x = std::clamp(x, static_cast<int>(work.left),
+                   std::max(static_cast<int>(work.left), static_cast<int>(work.right) - root.w));
+    const int space_below = static_cast<int>(work.bottom) - click_pt.y;
+    const int space_above = click_pt.y - static_cast<int>(work.top);
+    if (space_below >= root.h)
+        y = click_pt.y;
+    else if (space_above >= root.h)
+        y = click_pt.y - root.h;
+    else if (space_above > space_below)
+        y = work.top;
+    else
+        y = static_cast<int>(work.bottom) - root.h;
+    y = std::clamp(y, static_cast<int>(work.top),
+                   std::max(static_cast<int>(work.top), static_cast<int>(work.bottom) - root.h));
+    root.x = x;
+    root.y = y;
+    panels.push_back(std::move(root));
     update_window_rect_and_paint();
 }
 
@@ -1759,24 +2138,29 @@ void DeskMenuSession::on_move(POINT pt)
         }
     }
     if (deepest < 0) {
-        // Outside any card: clear hover and collapse submenus.
+        // Outside every card: cancel pending timers, clear hover, keep open submenus.
         pending_sub_panel = -1;
         pending_sub_item = -1;
+        pending_close_parent = -1;
         bool changed = false;
         for (auto& p : panels) {
-            if (p.hover != -1) { p.hover = -1; changed = true; }
+            if (p.hover != -1) {
+                p.hover = -1;
+                changed = true;
+            }
         }
-        if (panels.size() > 1) {
-            panels.resize(1);
-            panels[0].open_sub = -1;
-            changed = true;
-        }
-        if (changed) update_window_rect_and_paint();
+        if (changed)
+            update_window_rect_and_paint();
         return;
     }
-    if (static_cast<int>(panels.size()) > deepest + 1) {
-        panels.resize(static_cast<size_t>(deepest + 1));
-        panels.back().open_sub = -1;
+    const int close_target = close_target_at(pt);
+    if (close_target >= 0) {
+        if (pending_close_parent != close_target) {
+            pending_close_parent = close_target;
+            pending_close_since = GetTickCount();
+        }
+    } else {
+        pending_close_parent = -1;
     }
     DeskPanel& p = panels[static_cast<size_t>(deepest)];
     int idx = row_at(p, pt.y);
@@ -1789,13 +2173,14 @@ void DeskMenuSession::on_move(POINT pt)
         p.hover = idx;
         changed = true;
     }
+    for (int i = deepest + 1; i < static_cast<int>(panels.size()); ++i) {
+        if (panels[static_cast<size_t>(i)].hover != -1) {
+            panels[static_cast<size_t>(i)].hover = -1;
+            changed = true;
+        }
+    }
     if (idx >= 0 && p.items[static_cast<size_t>(idx)].sub) {
         if (p.open_sub != idx) {
-            if (p.open_sub != -1) {
-                p.open_sub = -1;
-                panels.resize(static_cast<size_t>(deepest + 1));
-                changed = true;
-            }
             if (pending_sub_panel != deepest || pending_sub_item != idx) {
                 pending_sub_panel = deepest;
                 pending_sub_item = idx;
@@ -1808,11 +2193,6 @@ void DeskMenuSession::on_move(POINT pt)
     } else {
         pending_sub_panel = -1;
         pending_sub_item = -1;
-        if (p.open_sub != -1) {
-            p.open_sub = -1;
-            panels.resize(static_cast<size_t>(deepest + 1));
-            changed = true;
-        }
     }
     if (changed) update_window_rect_and_paint();
 }
@@ -1839,6 +2219,10 @@ void DeskMenuSession::on_click(POINT pt)
     }
     const UINT id = it.id;
     if (id == kSyntheticShowMore) {
+        if (raw_root && !raw_root->empty()) {
+            open_classic_full_menu();
+            return;
+        }
         finish(0);
         return;
     }
@@ -1886,6 +2270,9 @@ void DeskMenuSession::on_click(POINT pt)
 
 void DeskMenuSession::on_key(UINT vk)
 {
+    pending_sub_panel = -1;
+    pending_sub_item = -1;
+    pending_close_parent = -1;
     if (vk == VK_ESCAPE) { finish(-1); return; }
     if (panels.empty()) return;
     DeskPanel& p = panels.back();
@@ -1999,7 +2386,15 @@ void DeskMenuSession::render()
     ensure_gdiplus();
     const int W = std::max(1, static_cast<int>(win_size.cx));
     const int H = std::max(1, static_cast<int>(win_size.cy));
-    gp::Bitmap bmp(W, H, PixelFormat32bppPARGB);
+    if (!frame_bmp || frame_w != W || frame_h != H) {
+        delete frame_bmp;
+        frame_bmp = new gp::Bitmap(W, H, PixelFormat32bppPARGB);
+        frame_w = W;
+        frame_h = H;
+    }
+    if (!frame_bmp || frame_bmp->GetLastStatus() != gp::Ok)
+        return;
+    gp::Bitmap& bmp = *frame_bmp;
     gp::Graphics g(&bmp);
     g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
     g.SetInterpolationMode(gp::InterpolationModeHighQualityBicubic);
@@ -2008,21 +2403,35 @@ void DeskMenuSession::render()
     g.Clear(gp::Color(0, 0, 0, 0));
     const gp::FontFamily& fam = (family && family->GetLastStatus() == gp::Ok) ? *family : *family_fallback;
     const gp::Font font(&fam, 14.0f * S, gp::FontStyleRegular, gp::UnitPixel);
+    const gp::Font font_classic(&fam, 13.0f * S, gp::FontStyleRegular, gp::UnitPixel);
     const gp::Font font_short(&fam, 12.0f * S, gp::FontStyleRegular, gp::UnitPixel);
     const float radius = 8.0f * S;
     const float border = std::max(1.0f, 1.0f * S);
 
+    auto draw_bitmap_icon = [&](gp::Bitmap* ib, float center_x, float center_y, float logical_size) {
+        if (!ib) return;
+        const int px = std::max(1, static_cast<int>(std::lround(logical_size * S)));
+        const int left = static_cast<int>(std::lround(center_x - px * 0.5f));
+        const int top = static_cast<int>(std::lround(center_y - px * 0.5f));
+        const gp::InterpolationMode old = g.GetInterpolationMode();
+        const bool exact = static_cast<int>(ib->GetWidth()) == px && static_cast<int>(ib->GetHeight()) == px;
+        g.SetInterpolationMode(exact ? gp::InterpolationModeNearestNeighbor
+                                     : gp::InterpolationModeHighQualityBicubic);
+        g.DrawImage(ib, gp::Rect(left, top, px, px));
+        g.SetInterpolationMode(old);
+    };
+
+    gp::StringFormat text_fmt;
+    text_fmt.SetFormatFlags(gp::StringFormatFlagsNoWrap | gp::StringFormatFlagsNoClip);
+    text_fmt.SetHotkeyPrefix(gp::HotkeyPrefixNone);
+    text_fmt.SetTrimming(gp::StringTrimmingEllipsisCharacter);
+    text_fmt.SetAlignment(gp::StringAlignmentNear);
     auto draw_text = [&](const std::wstring& s, const gp::Font& f, const gp::Color& col,
                          float x, float y, float w, float h) {
         if (s.empty() || w <= 1.0f) return;
-        gp::StringFormat fmt;
-        fmt.SetFormatFlags(gp::StringFormatFlagsNoWrap | gp::StringFormatFlagsNoClip);
-        fmt.SetHotkeyPrefix(gp::HotkeyPrefixNone);
-        fmt.SetTrimming(gp::StringTrimmingEllipsisCharacter);
-        fmt.SetAlignment(gp::StringAlignmentNear);
         gp::SolidBrush br(col);
         gp::RectF rc(x, y, w, h);
-        g.DrawString(s.c_str(), static_cast<INT>(s.size()), &f, rc, &fmt, &br);
+        g.DrawString(s.c_str(), static_cast<INT>(s.size()), &f, rc, &text_fmt, &br);
     };
 
     // Draw each panel exactly like draw_menu_content: flat rounded card + 1 px hairline
@@ -2032,18 +2441,22 @@ void DeskMenuSession::render()
         const float py = static_cast<float>(p.y) - origin.Y;
         const float pw = static_cast<float>(p.w);
         const float ph = static_cast<float>(p.h);
-        const bool root = p.style == DeskPanelStyle::ModernRoot;
-        const gp::Color bg = root ? col_bg : fly_bg;
-        const gp::Color border_col = root ? col_border : fly_border;
-        const gp::Color text_col = root ? col_text : fly_text;
-        const gp::Color dis_col = root ? col_text_dis : fly_disabled;
-        const gp::Color hover_col = root ? col_hover : fly_hover;
-        const gp::Color sep_col = root ? col_sep : fly_sep;
-        const gp::Color chev_col = root ? col_chev : fly_chev;
-        fill_round(g, px, py, pw, ph, radius, bg);
+        const bool classic_root = p.style == DeskPanelStyle::ClassicRoot;
+        const bool classic_panel = classic_root || p.style == DeskPanelStyle::ClassicFlyout;
+        const bool root = p.style == DeskPanelStyle::ModernRoot || classic_root;
+        const gp::Color bg = classic_panel ? cls_bg : (root ? col_bg : fly_bg);
+        const gp::Color border_col = classic_panel ? cls_border : (root ? col_border : fly_border);
+        const gp::Color text_col = classic_panel ? cls_text : (root ? col_text : fly_text);
+        const gp::Color dis_col = classic_panel ? cls_disabled : (root ? col_text_dis : fly_disabled);
+        const gp::Color hover_col = classic_panel ? cls_hover : (root ? col_hover : fly_hover);
+        const gp::Color sep_col = classic_panel ? cls_sep : (root ? col_sep : fly_sep);
+        const gp::Color chev_col = classic_panel ? cls_chev : (root ? col_chev : fly_chev);
+        const float panel_radius = classic_panel ? 6.0f * S : radius;
+        const gp::Font& pfont = classic_panel ? font_classic : font;
+        fill_round(g, px, py, pw, ph, panel_radius, bg);
         stroke_round(g, px + border * 0.5f, py + border * 0.5f, pw - border, ph - border,
-                     std::max(0.0f, radius - border * 0.5f), border_col, border);
-        const float th = font.GetHeight(&g);
+                     std::max(0.0f, panel_radius - border * 0.5f), border_col, border);
+        const float th = pfont.GetHeight(&g);
         for (size_t i = 0; i < p.items.size(); ++i) {
             const auto& it = p.items[i];
             const float row_y = py + p.row_y[i];
@@ -2058,14 +2471,20 @@ void DeskMenuSession::render()
             const float cy = row_y + row_h * 0.5f;
             const bool hovered = static_cast<int>(i) == p.hover && !it.disabled;
             if (hovered) {
-                const float hy = root ? 2.0f * S : 3.0f * S;
+                const float hy = classic_panel ? 1.0f * S : (root ? 2.0f * S : 3.0f * S);
+                const float h_radius = classic_panel ? 2.0f * S : 4.0f * S;
                 fill_round(g, px + 4.0f * S, row_y + hy, pw - 8.0f * S, row_h - 2.0f * hy,
-                           4.0f * S, hover_col);
+                           h_radius, hover_col);
             }
             const gp::Color tc = it.disabled ? dis_col : text_col;
             if (p.bullet_marks && p.mark_x_logical > 0 && it.checked) {
                 const float cx = px + p.mark_x_logical * S;
-                if (it.radio || p.bullet_style) {
+                const int glyph_slot = it.radio ? VA_RADIO : VA_CHECK;
+                gp::Bitmap* glyph = hook_asset_bitmap(view_asset_resource_id(
+                    glyph_slot, icon_size_index_for(S), dark));
+                if (glyph) {
+                    draw_bitmap_icon(glyph, cx, cy, 16.0f);
+                } else if (it.radio || p.bullet_style) {
                     gp::SolidBrush bb(it.disabled ? dis_col : text_col);
                     const float r = 2.0f * S;
                     g.FillEllipse(&bb, cx - r, cy - r, r * 2.0f, r * 2.0f);
@@ -2084,10 +2503,13 @@ void DeskMenuSession::render()
             if (p.show_icons && p.icon_x_logical > 0) {
                 const float icx = px + p.icon_x_logical * S;
                 const float isz = p.icon_size_logical * S;
+                const int size_idx = icon_size_index_for(S);
                 if (p.shell_icons) {
-                    gp::Bitmap* ib = shell_icon_for_label(it.label);
+                    const int slot = new_icon_slot_for_label(it.label);
+                    gp::Bitmap* ib = slot >= 0 ? hook_asset_bitmap(2000 + slot * 4 + size_idx)
+                                               : shell_icon_for_label(it.label);
                     if (ib) {
-                        g.DrawImage(ib, gp::RectF(icx - isz * 0.5f, cy - isz * 0.5f, isz, isz));
+                        draw_bitmap_icon(ib, icx, cy, static_cast<float>(p.icon_size_logical));
                     } else if (it.checked) {
                         gp::SolidBrush bb(tc);
                         const float r = 2.0f * S;
@@ -2095,21 +2517,30 @@ void DeskMenuSession::render()
                     }
                 } else {
                     const int kind = icon_kind_for_label(it.label);
-                    const gp::Color ic = tc;
-                    const gp::Color ac = it.disabled ? dis_col : col_accent;
-                    draw_menu_icon(g, kind, icx, cy, isz, ic, ac, dark);
+                    const int asset_id =
+                        it.disabled ? -1
+                                    : (root ? root_icon_asset_id(it.label, dark, size_idx)
+                                            : flyout_icon_asset_id(it.label, dark, size_idx));
+                    gp::Bitmap* vb = asset_id >= 0 ? hook_asset_bitmap(asset_id) : nullptr;
+                    if (vb) {
+                        draw_bitmap_icon(vb, icx, cy, static_cast<float>(p.icon_size_logical));
+                    } else if (!(classic_panel && kind == 0)) {
+                        const gp::Color ic = it.disabled ? dis_col : col_icon;
+                        const gp::Color ac = it.disabled ? dis_col : col_accent;
+                        draw_menu_icon(g, kind, icx, cy, isz, ic, ac, dark);
+                    }
                 }
             }
             const float text_x = px + p.text_x_logical * S;
             float label_r = px + pw - (it.sub ? (p.chevron_right_logical + 10.0f) : 12.0f) * S;
-            if (root && !it.shortcut.empty()) {
+            if (p.style == DeskPanelStyle::ModernRoot && !it.shortcut.empty()) {
                 const float sx = px + p.shortcut_x_logical * S;
                 const float sth = font_short.GetHeight(&g);
                 draw_text(it.shortcut, font_short, it.disabled ? dis_col : col_shortcut, sx,
                           cy - sth * 0.5f - 0.5f * S - 1.0f * S, std::max(1.0f, px + pw - 12.0f * S - sx),
                           sth + 2.0f * S);
                 label_r = std::min(label_r, sx - 8.0f * S);
-            } else if (!root && !it.shortcut.empty()) {
+            } else if (!classic_panel && !root && !it.shortcut.empty()) {
                 const float sth = font_short.GetHeight(&g);
                 const float sw = text_w(g, font_short, it.shortcut);
                 const float sx = px + pw - 12.0f * S - sw;
@@ -2118,7 +2549,7 @@ void DeskMenuSession::render()
                 label_r = std::min(label_r, sx - 8.0f * S);
             }
             const float label_w = std::max(1.0f, label_r - text_x);
-            draw_text(it.label, font, tc, text_x, cy - th * 0.5f - 0.5f * S - 1.0f * S,
+            draw_text(it.label, pfont, tc, text_x, cy - th * 0.5f - 0.5f * S - 1.0f * S,
                       label_w, th + 2.0f * S);
             if (it.sub) {
                 // Thin neutral chevron: 4x7 logical shape, 1 px stroke (app modern/flyout).
@@ -2318,6 +2749,7 @@ bool ensure_cached_shell(bool force)
         return true;
     g_cached_shell_valid = false;
     g_cached_root.clear();
+    g_cached_raw_root.clear();
     g_cached_shell.close();
     ensure_gdiplus();
     ensure_host_com();
@@ -2327,6 +2759,7 @@ bool ensure_cached_shell(bool force)
     }
     std::vector<DeskMenuItem> raw;
     parse_hmnu(g_cached_shell.root, raw);
+    g_cached_raw_root = raw;  // copy BEFORE curation (curation moves labels out of raw)
     std::vector<DeskMenuItem> curated;
     curate_desktop_root(raw, curated);
     if (curated.empty()) {
@@ -2366,6 +2799,7 @@ int show_light_explorer_desktop_menu(HWND owner, POINT pt)
     s.shell = &g_cached_shell;
     s.root_menu = g_cached_shell.root;
     s.curated = g_cached_root;
+    s.raw_root = &g_cached_raw_root;
     if (s.curated.empty()) return 0;
     // DPI scale of the monitor actually clicked (mixed-DPI setups) and light/dark preference.
     UINT dpi = 0;
@@ -2423,7 +2857,7 @@ int show_light_explorer_desktop_menu(HWND owner, POINT pt)
     if (s.dark) {
         s.col_text = gpc(RGB(242, 242, 242));
         s.col_text_dis = gpc(RGB(124, 124, 124));
-        s.col_icon = s.col_text;
+        s.col_icon = gpc(RGB(205, 205, 205));
         s.col_bg = gpc(RGB(44, 44, 44));
         s.col_border = gpc(RGB(58, 58, 58));
         s.col_hover = gpc(RGB(58, 58, 58));
@@ -2439,10 +2873,17 @@ int show_light_explorer_desktop_menu(HWND owner, POINT pt)
         s.fly_text = gpc(RGB(242, 242, 242));
         s.fly_disabled = gpc(RGB(124, 124, 124));
         s.fly_chev = gpc(blendc(RGB(242, 242, 242), fbg, 0.36));
+        s.cls_bg = gpc(RGB(43, 43, 43));
+        s.cls_border = gpc(RGB(58, 58, 58));
+        s.cls_hover = gpc(RGB(62, 62, 62));
+        s.cls_sep = gpc(RGB(58, 58, 58));
+        s.cls_text = gpc(RGB(242, 242, 242));
+        s.cls_disabled = gpc(RGB(124, 124, 124));
+        s.cls_chev = gpc(RGB(160, 160, 160));
     } else {
         s.col_text = gpc(RGB(26, 26, 26));
         s.col_text_dis = gpc(RGB(160, 160, 160));
-        s.col_icon = s.col_text;
+        s.col_icon = gpc(RGB(72, 72, 72));
         s.col_bg = gpc(RGB(252, 252, 252));
         s.col_border = gpc(RGB(237, 237, 237));
         s.col_hover = gpc(RGB(242, 242, 242));
@@ -2458,6 +2899,13 @@ int show_light_explorer_desktop_menu(HWND owner, POINT pt)
         s.fly_text = gpc(RGB(26, 26, 26));
         s.fly_disabled = gpc(RGB(160, 160, 160));
         s.fly_chev = gpc(blendc(RGB(26, 26, 26), fbg, 0.30));
+        s.cls_bg = gpc(RGB(249, 249, 249));
+        s.cls_border = gpc(RGB(229, 229, 229));
+        s.cls_hover = gpc(RGB(229, 229, 229));
+        s.cls_sep = gpc(RGB(229, 229, 229));
+        s.cls_text = gpc(RGB(0, 0, 0));
+        s.cls_disabled = gpc(RGB(120, 120, 120));
+        s.cls_chev = gpc(RGB(80, 80, 80));
     }
     s.family = cached_menu_family(false);
     s.family_fallback = cached_menu_family(true);
@@ -2526,13 +2974,37 @@ int show_light_explorer_desktop_menu(HWND owner, POINT pt)
         }
         if (s.done) break;
         const DWORD now = GetTickCount();
-        if (s.pending_sub_panel >= 0 && now - s.pending_sub_since >= 200) {
+        POINT cursor{};
+        const bool have_cursor = GetCursorPos(&cursor) != FALSE;
+        if (s.pending_sub_panel >= 0 &&
+            now - s.pending_sub_since >= static_cast<DWORD>(core::kSubmenuHoverDelayMs)) {
             const int pp = s.pending_sub_panel;
             const int pi = s.pending_sub_item;
             s.pending_sub_panel = -1;
             s.pending_sub_item = -1;
-            if (pp >= 0 && pi >= 0)
+            bool still_valid = false;
+            if (have_cursor && pp >= 0 && pp < static_cast<int>(s.panels.size()) && pi >= 0) {
+                const DeskPanel& p = s.panels[static_cast<size_t>(pp)];
+                const bool inside = cursor.x >= p.x && cursor.x < p.x + p.w &&
+                                    cursor.y >= p.y && cursor.y < p.y + p.h;
+                still_valid = inside && static_cast<size_t>(pi) < p.items.size() &&
+                              s.row_at(p, cursor.y) == pi && p.items[static_cast<size_t>(pi)].sub &&
+                              !p.items[static_cast<size_t>(pi)].sep &&
+                              !p.items[static_cast<size_t>(pi)].disabled;
+            }
+            if (still_valid)
                 s.open_submenu_for(pp, pi);
+        }
+        if (s.pending_close_parent >= 0 &&
+            now - s.pending_close_since >= static_cast<DWORD>(core::kSubmenuCloseGraceMs)) {
+            const int level = s.pending_close_parent;
+            s.pending_close_parent = -1;
+            if (have_cursor && level >= 0 && static_cast<int>(s.panels.size()) > level + 1 &&
+                s.close_target_at(cursor) == level) {
+                s.panels.resize(static_cast<size_t>(level + 1));
+                s.panels[static_cast<size_t>(level)].open_sub = -1;
+                s.update_window_rect_and_paint();
+            }
         }
         if (s.animating) {
             if (now - s.anim_start >= static_cast<DWORD>(std::max(0, s.anim_duration))) {
@@ -2542,7 +3014,8 @@ int show_light_explorer_desktop_menu(HWND owner, POINT pt)
                 s.present_animated();
             }
         }
-        MsgWaitForMultipleObjects(0, nullptr, FALSE, s.animating || s.pending_sub_panel >= 0 ? 8 : 15,
+        const bool waiting_timer = s.pending_sub_panel >= 0 || s.pending_close_parent >= 0;
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, s.animating || waiting_timer ? 8 : 15,
                                   QS_ALLINPUT);
     }
     if (GetCapture() == s.hwnd) ReleaseCapture();
@@ -2631,6 +3104,18 @@ void install_desktop_hook()
 void init_process_hooks()
 {
     static LONG once = 0;
+    static DWORD last_check = 0;
+    static bool checked_once = false;
+    static bool exe_checked = false;
+    static bool is_explorer = false;
+    // This runs from the global WH_GETMESSAGE hook for every GUI message in every process.
+    // After initialization, re-check only periodically instead of opening the registry and
+    // querying the process path on every message (was a constant CPU/IO tax on the shell).
+    const DWORD now = GetTickCount();
+    if (checked_once && now - last_check < 1000)
+        return;
+    checked_once = true;
+    last_check = now;
     if (!hooks_enabled()) {
         InterlockedExchange(&once, 0);
         return;
@@ -2652,7 +3137,11 @@ void init_process_hooks()
             }
         }
     }
-    if (_wcsicmp(exe_base_name().c_str(), L"explorer.exe") == 0) {
+    if (!exe_checked) {
+        is_explorer = _wcsicmp(exe_base_name().c_str(), L"explorer.exe") == 0;
+        exe_checked = true;
+    }
+    if (is_explorer) {
         // The shell may still be starting up when the hook is first injected: retry the
         // DefView subclass until the desktop window exists (or it was recreated).
         if (g_defview && !IsWindow(g_defview)) {
