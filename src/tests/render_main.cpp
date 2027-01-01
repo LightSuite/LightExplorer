@@ -2931,6 +2931,16 @@ void flow_marquee(FlowReport& r)
     r.check("shift_marquee_additive", app.marquee_active() && core::selected_count(t.selected) == expected + 1);
     app.mouse_up(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6);
 
+    // Ctrl marquee is XOR inside the rectangle: an already selected item inside toggles off.
+    click_item(app, 0);
+    app.mouse_down(ex, ey, false, true, false, false);
+    app.mouse_move(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6);
+    const bool ctrl_xor_ok = app.marquee_active() && t.selected[0] == 0 &&
+                             core::selected_count(t.selected) == expected - 1;
+    app.key_down(VK_ESCAPE, false, false, false);
+    app.mouse_up(ex, ey);
+    r.check("ctrl_marquee_xors_inside_selection", ctrl_xor_ok && t.selected[0] != 0 && t.selected[1] == 0);
+
     // Right-button hold/drag: same live marquee; release opens the item context menu for the
     // resulting selection; Esc cancels without a menu; plain right-click stays background.
     app.mouse_down(ex, ey, true, false, false, false);

@@ -1399,6 +1399,7 @@ private:
     POINT marquee_start_{};
     POINT marquee_end_{};
     bool marquee_additive_ = false;
+    bool marquee_xor_ = false;  // Ctrl marquee: base XOR inside (Shift stays additive).
     std::vector<char> marquee_base_;
     bool item_drag_pending_ = false;  // left press on an item, threshold not reached yet
     bool item_drag_active_ = false;   // threshold crossed: floating hint / sidebar drop armed

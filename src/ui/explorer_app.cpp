@@ -572,6 +572,7 @@ void ExplorerApp::reset_pointer_state()
     marquee_right_ = false;
     marquee_base_.clear();
     marquee_additive_ = false;
+    marquee_xor_ = false;
     header_press_active_ = false;
     header_drag_active_ = false;
     header_drop_index_ = -1;
@@ -4310,6 +4311,7 @@ bool ExplorerApp::start_file_drag(int x, int y)
     marquee_right_ = false;
     marquee_base_.clear();
     marquee_additive_ = false;
+    marquee_xor_ = false;
     item_drop_index_ = -1;
     item_drop_y_ = -1;
     item_drag_paths_.clear();

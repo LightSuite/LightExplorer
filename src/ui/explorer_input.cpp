@@ -432,6 +432,7 @@ void ExplorerApp::cancel_marquee()
     }
     marquee_base_.clear();
     marquee_additive_ = false;
+    marquee_xor_ = false;
     marquee_right_ = false;
     item_drag_single_open_ = false;
     item_drag_right_ = false;
@@ -570,8 +571,10 @@ void ExplorerApp::update_marquee_selection()
             if (v.header || v.item < 0 || static_cast<size_t>(v.item) >= count)
                 continue;
             const RECT& vr = v.rect;  // content coordinates, same space as the marquee
-            if (vr.left < mr.right && vr.right > mr.left && vr.top < mr.bottom && vr.bottom > mr.top)
-                sel[static_cast<size_t>(v.item)] = 1;
+            if (vr.left < mr.right && vr.right > mr.left && vr.top < mr.bottom && vr.bottom > mr.top) {
+                const size_t idx = static_cast<size_t>(v.item);
+                sel[idx] = marquee_xor_ ? (sel[idx] ? 0 : 1) : 1;
+            }
         }
     }
     if (picker_single_select()) {
@@ -716,6 +719,7 @@ void ExplorerApp::begin_item_drag(int x, int y)
     }
     marquee_base_.clear();
     marquee_additive_ = false;
+    marquee_xor_ = false;
     item_drag_pending_ = false;
     item_drag_active_ = true;
     item_drag_single_open_ = false;
@@ -1496,6 +1500,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             marquee_start_ = { x - static_cast<int>(vp.left),
                                y - static_cast<int>(vp.top) + t.scroll_y };
             marquee_end_ = marquee_start_;
+            marquee_xor_ = ctrl && !picker_single_select();
             marquee_additive_ = ctrl && !picker_single_select();
             marquee_base_ = t.selected;  // captured before clearing so Esc restores it
             if (!marquee_additive_) {
@@ -1704,6 +1709,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         marquee_start_ = { x - static_cast<int>(vp.left),
                            y - static_cast<int>(vp.top) + t.scroll_y };
         marquee_end_ = marquee_start_;
+        marquee_xor_ = ctrl && !picker_single_select();
         marquee_additive_ = (ctrl || shift) && !picker_single_select();
         marquee_base_ = t.selected;  // captured before clearing so Esc restores it
         if (!marquee_additive_) {
@@ -2061,6 +2067,7 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift, bool
     marquee_right_ = false;
     marquee_base_.clear();
     marquee_additive_ = false;
+    marquee_xor_ = false;
     item_drag_paths_.clear();
     item_drag_base_selection_.clear();
     item_drag_item_ = -1;
