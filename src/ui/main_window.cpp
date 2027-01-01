@@ -1502,11 +1502,13 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             app_->mouse_capture_lost();
         return 0;
     case WM_MBUTTONDOWN:
+    case WM_MBUTTONDBLCLK:
         if (app_)
             app_->middle_click(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
         sync_accessible();
         return 0;
     case WM_XBUTTONDOWN:
+    case WM_XBUTTONDBLCLK:
         if (app_) {
             const WORD btn = GET_XBUTTON_WPARAM(wparam);
             if (btn == XBUTTON1)
@@ -1517,6 +1519,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         sync_accessible();
         return TRUE;
     case WM_RBUTTONDOWN:
+    case WM_RBUTTONDBLCLK:
         if (app_) {
             app_->mouse_down(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), true,
                              (wparam & MK_CONTROL) != 0, (wparam & MK_SHIFT) != 0, false);
