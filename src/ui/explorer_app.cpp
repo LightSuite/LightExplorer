@@ -123,6 +123,7 @@ void ExplorerApp::initialize(bool fresh_window)
     compact_view_ = s.compact_view;
     item_check_boxes_ = s.item_check_boxes;
     context_menu_modern_ = s.context_menu_modern;
+    show_in_explorer_entry_ = s.show_in_explorer_entry;
     preview_pane_ = s.preview_pane;
     details_pane_ = s.details_pane && !preview_pane_;
     show_in_taskbar_ = s.show_in_taskbar;
@@ -443,6 +444,7 @@ core::Settings ExplorerApp::current_settings() const
     s.compact_view = compact_view_;
     s.item_check_boxes = item_check_boxes_;
     s.context_menu_modern = context_menu_modern_;
+    s.show_in_explorer_entry = show_in_explorer_entry_;
     s.details_pane = details_pane_;
     s.preview_pane = preview_pane_;
     s.show_in_taskbar = show_in_taskbar_;
@@ -5833,6 +5835,9 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
         add(L"Windows 11 context menu", Command::ToggleContextMenuModern,
             IconId::None, context_menu_modern_, false, true);
         items.back().toggle = true;
+        add(L"Show in other Explorer (context menu)", Command::MoreShowInExplorerEntry,
+            IconId::None, show_in_explorer_entry_, false, true);
+        items.back().toggle = true;
         break;
     }
     case MenuKind::EditContext: {
@@ -5940,6 +5945,24 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                 add_sep();
             add(L"Show more options", Command::CtxShowMoreOptions, IconId::CtxShowMore);
         };
+        // LightExplorer opens this menu: the opposite Explorer entry is "Show in Windows
+        // Explorer" only; any "Show in LightExplorer" shell verb is stripped so both never show.
+        auto append_show_windows_explorer = [&]() {
+            if (!show_in_explorer_entry_)
+                return;
+            if (!items.empty())
+                add_sep();
+            add(L"Show in Windows Explorer", Command::CtxShowInExplorer,
+                modern_context ? IconId::CtxOpen : IconId::None);
+        };
+        auto strip_opposite_explorer_entry = [](std::vector<MenuItem>& list) {
+            list.erase(std::remove_if(list.begin(), list.end(),
+                                      [](const MenuItem& it) {
+                                          return it.kind == MenuItem::Kind::Item &&
+                                                 core::iequals(it.label, L"Show in LightExplorer");
+                                      }),
+                       list.end());
+        };
         // Win11 modern file menu is curated, not the classic verb dump: top-bar commands
         // (Cut/Copy/Rename/Share/Delete) and classic-only verbs (Send to/Create shortcut/
         // Restore previous versions/Give access to) live in "Show more options". System items
@@ -6017,6 +6040,7 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
             std::vector<MenuItem> shell_items;
             if (shell_menu_active_ && !shell_entries_.empty()) {
                 convert_shell_menu_entries(shell_entries_, shell_items, {});
+                strip_opposite_explorer_entry(shell_items);
                 trim_separators(shell_items);
             }
             auto label_eq = [](const std::wstring& a, const wchar_t* b) {
@@ -6119,6 +6143,7 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                     add_sep();
                     for (auto& it : middle) items.push_back(std::move(it));
                 }
+                append_show_windows_explorer();
                 append_show_more_options();
                 break;
             }
@@ -6140,10 +6165,12 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
             append_group(give_items);
             append_group(new_items);
             append_group(prop_items);
+            append_show_windows_explorer();
             break;
         }
         if (shell_menu_active_ && !shell_entries_.empty()) {
             convert_shell_menu_entries(shell_entries_, items, {});
+            strip_opposite_explorer_entry(items);
             trim_separators(items);
             // Double-click/default action "Open" belongs first and bold in the classic menu.
             for (size_t oi = 0; oi < items.size(); ++oi) {
@@ -6162,7 +6189,10 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                 if (modern_context) {
                     simplify_modern_file(items);
                     decorate_modern_items(items);
+                    append_show_windows_explorer();
                     append_show_more_options();
+                } else {
+                    append_show_windows_explorer();
                 }
                 break;
             }
@@ -6234,7 +6264,10 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
         if (modern_context) {
             simplify_modern_file(items);
             decorate_modern_items(items);
+            append_show_windows_explorer();
             append_show_more_options();
+        } else {
+            append_show_windows_explorer();
         }
         break;
     }
@@ -6597,6 +6630,12 @@ void ExplorerApp::execute_command(Command command, int data)
         }
         break;
     }
+    case Command::MoreShowInExplorerEntry:
+        show_in_explorer_entry_ = !show_in_explorer_entry_;
+        persist_settings();
+        set_notice(show_in_explorer_entry_ ? L"Explorer context entry enabled."
+                                           : L"Explorer context entry disabled.");
+        break;
     case Command::MoreShowInTaskbar:
         show_in_taskbar_ = !show_in_taskbar_;
         platform_.save_settings(current_settings());

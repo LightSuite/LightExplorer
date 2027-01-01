@@ -184,6 +184,7 @@ struct Settings {
     bool compact_view = false;
     bool item_check_boxes = false;
     bool context_menu_modern = false;  // Windows 11 modern context menu vs classic shell menu
+    bool show_in_explorer_entry = true;  // context menus offer the opposite Explorer entry
     bool details_pane = false;
     bool preview_pane = false;
     bool show_in_taskbar = true;

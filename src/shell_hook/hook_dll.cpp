@@ -81,6 +81,19 @@ bool hooks_enabled()
     return r == ERROR_SUCCESS && type == REG_DWORD && v == 1;
 }
 
+// Mirrors Settings::show_in_explorer_entry written by LightExplorer (default ON).
+bool show_in_explorer_entry_enabled()
+{
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\LightExplorer", 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return true;
+    DWORD v = 1, type = 0, size = sizeof(v);
+    const LONG r = RegQueryValueExW(k, L"ShowInExplorerEntry", nullptr, &type,
+                                    reinterpret_cast<BYTE*>(&v), &size);
+    RegCloseKey(k);
+    return r != ERROR_SUCCESS || type != REG_DWORD || v != 0;
+}
+
 std::wstring module_dir()
 {
     wchar_t buf[MAX_PATH * 2]{};
@@ -1018,7 +1031,8 @@ int icon_kind_for_label(const std::wstring& label)
     if (label.find(L"background") != std::wstring::npos) return 9;
     if (label_starts(label, L"Properties")) return 10;
     if (label_starts(label, L"Show more")) return 11;
-    if (label_starts(label, L"Open in LightExplorer")) return 12;
+    if (label_starts(label, L"Open in LightExplorer") || label_starts(label, L"Show in LightExplorer"))
+        return 12;
     if (label_starts(label, L"Paste")) return 13;
     if (label_starts(label, L"AMD Software") || label_starts(label, L"Radeon")) return 14;
     if (label_starts(label, L"NVIDIA") || label.find(L"NVIDIA") != std::wstring::npos) return 24;
@@ -1537,7 +1551,7 @@ int flyout_icon_asset_id(const std::wstring& label, bool dark, int size_idx)
 
 int root_icon_asset_id(const std::wstring& label, bool dark, int size_idx)
 {
-    if (label_starts(label, L"Open in LightExplorer"))
+    if (label_starts(label, L"Open in LightExplorer") || label_starts(label, L"Show in LightExplorer"))
         return 2000 + size_idx;  // new/folder asset
     int slot = -1;
     if (label_is(label, L"View")) slot = VA_SMALL;
@@ -2710,10 +2724,15 @@ void curate_desktop_root(std::vector<DeskMenuItem>& raw, std::vector<DeskMenuIte
     }
     // Always synthetic: shell verb invocation for our own folder handler was unreliable
     // (some shell builds return success without launching); launch LightExplorer directly.
-    take_if([](const std::wstring& l) { return label_starts(l, L"Open in LightExplorer"); });
-    {
+    // In an Explorer/desktop menu the cross-entry is "Show in LightExplorer" only (the app's
+    // own menu shows "Show in Windows Explorer" instead), controlled by the user setting.
+    take_if([](const std::wstring& l) {
+        return label_starts(l, L"Open in LightExplorer") || label_starts(l, L"Show in LightExplorer") ||
+               label_starts(l, L"Show in Windows Explorer");
+    });
+    if (show_in_explorer_entry_enabled()) {
         DeskMenuItem it;
-        it.label = L"Open in LightExplorer";
+        it.label = L"Show in LightExplorer";
         it.id = kSyntheticOpenLE;
         out.push_back(std::move(it));
     }

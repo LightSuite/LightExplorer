@@ -102,6 +102,7 @@ enum class Command {
     MoreFolderVerb,
     MoreDefaultManager,
     MoreShowInTaskbar,
+    MoreShowInExplorerEntry,
     CmdExtractAll,
     CmdStatusDetails,
     CmdStatusLarge,
@@ -1272,6 +1273,7 @@ private:
     bool compact_view_ = false;
     bool item_check_boxes_ = false;
     bool context_menu_modern_ = false;  // Win11 modern context menu (vs classic shell style)
+    bool show_in_explorer_entry_ = true;  // mirrored in HKCU for the Explorer hook DLL
     bool preview_pane_ = false;
     bool details_pane_ = false;
     bool show_in_taskbar_ = true;

@@ -3916,6 +3916,10 @@ void Win32Platform::save_settings(const core::Settings& settings)
     if (ok) {
         settings_baseline_ = out;
         settings_baseline_valid_ = true;
+        // Mirror the context-menu entry toggle for the Explorer hook DLL (not in DEV).
+        if (!dev_)
+            reg_set_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"ShowInExplorerEntry",
+                          out.show_in_explorer_entry ? 1 : 0);
     }
     if (ok)
         DIAG_INFO("settings", "save", L"path=\"%ls\" dev=%d theme=%d tabs=%zu view=%d",

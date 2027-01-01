@@ -8659,6 +8659,55 @@ void flow_pin_drag(FlowReport& r)
     fake.explorer_pinned_folders.clear();
     fake.onedrive_folder_path.clear();
     a->shutdown();
+
+    // LightExplorer context menu offers only "Show in Windows Explorer" (never the opposite
+    // "Show in LightExplorer"); the Options toggle persists and hides/shows the entry.
+    {
+        AppFixture fx;
+        boot(fx);
+        ExplorerApp& ex = *fx.app;
+        ex.navigate(L"C:\\Users\\Alex\\Documents");
+        ex.relayout();
+        int ix = 0, iy = 0;
+        const int wi = find_arr_index(ex, L"Welcome.txt");
+        const bool have = wi >= 0 && item_center(ex, wi, ix, iy);
+        auto open_item_menu = [&]() {
+            ex.mouse_down(ix, iy, true, false, false, false);
+            ex.mouse_up(ix, iy, true);
+        };
+        open_item_menu();
+        const bool shown = have && ex.menus().size() == 1 &&
+                           menu_item_by_label(ex.menus()[0], L"Show in Windows Explorer") != nullptr &&
+                           menu_item_by_label(ex.menus()[0], L"Show in LightExplorer") == nullptr;
+        if (!ex.menus().empty())
+            ex.key_down(VK_ESCAPE, false, false, false);
+        const bool toggled_off =
+            menu_choose(ex, ex.layout().btn_more,
+                        { L"Options", L"Show in other Explorer (context menu)" }) &&
+            !fx.fake.settings.show_in_explorer_entry;
+        open_item_menu();
+        const bool hidden = toggled_off && ex.menus().size() == 1 &&
+                            menu_item_by_label(ex.menus()[0], L"Show in Windows Explorer") == nullptr &&
+                            menu_item_by_label(ex.menus()[0], L"Show in LightExplorer") == nullptr;
+        if (!ex.menus().empty())
+            ex.key_down(VK_ESCAPE, false, false, false);
+        const bool toggled_on =
+            menu_choose(ex, ex.layout().btn_more,
+                        { L"Options", L"Show in other Explorer (context menu)" }) &&
+            fx.fake.settings.show_in_explorer_entry;
+        open_item_menu();
+        const bool back = toggled_on && ex.menus().size() == 1 &&
+                          menu_item_by_label(ex.menus()[0], L"Show in Windows Explorer") != nullptr;
+        if (!ex.menus().empty())
+            ex.key_down(VK_ESCAPE, false, false, false);
+        core::Settings s;
+        s.show_in_explorer_entry = false;
+        const core::Settings round = core::settings_parse(core::settings_serialize(s));
+        const bool persisted = !round.show_in_explorer_entry;
+        ex.shutdown();
+        r.check("context_show_in_opposite_explorer_and_toggle",
+                shown && toggled_off && hidden && toggled_on && back && persisted);
+    }
 }
 
 void flow_quick_access(FlowReport& r)
