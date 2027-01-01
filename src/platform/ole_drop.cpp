@@ -51,6 +51,32 @@ bool read_hdrop(IDataObject* data, std::vector<std::wstring>& paths)
     return ok;
 }
 
+// Optimized move: the target already moved the files, so the source must not delete the
+// originals. Windows expects *effect = DROPEFFECT_NONE plus CFSTR_PERFORMEDDROPEFFECT=MOVE.
+void mark_optimized_move(IDataObject* data)
+{
+    if (!data)
+        return;
+    FORMATETC fmt{};
+    fmt.cfFormat = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"Performed DropEffect"));
+    if (!fmt.cfFormat)
+        return;
+    fmt.dwAspect = DVASPECT_CONTENT;
+    fmt.lindex = -1;
+    fmt.tymed = TYMED_HGLOBAL;
+    STGMEDIUM medium{};
+    medium.tymed = TYMED_HGLOBAL;
+    medium.hGlobal = GlobalAlloc(GHND, sizeof(DWORD));
+    if (!medium.hGlobal)
+        return;
+    if (void* p = GlobalLock(medium.hGlobal)) {
+        *static_cast<DWORD*>(p) = DROPEFFECT_MOVE;
+        GlobalUnlock(medium.hGlobal);
+    }
+    if (FAILED(data->SetData(&fmt, &medium, TRUE)))
+        ReleaseStgMedium(&medium);
+}
+
 class OleDropTarget final : public IDropTarget {
 public:
     OleDropTarget(HWND hwnd, platform::OleDropCallbacks callbacks)
@@ -128,8 +154,14 @@ public:
             if (chosen != DROPEFFECT_NONE && callbacks_.drop) {
                 POINT client{ pt.x, pt.y };
                 ScreenToClient(hwnd_, &client);
-                if (callbacks_.drop(paths_, client, chosen))
-                    *effect = chosen;
+                if (callbacks_.drop(paths_, client, chosen)) {
+                    if (chosen == DROPEFFECT_MOVE) {
+                        mark_optimized_move(data);
+                        *effect = DROPEFFECT_NONE;
+                    } else {
+                        *effect = chosen;
+                    }
+                }
             }
         }
         paths_.clear();

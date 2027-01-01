@@ -4267,8 +4267,8 @@ bool ExplorerApp::start_file_drag(int x, int y)
     hover_ = hit_test(x, y);
     // Dragging a Recycle Bin item out restores/moves it out of the bin on drop; reload the bin
     // view so the item disappears immediately like Explorer instead of staying listed stale.
-    if (from_recycle && effect != 0 && !tabs_.empty() &&
-        core::is_recycle_bin_path(tab().path)) {
+    // Reload even when effect == 0: an optimized move reports DROPEFFECT_NONE to the source.
+    if (from_recycle && !tabs_.empty() && core::is_recycle_bin_path(tab().path)) {
         const int old_scroll = tab().scroll_y;
         load_tab(active_);
         if (!tabs_.empty()) {

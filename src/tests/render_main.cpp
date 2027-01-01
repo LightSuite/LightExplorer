@@ -9292,6 +9292,30 @@ void flow_recycle_bin(FlowReport& r)
                 row_ok && row_eff == 2u && row_drop && !dir_has(docs, L"Notes.txt") &&
                     single_recycled && multi_recycled && has_op(fake, L"delete_recycle:"));
     }
+
+    // Optimized move drag-out from the Recycle Bin returns DROPEFFECT_NONE yet still reloads
+    // the bin view so the moved item disappears immediately.
+    {
+        app.navigate(core::kRecycleBinPath);
+        app.relayout();
+        const size_t before = app.tab().entries.size();
+        size_t remaining = before;
+        if (!fake.recycle_items.empty()) {
+            fake.recycle_items.pop_back();
+            remaining = fake.recycle_items.size();
+        }
+        fake.drag_out_result = 0;
+        int wx = 0, wy = 0;
+        const bool started = before > 0 && before - 1 == remaining && item_center(app, 0, wx, wy);
+        if (started) {
+            app.mouse_down(wx, wy, false, false, false, false);
+            app.mouse_move(-12, wy);
+        }
+        const bool reloaded = started && app.tab().entries.size() == remaining;
+        app.mouse_up(wx, wy);
+        fake.drag_out_result = 1;
+        r.check("recycle_drag_out_effect0_reloads_bin", reloaded);
+    }
     app.shutdown();
 }
 
