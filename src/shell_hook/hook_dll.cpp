@@ -32,6 +32,7 @@
 
 #include "../core/explorer_context.h"
 #include "../core/menu_timing.h"
+#include "../core/setup_trace.h"
 
 namespace {
 
@@ -3549,6 +3550,8 @@ void install_desktop_hook()
             return;
         }
         hlog(L"desktop DefView hook installed hwnd=%p", static_cast<void*>(defview));
+        setup_trace(L"hookdll", L"desktop DefView hook installed pid=%lu hwnd=%p",
+                    GetCurrentProcessId(), static_cast<void*>(defview));
         // Tell the hook host the desktop is ready so it can pre-warm the cached shell menu
         // immediately (keeps the first right-click fast after explorer restart/logon).
         if (HWND host = FindWindowW(L"LightExplorerHookHostWnd", nullptr))
@@ -3577,52 +3580,47 @@ void install_desktop_hook()
     }, reinterpret_cast<LPARAM>(&ctx));
 }
 
+// Legacy comdlg32 IAT patching required global injection into every GUI process, which broke
+// Start/Search hosts and stalled unrelated apps. The host now injects this DLL only into
+// explorer.exe threads; modern file dialogs are handled by the registered IFileDialog COM
+// hook (LightExplorerFileHook). Keep the code compiled but permanently disabled.
+constexpr bool kLegacyComdlgIatHooks = false;
+
 void init_process_hooks()
 {
-    static LONG once = 0;
     static DWORD last_check = 0;
-    static bool checked_once = false;
-    static bool exe_checked = false;
-    static bool is_explorer = false;
-    // This runs from the global WH_GETMESSAGE hook for every GUI message in every process.
-    // After initialization, re-check only periodically instead of opening the registry and
-    // querying the process path on every message (was a constant CPU/IO tax on the shell).
+    // Runs from the targeted WH_GETMESSAGE hook inside explorer.exe threads. Throttle the
+    // registry check and DefView discovery instead of querying on every message.
     const DWORD now = GetTickCount();
-    if (checked_once && now - last_check < 1000)
+    if (last_check != 0 && now - last_check < 250)
         return;
-    checked_once = true;
     last_check = now;
+    const std::wstring& exe = exe_base_name();
+    if (_wcsicmp(exe.c_str(), L"explorer.exe") != 0)
+        return;
     const bool comdlg_on = hooks_enabled();
     const bool desktop_on = desktop_menu_enabled();
-    if (!comdlg_on && !desktop_on) {
-        InterlockedExchange(&once, 0);
-        return;
-    }
-    if (!comdlg_on) {
-        InterlockedExchange(&once, 0);
-    } else if (InterlockedCompareExchange(&once, 1, 0) == 0) {
-        // comdlg32 legacy IAT hooks (file-dialog interception stays gated by HooksEnabled /
-        // default manager, not by the lightweight desktop context-menu hook).
-        HMODULE comdlg = LoadLibraryW(L"comdlg32.dll");
-        if (comdlg) {
-            g_openW = reinterpret_cast<GetOpenFileNameWFn>(GetProcAddress(comdlg, "GetOpenFileNameW"));
-            g_openA = reinterpret_cast<GetOpenFileNameAFn>(GetProcAddress(comdlg, "GetOpenFileNameA"));
-            g_saveW = reinterpret_cast<GetSaveFileNameWFn>(GetProcAddress(comdlg, "GetSaveFileNameW"));
-            g_saveA = reinterpret_cast<GetSaveFileNameAFn>(GetProcAddress(comdlg, "GetSaveFileNameA"));
-            HMODULE mods[1024]{};
-            DWORD needed = 0;
-            if (EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &needed)) {
-                const DWORD count = std::min<DWORD>(needed / sizeof(HMODULE), 1024);
-                for (DWORD i = 0; i < count; ++i)
-                    patch_iat_for_module(mods[i]);
+    if (kLegacyComdlgIatHooks && comdlg_on) {
+        // Disabled compatibility branch (see kLegacyComdlgIatHooks).
+        static LONG once = 0;
+        if (InterlockedCompareExchange(&once, 1, 0) == 0) {
+            HMODULE comdlg = LoadLibraryW(L"comdlg32.dll");
+            if (comdlg) {
+                g_openW = reinterpret_cast<GetOpenFileNameWFn>(GetProcAddress(comdlg, "GetOpenFileNameW"));
+                g_openA = reinterpret_cast<GetOpenFileNameAFn>(GetProcAddress(comdlg, "GetOpenFileNameA"));
+                g_saveW = reinterpret_cast<GetSaveFileNameWFn>(GetProcAddress(comdlg, "GetSaveFileNameW"));
+                g_saveA = reinterpret_cast<GetSaveFileNameAFn>(GetProcAddress(comdlg, "GetSaveFileNameA"));
+                HMODULE mods[1024]{};
+                DWORD needed = 0;
+                if (EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &needed)) {
+                    const DWORD count = std::min<DWORD>(needed / sizeof(HMODULE), 1024);
+                    for (DWORD i = 0; i < count; ++i)
+                        patch_iat_for_module(mods[i]);
+                }
             }
         }
     }
-    if (!exe_checked) {
-        is_explorer = _wcsicmp(exe_base_name().c_str(), L"explorer.exe") == 0;
-        exe_checked = true;
-    }
-    if (is_explorer && desktop_on) {
+    if (desktop_on) {
         // The shell may still be starting up when the hook is first injected: retry the
         // DefView subclass until the desktop/Explorer windows exist (or were recreated).
         install_desktop_hook();

@@ -464,6 +464,10 @@ void test_names_selection_settings()
           "settings.flags");
     check(!parsed.show_nav_pane && parsed.compact_view && parsed.item_check_boxes &&
               parsed.context_menu_modern, "settings.show_menu_flags");
+    check(core::Settings{}.context_menu_modern &&
+              core::settings_parse(L"").context_menu_modern &&
+              !core::settings_parse(L"context_menu_modern=0\n").context_menu_modern,
+          "settings.context_menu_modern_default");
     check(parsed.nav_pane_width == 260 && parsed.pane_width == 340 && parsed.theme_mode == 2, "settings.metrics");
     check(parsed.nav_font_size == 13 && core::Settings{}.nav_font_size == 13 &&
               core::settings_parse(L"nav_font_size=99\n").nav_font_size == 14 &&

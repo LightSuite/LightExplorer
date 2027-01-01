@@ -1,8 +1,7 @@
-// Hidden helper process that keeps the global WH_GETMESSAGE hook installed for the current
-// desktop session and owns the LightExplorer desktop context menu (the injected DLL in
-// explorer.exe asks this process to show it because desktop IShellWindows lookup only works
-// from outside explorer.exe). Started at logon via HKCU Run by --explorer-on; removed by
-// --explorer-off.
+// Hidden helper process that owns the LightExplorer Explorer-desktop context menu. The
+// desktop/My PC modern menu hook is injected ONLY into explorer.exe threads (thread-specific
+// WH_GETMESSAGE), never all desktop processes: global WH_GETMESSAGE injection taxed every GUI
+// app and broke Start/Search hosts. Started at logon via HKCU Run; removed by --explorer-off.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -11,12 +10,17 @@
 #endif
 #include <windows.h>
 #include <windowsx.h>
+#include <tlhelp32.h>
 #include <string>
+#include <vector>
+
+#include "../core/setup_trace.h"
 
 namespace {
 using ShowMenuFn = int(WINAPI*)(HWND, int, int);
 using ShowMenuExFn = int(WINAPI*)(HWND, HWND, int, int, int);
 using WarmMenuFn = int(WINAPI*)(int);
+using HookProcFn = LRESULT(CALLBACK*)(int, WPARAM, LPARAM);
 ShowMenuFn g_show_menu = nullptr;
 ShowMenuExFn g_show_menu_ex = nullptr;
 int g_pending_origin = 0;
@@ -32,10 +36,187 @@ HWND g_host_wnd = nullptr;
 constexpr UINT kMsgShow = WM_APP + 0x51;
 constexpr UINT kMsgRun = WM_APP + 0x52;
 constexpr UINT kMsgWarm = WM_APP + 0x53;
+constexpr UINT kMsgQuit = WM_APP + 0x54;
 constexpr UINT_PTR kTimerRestore = 42;
 constexpr UINT_PTR kTimerWarm = 43;
 constexpr UINT_PTR kTimerForeground = 44;
+constexpr UINT_PTR kTimerRescan = 45;
 DWORD g_last_le_foreground_tick = 0;
+HookProcFn g_hook_proc = nullptr;
+HMODULE g_hook_dll = nullptr;
+DWORD g_hook_session = 0;
+bool g_have_session = false;
+bool g_quit_requested = false;
+struct ThreadHook {
+    DWORD tid = 0;
+    DWORD pid = 0;
+    HHOOK hook = nullptr;
+};
+std::vector<ThreadHook> g_thread_hooks;
+
+std::vector<DWORD> explorer_pids()
+{
+    std::vector<DWORD> pids;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return pids;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"explorer.exe") != 0)
+                continue;
+            DWORD sess = 0;
+            if (g_have_session && ProcessIdToSessionId(pe.th32ProcessID, &sess) &&
+                sess != g_hook_session)
+                continue;
+            pids.push_back(pe.th32ProcessID);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pids;
+}
+
+void unhook_thread(ThreadHook& th)
+{
+    if (th.hook) {
+        UnhookWindowsHookEx(th.hook);
+        th.hook = nullptr;
+    }
+}
+
+void unhook_all_thread_hooks()
+{
+    for (auto& th : g_thread_hooks)
+        unhook_thread(th);
+    g_thread_hooks.clear();
+}
+
+// Attach thread-scoped WH_GETMESSAGE hooks to the UI threads that own Explorer top-level
+// windows (and their child window threads). This is enough to receive messages in the
+// Explorer UI/desktop/taskbar threads and install the DefView subclasses, while avoiding
+// dozens of Explorer worker threads and never injecting into other processes.
+void sync_explorer_hooks(bool verbose)
+{
+    if (!g_hook_proc || !g_hook_dll)
+        return;
+    const std::vector<DWORD> pids = explorer_pids();
+    auto is_explorer_pid = [&](DWORD pid) {
+        for (DWORD p : pids)
+            if (p == pid)
+                return true;
+        return false;
+    };
+    struct Collector {
+        const std::vector<DWORD>* pids = nullptr;
+        std::vector<THREADENTRY32>* threads = nullptr;
+        void add(HWND h)
+        {
+            DWORD pid = 0;
+            const DWORD tid = GetWindowThreadProcessId(h, &pid);
+            if (!pid || !tid)
+                return;
+            bool allowed = false;
+            for (DWORD p : *pids)
+                if (p == pid) {
+                    allowed = true;
+                    break;
+                }
+            if (!allowed)
+                return;
+            for (const auto& te : *threads)
+                if (te.th32ThreadID == tid)
+                    return;
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            te.th32ThreadID = tid;
+            te.th32OwnerProcessID = pid;
+            threads->push_back(te);
+        }
+    };
+    std::vector<THREADENTRY32> live_threads;
+    Collector collector{ &pids, &live_threads };
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<Collector*>(lp);
+        c->add(h);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&collector));
+    // Child windows normally share their top-level thread, but include any cross-thread child
+    // (desktop DefView) explicitly so its message pump is covered too.
+    std::vector<HWND> tops;
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        auto* v = reinterpret_cast<std::vector<HWND>*>(lp);
+        v->push_back(h);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&tops));
+    for (HWND top : tops) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(top, &pid);
+        if (!is_explorer_pid(pid))
+            continue;
+        EnumChildWindows(top, [](HWND child, LPARAM lp) -> BOOL {
+            reinterpret_cast<Collector*>(lp)->add(child);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&collector));
+    }
+    auto thread_live = [&](DWORD tid, DWORD pid) {
+        for (const auto& te : live_threads)
+            if (te.th32ThreadID == tid && te.th32OwnerProcessID == pid)
+                return true;
+        return false;
+    };
+    int removed = 0;
+    for (size_t i = 0; i < g_thread_hooks.size();) {
+        if (!thread_live(g_thread_hooks[i].tid, g_thread_hooks[i].pid)) {
+            ++removed;
+            unhook_thread(g_thread_hooks[i]);
+            g_thread_hooks.erase(g_thread_hooks.begin() + static_cast<long long>(i));
+        } else {
+            ++i;
+        }
+    }
+    int attached = 0;
+    int failed = 0;
+    for (const auto& te : live_threads) {
+        bool known = false;
+        for (const auto& th : g_thread_hooks) {
+            if (th.tid == te.th32ThreadID) {
+                known = true;
+                break;
+            }
+        }
+        if (known)
+            continue;
+        ThreadHook th;
+        th.tid = te.th32ThreadID;
+        th.pid = te.th32OwnerProcessID;
+        th.hook = SetWindowsHookExW(WH_GETMESSAGE, g_hook_proc, g_hook_dll, te.th32ThreadID);
+        if (th.hook) {
+            ++attached;
+            setup_trace(L"hookhost", L"attach tid=%lu pid=%lu", th.tid, th.pid);
+        } else {
+            ++failed;
+        }
+        g_thread_hooks.push_back(th);
+    }
+    static bool logged_no_explorer = false;
+    static size_t last_hooks = static_cast<size_t>(-1);
+    if (pids.empty()) {
+        if (!logged_no_explorer) {
+            logged_no_explorer = true;
+            setup_trace(L"hookhost", L"sync: no explorer yet");
+        }
+        return;
+    }
+    logged_no_explorer = false;
+    if (verbose || attached || removed || failed || g_thread_hooks.size() != last_hooks) {
+        last_hooks = g_thread_hooks.size();
+        setup_trace(L"hookhost",
+                    L"sync explorers=%zu ui_threads=%zu hooks=%zu attached=%d removed=%d failed=%d",
+                    pids.size(), live_threads.size(), g_thread_hooks.size(), attached, removed,
+                    failed);
+    }
+}
 
 bool is_light_explorer_hwnd(HWND hwnd)
 {
@@ -130,6 +311,21 @@ void restore_desktop_menu_after_fallback()
 
 LRESULT CALLBACK host_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == kMsgQuit) {
+        g_quit_requested = true;
+        setup_trace(L"hookhost", L"quit requested");
+        unhook_all_thread_hooks();
+        KillTimer(h, kTimerForeground);
+        KillTimer(h, kTimerWarm);
+        KillTimer(h, kTimerRescan);
+        KillTimer(h, kTimerRestore);
+        PostQuitMessage(0);
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == kTimerRescan) {
+        sync_explorer_hooks(false);
+        return 0;
+    }
     if (msg == kMsgShow) {
         track_light_explorer_foreground();
         g_pending_x = GET_X_LPARAM(lp);
@@ -167,6 +363,10 @@ LRESULT CALLBACK host_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         KillTimer(h, kTimerWarm);
         if (g_warm_menu && g_warm_menu(1) == 0)
             SetTimer(h, kTimerWarm, 1000, nullptr);  // shell not ready yet: retry
+        return 0;
+    }
+    if (msg == WM_CLOSE) {
+        PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -209,10 +409,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
         }
     }
     HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\LightExplorerHookHost");
-    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (mutex) CloseHandle(mutex);
-        return 0;
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        // An active host owns its hidden window. If only a stale/terminating process left the
+        // named mutex behind, continue without it instead of blocking future hosts.
+        if (FindWindowW(L"LightExplorerHookHostWnd", nullptr)) {
+            CloseHandle(mutex);
+            return 0;
+        }
+        setup_trace(L"hookhost", L"stale host mutex without window; continuing");
+        CloseHandle(mutex);
+        mutex = nullptr;
     }
+    if (!mutex)
+        setup_trace(L"hookhost", L"mutex create failed err=%lu; continuing without singleton",
+                    GetLastError());
     wchar_t self[MAX_PATH * 2]{};
     GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
     std::wstring path(self);
@@ -246,9 +456,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     track_light_explorer_foreground();
     SetTimer(host_wnd, kTimerForeground, 30, nullptr);
 
-    HHOOK hook = SetWindowsHookExW(WH_GETMESSAGE, proc, dll, 0);
-    if (!hook)
+    if (!proc) {
+        setup_trace(L"hookhost", L"hook init failed proc=%p dll=%p", reinterpret_cast<void*>(proc),
+                    reinterpret_cast<void*>(dll));
         return 1;
+    }
+    g_hook_proc = proc;
+    g_hook_dll = dll;
+    g_hook_session = 0;
+    g_have_session = ProcessIdToSessionId(GetCurrentProcessId(), &g_hook_session) != 0;
+    setup_trace(L"hookhost", L"start pid=%lu dll=%ls", GetCurrentProcessId(), dll_path.c_str());
+    // Targeted per-Explorer-thread injection (WH_GETMESSAGE) + periodic rescan for new
+    // Explorer windows/threads. No hooks are installed in any other application process.
+    sync_explorer_hooks(true);
+    SetTimer(host_wnd, kTimerRescan, 500, nullptr);
     // Pre-warm the cached desktop context menu so the first right-click is already fast.
     if (g_warm_menu && g_warm_menu(0) == 0)
         SetTimer(host_wnd, kTimerWarm, 1000, nullptr);
@@ -282,7 +503,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
             }
         }
     }
-    UnhookWindowsHookEx(hook);
-    DestroyWindow(host_wnd);
+    unhook_all_thread_hooks();
+    if (IsWindow(host_wnd))
+        DestroyWindow(host_wnd);
+    setup_trace(L"hookhost", L"exit pid=%lu quit=%d", GetCurrentProcessId(),
+                g_quit_requested ? 1 : 0);
+    // All hooks are already removed and the window destroyed. Terminate directly instead of
+    // returning through CRT/DLL detach: the prewarmed GDI+/COM state could otherwise leave a
+    // single zombie thread after a graceful quit, making the next stop wait for timeout.
+    TerminateProcess(GetCurrentProcess(), 0);
     return 0;
 }

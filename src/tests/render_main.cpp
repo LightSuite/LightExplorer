@@ -166,6 +166,10 @@ void boot(AppFixture& f, int w = 1200, int h = 760, int dpi = 96, int theme_mode
     s.group_field = 0;
     s.preview_pane = false;
     s.details_pane = false;
+    // Legacy interaction flows exercise the classic menu surface; modern is toggled on
+    // explicitly where covered. The fresh-install default (modern Win11) is asserted in
+    // test_main.
+    s.context_menu_modern = false;
     f.fake.set_settings(s);
     f.app = std::make_unique<ExplorerApp>(f.fake, &f.fake_icons);
     f.app->set_dpi(dpi);

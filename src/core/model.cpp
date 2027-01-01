@@ -1774,7 +1774,7 @@ Settings settings_parse(const std::wstring& text)
         else if (key == L"show_nav_pane") s.show_nav_pane = to_int(value, 1) != 0;
         else if (key == L"compact_view") s.compact_view = to_int(value, 0) != 0;
         else if (key == L"item_check_boxes") s.item_check_boxes = to_int(value, 0) != 0;
-        else if (key == L"context_menu_modern") s.context_menu_modern = to_int(value, 0) != 0;
+        else if (key == L"context_menu_modern") s.context_menu_modern = to_int(value, 1) != 0;
         else if (key == L"show_in_explorer_entry") s.show_in_explorer_entry = to_int(value, 1) != 0;
         else if (key == L"details_pane") s.details_pane = to_int(value, 0) != 0;
         else if (key == L"preview_pane") s.preview_pane = to_int(value, 0) != 0;

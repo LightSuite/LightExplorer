@@ -39,6 +39,9 @@
 #include "app_version.h"
 #include "core/diag_log.h"
 #include "core/explorer_context.h"
+#include "core/setup_trace.h"
+#include "hook_host_control.h"
+#include "shell_restart.h"
 #include "disk_scan.h"
 #include "lightlink.h"
 #include "preview_decode.h"
@@ -681,20 +684,16 @@ bool path_exists_any(const std::wstring& path)
     return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-// Restart explorer.exe in the current session so a freshly written hook DLL is loaded cleanly
-// (old subclass WndProcs pin the previous DLL). Only our session's explorer is touched; batch-
-// terminate the shell, wait for it to exit, start it once if Windows does not auto-restart,
-// and wait for the desktop/taskbar to be ready. Callers only invoke this when hook binaries
-// are newer than the running shell; registry-only toggles never restart Explorer.
-bool restart_explorer_shell()
+// List names of LightExplorerHook*.dll modules currently loaded in this session's Explorer
+// processes. Used to decide whether a shell restart is really needed for new hook binaries.
+std::vector<std::wstring> loaded_explorer_hook_modules()
 {
+    std::vector<std::wstring> names;
     DWORD my_session = 0;
     const bool have_session = ProcessIdToSessionId(GetCurrentProcessId(), &my_session) != 0;
-    auto explorer_pids = [&]() {
-        std::vector<DWORD> pids;
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snap == INVALID_HANDLE_VALUE)
-            return pids;
+    std::vector<DWORD> pids;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
         PROCESSENTRY32W pe{};
         pe.dwSize = sizeof(pe);
         if (Process32FirstW(snap, &pe)) {
@@ -709,72 +708,32 @@ bool restart_explorer_shell()
             } while (Process32NextW(snap, &pe));
         }
         CloseHandle(snap);
-        return pids;
-    };
-    const std::vector<DWORD> old_pids = explorer_pids();
-    std::vector<HANDLE> handles;
-    for (DWORD pid : old_pids) {
-        HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
-        if (!p)
+    }
+    for (DWORD pid : pids) {
+        HANDLE mods = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        if (mods == INVALID_HANDLE_VALUE)
             continue;
-        TerminateProcess(p, 1);
-        handles.push_back(p);
-    }
-    for (HANDLE h : handles) {
-        WaitForSingleObject(h, 1500);
-        CloseHandle(h);
-    }
-    // Wait briefly until the old shell processes are gone (Windows may auto-restart it).
-    bool old_gone = false;
-    for (int i = 0; i < 60; ++i) {
-        bool any_old = false;
-        const auto now = explorer_pids();
-        for (DWORD pid : old_pids) {
-            if (std::find(now.begin(), now.end(), pid) != now.end()) {
-                any_old = true;
-                break;
-            }
-        }
-        if (!any_old) {
-            old_gone = true;
-            break;
-        }
-        if (i > 20) {
-            for (DWORD pid : now) {
-                if (std::find(old_pids.begin(), old_pids.end(), pid) == old_pids.end())
-                    continue;
-                HANDLE p = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-                if (p) {
-                    TerminateProcess(p, 1);
-                    CloseHandle(p);
+        MODULEENTRY32W me{};
+        me.dwSize = sizeof(me);
+        if (Module32FirstW(mods, &me)) {
+            do {
+                if (_wcsnicmp(me.szModule, L"LightExplorerHook", 17) == 0 &&
+                    _wcsnicmp(me.szModule, L"LightExplorerFileHook", 22) != 0) {
+                    names.emplace_back(me.szModule);
                 }
-            }
+            } while (Module32NextW(mods, &me));
         }
-        Sleep(25);
+        CloseHandle(mods);
     }
-    if (old_gone && explorer_pids().empty()) {
-        wchar_t windir[MAX_PATH]{};
-        const UINT n = GetWindowsDirectoryW(windir, MAX_PATH);
-        const std::wstring exe =
-            (n > 0 && n < MAX_PATH) ? (std::wstring(windir, n) + L"\\explorer.exe") : L"explorer.exe";
-        std::wstring cmd = L"\"" + exe + L"\"";
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_SHOWNORMAL;
-        PROCESS_INFORMATION pi{};
-        if (CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-        }
-    }
-    // Wait for the shell surface to come back (bounded); avoids racing the first menu/clicks.
-    for (int i = 0; i < 120; ++i) {
-        if (FindWindowW(L"Shell_TrayWnd", nullptr) || FindWindowW(L"Progman", nullptr))
-            return true;
-        Sleep(25);
-    }
-    return !explorer_pids().empty();
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    return names;
+}
+
+std::wstring file_name_part(const std::wstring& path)
+{
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
 }
 
 // Hook binaries are copied under content-hashed names so updates never overwrite files that
@@ -3442,6 +3401,8 @@ bool Win32Platform::shell_default_manager() const
 core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool default_manager)
 {
     core::OpResult r;
+    setup_trace(L"integration", L"set_shell_integration begin folder_verb=%d default=%d",
+                folder_verb ? 1 : 0, default_manager ? 1 : 0);
     if (dev_) {
         r.error = L"Blocked in DEV sandbox.";
         return r;
@@ -3564,50 +3525,6 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
             RegDeleteTreeW(HKEY_CURRENT_USER, kAppPathsExplorerKey);
         RegDeleteTreeW(HKEY_CURRENT_USER, kIntegrationBackupKey);
         return good;
-    };
-    auto hook_host_pids = [&]() {
-        std::vector<DWORD> pids;
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snap == INVALID_HANDLE_VALUE)
-            return pids;
-        PROCESSENTRY32W pe{};
-        pe.dwSize = sizeof(pe);
-        if (Process32FirstW(snap, &pe)) {
-            do {
-                if (_wcsnicmp(pe.szExeFile, L"LightExplorerHookHost", 21) == 0 &&
-                    _wcsicmp(pe.szExeFile + (wcslen(pe.szExeFile) >= 4 ? wcslen(pe.szExeFile) - 4 : 0),
-                             L".exe") == 0)
-                    pids.push_back(pe.th32ProcessID);
-            } while (Process32NextW(snap, &pe));
-        }
-        CloseHandle(snap);
-        return pids;
-    };
-    auto stop_hook_host = [&]() {
-        for (DWORD pid : hook_host_pids()) {
-            HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
-            if (!p)
-                continue;
-            TerminateProcess(p, 0);
-            WaitForSingleObject(p, 2000);
-            CloseHandle(p);
-        }
-    };
-    auto start_hook_host = [&](const std::wstring& host_path, const std::wstring& cmd) {
-        if (!hook_host_pids().empty())
-            return true;
-        if (GetFileAttributesW(host_path.c_str()) == INVALID_FILE_ATTRIBUTES)
-            return false;
-        std::wstring mutable_cmd = cmd;
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(host_path.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE,
-                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-            return false;
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return true;
     };
     auto remove_ours_verb = [&](const wchar_t* verb_key) {
         const std::wstring path(verb_key);
@@ -3748,59 +3665,29 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
     // (otherwise hook_dll falls back to HooksEnabled and still draws the desktop menu).
     ok = ok && reg_set_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"DesktopMenuEnabled",
                              folder_verb ? 1 : 0);
-    // A running Explorer only needs a restart when hook binaries changed since it started.
+    // A running Explorer only needs a restart when it already has an older hook DLL loaded
+    // (content-hashed filename differs from the newest hook DLL). A fresh install after a
+    // clean uninstall injects the new DLL through the targeted hook host without touching
+    // the shell. Registry-only toggles never restart Explorer.
     bool hook_restart_needed = false;
     if (hook_needed && !exe_dir.empty()) {
-        auto file_mtime = [](const std::wstring& path) -> ULONGLONG {
-            WIN32_FILE_ATTRIBUTE_DATA fad{};
-            if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
-                return 0;
-            return (static_cast<ULONGLONG>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
-                   fad.ftLastWriteTime.dwLowDateTime;
-        };
-        ULONGLONG newest_hook = 0;
-        const std::wstring hook_host_path =
-            newest_hook_file(exe_dir, L"LightExplorerHookHost*.exe", L"LightExplorerHookHost.exe");
         const std::wstring hook_dll_path =
             newest_hook_file(exe_dir, L"LightExplorerHook*.dll", L"LightExplorerHook.dll");
-        newest_hook = std::max(newest_hook, file_mtime(hook_host_path));
-        newest_hook = std::max(newest_hook, file_mtime(hook_dll_path));
-        if (newest_hook > 0) {
-            DWORD my_session = 0;
-            const bool have_session =
-                ProcessIdToSessionId(GetCurrentProcessId(), &my_session) != 0;
-            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if (snap != INVALID_HANDLE_VALUE) {
-                PROCESSENTRY32W pe{};
-                pe.dwSize = sizeof(pe);
-                if (Process32FirstW(snap, &pe)) {
-                    do {
-                        if (_wcsicmp(pe.szExeFile, L"explorer.exe") != 0)
-                            continue;
-                        DWORD sess = 0;
-                        if (have_session && ProcessIdToSessionId(pe.th32ProcessID, &sess) &&
-                            sess != my_session)
-                            continue;
-                        HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-                                                  pe.th32ProcessID);
-                        if (!proc)
-                            continue;
-                        FILETIME creation{}, exit_f{}, kernel{}, user{};
-                        if (GetProcessTimes(proc, &creation, &exit_f, &kernel, &user)) {
-                            const ULONGLONG created =
-                                (static_cast<ULONGLONG>(creation.dwHighDateTime) << 32) |
-                                creation.dwLowDateTime;
-                            if (created + 20000000ULL < newest_hook)
-                                hook_restart_needed = true;
-                        }
-                        CloseHandle(proc);
-                    } while (Process32NextW(snap, &pe) && !hook_restart_needed);
-                }
-                CloseHandle(snap);
-            }
+        const std::wstring newest_name = file_name_part(hook_dll_path);
+        const std::vector<std::wstring> loaded = loaded_explorer_hook_modules();
+        std::wstring loaded_text;
+        for (size_t i = 0; i < loaded.size(); ++i) {
+            if (i)
+                loaded_text += L",";
+            loaded_text += loaded[i];
+            if (_wcsicmp(loaded[i].c_str(), newest_name.c_str()) != 0)
+                hook_restart_needed = true;
         }
+        setup_trace(L"integration", L"hook check newest=%ls loaded=[%ls] restart_needed=%d",
+                    newest_name.c_str(), loaded_text.c_str(), hook_restart_needed ? 1 : 0);
     }
     if (hook_needed && !exe_dir.empty()) {
+        pending_host_exe.clear();
         const std::wstring host_exe =
             newest_hook_file(exe_dir, L"LightExplorerHookHost*.exe", L"LightExplorerHookHost.exe");
         const std::wstring host_cmd = L"\"" + host_exe + L"\"";
@@ -3808,7 +3695,7 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
             ok = ok && reg_set_string(HKEY_CURRENT_USER,
                                       L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                                       L"LightExplorerHookHost", host_cmd.c_str());
-            stop_hook_host();
+            hook_host_ctl::stop_hook_host_graceful(L"integration");
             // Started after explorer restarts below so the warmed shell cache points at
             // the fresh explorer instance and the first right-click is immediately fast.
             pending_host_exe = host_exe;
@@ -3817,7 +3704,7 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
     } else {
         delete_value(L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"LightExplorerHookHost");
         if (!default_manager)
-            stop_hook_host();
+            hook_host_ctl::stop_hook_host_graceful(L"integration");
     }
     if (default_manager)
         ok = ok && reg_set_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"HooksEnabled", 1);
@@ -3846,10 +3733,21 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         }
     }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-    if (!pending_host_exe.empty())
-        start_hook_host(pending_host_exe, pending_host_cmd);
-    if (hook_restart_needed)
-        restart_explorer_shell();
+    // Restart the shell while no hook host is running, wait for the fresh shell to own the
+    // taskbar/desktop, and only then start the host. Starting the host before/during the
+    // restart injected hooks into a dying shell and left taskbar/search surfaces unbound.
+    if (hook_restart_needed) {
+        setup_trace(L"integration", L"restarting Explorer before starting hook host");
+        const bool restarted = shell_restart::restart_explorer_shell_traced(L"integration");
+        setup_trace(L"integration", L"Explorer restart result=%d", restarted ? 1 : 0);
+    }
+    if (!pending_host_exe.empty()) {
+        const bool host_ok = hook_host_ctl::start_hook_host_traced(pending_host_exe, pending_host_cmd);
+        setup_trace(L"integration", L"hook host start ok=%d path=%ls", host_ok ? 1 : 0,
+                    pending_host_exe.c_str());
+    }
+    setup_trace(L"integration", L"set_shell_integration done ok=%d folder_verb=%d default=%d",
+                ok ? 1 : 0, folder_verb ? 1 : 0, default_manager ? 1 : 0);
     r.ok = true;
     return r;
 }
