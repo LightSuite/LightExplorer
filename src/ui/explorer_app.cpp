@@ -4229,6 +4229,10 @@ uint32_t ExplorerApp::drop_effect_at(int x, int y, uint32_t allowed_effects, boo
     constexpr uint32_t kLink = 4;
     if (tabs_.empty() || allowed_effects == 0)
         return 0;
+    // Never accept a drop behind an open menu/overlay/dialog (Windows returns DROPEFFECT_NONE).
+    if (!menus_.empty() || settings_active_ || columns_dialog_active_ || folder_options_active_ ||
+        picker_mode_ != 0 || picker_overwrite_active_ || picker_help_active_)
+        return 0;
     if (drop_target_is_recycle_at(x, y))
         return (allowed_effects & kMove) ? kMove : 0;
     std::wstring dest;

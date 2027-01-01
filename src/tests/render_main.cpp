@@ -8782,7 +8782,25 @@ void flow_pin_drag(FlowReport& r)
         const uint32_t unc_cross = ex.drop_effect_at(
             (uvp.left + uvp.right) / 2, (uvp.top + uvp.bottom) / 2, 3u, false, false,
             { L"\\\\srv\\share\\Other\\a.txt" });
+        // No drop effect while a menu/overlay is open.
+        ex.navigate(L"C:\\Users\\Alex");
+        ex.relayout();
+        int px = 0, py = 0;
+        const int pi = find_arr_index(ex, L"Projects");
+        const bool pcenter = pi >= 0 && item_center(ex, pi, px, py);
+        const uint32_t eff_open_ok =
+            pcenter ? ex.drop_effect_at(px, py, 3u, false, false, { L"C:\\Users\\Alex\\Documents\\Budget.xlsx" }) : 0;
+        click_rect(ex, ex.layout().btn_more);
+        const bool overlay_open = !ex.menus().empty();
+        const uint32_t eff_overlay =
+            pcenter ? ex.drop_effect_at(px, py, 3u, false, false, { L"C:\\Users\\Alex\\Documents\\Budget.xlsx" }) : 0;
+        if (!ex.menus().empty())
+            ex.key_down(VK_ESCAPE, false, false, false);
+        const uint32_t eff_closed =
+            pcenter ? ex.drop_effect_at(px, py, 3u, false, false, { L"C:\\Users\\Alex\\Documents\\Budget.xlsx" }) : 0;
         ex.shutdown();
+        r.check("no_drop_effect_with_overlay_open",
+                pcenter && overlay_open && eff_open_ok == 2u && eff_overlay == 0u && eff_closed == 2u);
         r.check("context_show_in_opposite_explorer_and_toggle",
                 shown && toggled_off && hidden && toggled_on && back && persisted);
         r.check("shift_context_menu_forces_classic",
