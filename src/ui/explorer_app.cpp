@@ -608,6 +608,14 @@ void ExplorerApp::cancel_item_drag()
 {
     if (!item_drag_pending_ && !item_drag_active_)
         return;
+    // Restore the pre-gesture selection captured when the drag was armed.
+    if (!tabs_.empty() && !item_drag_base_selection_.empty()) {
+        TabState& t = tab();
+        t.selected = item_drag_base_selection_;
+        t.selected.resize(t.arrangement.items.size(), 0);
+        t.anchor = item_drag_base_anchor_;
+        update_preview_text();
+    }
     item_drag_pending_ = false;
     item_drag_active_ = false;
     item_drag_over_sidebar_ = false;
@@ -622,6 +630,7 @@ void ExplorerApp::cancel_item_drag()
     item_drag_base_anchor_ = -1;
     item_drop_index_ = -1;
     item_drop_y_ = -1;
+    relayout();
     invalidate();
 }
 

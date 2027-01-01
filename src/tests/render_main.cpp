@@ -2896,6 +2896,21 @@ void flow_marquee(FlowReport& r)
     app.mouse_up(ex, ey);
     r.check("esc_state_stable", core::selected_count(t.selected) == 1 && t.selected[1] != 0);
 
+    // A second mouse button pressed during a marquee cancels and restores the pre-gesture
+    // selection instead of restarting the marquee and losing its restore base.
+    click_item(app, 1);
+    app.mouse_down(ex, ey, false, false, false, false);
+    app.mouse_move(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6);
+    const bool marquee_before_second = app.marquee_active();
+    app.mouse_down(ex, ey, true, false, false, false);
+    const bool second_cancelled = marquee_before_second && !app.marquee_active() &&
+                                  core::selected_count(t.selected) == 1 && t.selected[1] != 0 &&
+                                  app.menus().empty();
+    app.mouse_up(ex, ey, true);
+    r.check("second_button_during_marquee_cancels_restores",
+            second_cancelled && !app.marquee_active() && core::selected_count(t.selected) == 1);
+    click_item(app, 1);
+
     app.mouse_down(ex, ey, false, false, true, false);
     app.mouse_move(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6);
     r.check("shift_marquee_additive", app.marquee_active() && core::selected_count(t.selected) == expected + 1);

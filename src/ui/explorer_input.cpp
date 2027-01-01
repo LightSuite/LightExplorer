@@ -1035,20 +1035,22 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
 {
     user_interacted_ = true;
     mouse_ = { x, y };
+    // A second button pressed during an active gesture cancels and restores it instead of
+    // restarting the gesture on top of the previous one (which overwrote the restore base).
+    if (marquee_active_) {
+        cancel_marquee();
+        return;
+    }
+    if (item_drag_pending_ || item_drag_active_) {
+        cancel_item_drag();
+        return;
+    }
+    if (nav_drag_pending_ || nav_drag_active_) {
+        cancel_nav_drag();
+        return;
+    }
     pressed_ = Hit{};
     hover_select_armed_ = false;
-    if (item_drag_pending_ || item_drag_active_) {
-        item_drag_pending_ = false;
-        item_drag_active_ = false;
-        item_drag_over_sidebar_ = false;
-        item_drag_over_recycle_ = false;
-        item_drag_item_ = -1;
-        item_drag_deferred_collapse_ = false;
-    item_drag_deferred_toggle_ = false;
-        item_drag_single_open_ = false;
-        item_drag_right_ = false;
-        item_drag_paths_.clear();
-    }
     if (!right) {
         const Hit cap = hit_test(x, y);
         if (cap.kind == Hit::Kind::CaptionMin || cap.kind == Hit::Kind::CaptionMax ||
