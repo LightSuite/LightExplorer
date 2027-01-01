@@ -197,8 +197,10 @@ std::wstring normalize_path_lexical(const std::wstring& path)
         if (ch == L'/')
             ch = L'\\';
         if (ch == L'\\' && !out.empty() && out.back() == L'\\') {
-            if (unc && out.size() == 1)
-                continue;  // keep the leading double backslash of UNC paths
+            if (unc && out.size() == 1) {
+                out.push_back(ch);  // preserve the leading double backslash of UNC paths
+                continue;
+            }
             continue;
         }
         out.push_back(ch);

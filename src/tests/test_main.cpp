@@ -166,6 +166,8 @@ void test_paths_and_types()
     check(core::join_path(L"C:\\Users", L"Alex") == L"C:\\Users\\Alex", "path.join");
     check(core::join_path(L"C:\\", L"x") == L"C:\\x", "path.join_root");
     check(core::normalize_path_lexical(L"C:/Users//Alex/") == L"C:\\Users\\Alex", "path.normalize");
+    check(core::normalize_path_lexical(L"\\\\srv\\share//Dir/") == L"\\\\srv\\share\\Dir",
+          "path.normalize_unc_prefix");
     check(core::parent_path(L"C:\\Users\\Alex\\Pictures") == L"C:\\Users\\Alex", "path.parent");
     check(core::parent_path(L"C:\\Users") == L"C:\\", "path.parent_root");
     check(core::parent_path(L"C:\\") == L"::thispc", "path.parent_drive");
