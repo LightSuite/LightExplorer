@@ -82,6 +82,9 @@ struct InstallChoices {
 struct DetectedState {
     bool installed_before = false;
     bool folder_verb_registered = true;
+    bool context_entry_enabled = true;
+    bool default_manager_active = false;
+    bool hook_host_registered = false;
 };
 
 const wchar_t* kAppName = L"LightExplorer";
@@ -421,6 +424,18 @@ bool reg_set_dw(HKEY root, const wchar_t* sub, const wchar_t* name, DWORD value)
     return rc == ERROR_SUCCESS;
 }
 
+bool reg_get_dw(HKEY root, const wchar_t* sub, const wchar_t* name, DWORD& out)
+{
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, sub, 0, KEY_READ, &key) != ERROR_SUCCESS)
+        return false;
+    DWORD type = 0;
+    DWORD bytes = sizeof(out);
+    const LONG rc = RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(&out), &bytes);
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS && type == REG_DWORD && bytes == sizeof(out);
+}
+
 std::wstring reg_get_sz(HKEY root, const wchar_t* sub, const wchar_t* name)
 {
     HKEY key = nullptr;
@@ -681,11 +696,26 @@ DetectedState detect_state(const std::wstring& dir)
     DetectedState d;
     d.installed_before = file_exists(join(dir, L"LightExplorer.exe")) ||
                          !reg_get_sz(HKEY_CURRENT_USER, kUninstallKey, L"InstallLocation").empty();
-    // Preserve the user's "Add 'Open in LightExplorer' to folder menu" toggle across installs:
-    // if the verb keys are absent on an existing install, keep them disabled.
-    d.folder_verb_registered = reg_key_exists(HKEY_CURRENT_USER, kVerbDir) ||
-                               reg_key_exists(HKEY_CURRENT_USER, kVerbBg) ||
-                               reg_key_exists(HKEY_CURRENT_USER, kVerbDrive);
+    // Preserve the unified context-entry toggle across installs: prefer the mirrored setting,
+    // then fall back to the presence of any verb key (current or legacy layouts).
+    DWORD mirror = 0;
+    const bool have_mirror =
+        reg_get_dw(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"ShowInExplorerEntry", mirror);
+    const bool any_verbs =
+        reg_key_exists(HKEY_CURRENT_USER, kVerbDir) ||
+        reg_key_exists(HKEY_CURRENT_USER, kVerbBg) ||
+        reg_key_exists(HKEY_CURRENT_USER, kVerbDrive) ||
+        reg_key_exists(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\LightExplorerOpenInWindows") ||
+        reg_key_exists(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\LightExplorerViewIn") ||
+        reg_key_exists(HKEY_CURRENT_USER, L"Software\\Classes\\CLSID\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\shell\\LightExplorer");
+    d.context_entry_enabled = have_mirror ? (mirror != 0) : any_verbs;
+    d.folder_verb_registered = d.context_entry_enabled;
+    DWORD hooks = 0;
+    d.default_manager_active =
+        reg_get_dw(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"HooksEnabled", hooks) && hooks == 1;
+    d.hook_host_registered =
+        !reg_get_sz(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                    L"LightExplorerHookHost").empty();
     return d;
 }
 
@@ -700,7 +730,7 @@ InstallChoices resolve_choices(const Options& o, const DetectedState& d)
     c.apply_default_manager = o.opt_default_manager >= 0;
     c.default_manager = o.opt_default_manager == 1;
     c.folder_verb = o.opt_folder_verb >= 0 ? o.opt_folder_verb == 1
-                                           : (d.installed_before ? d.folder_verb_registered : true);
+                                           : (d.installed_before ? d.context_entry_enabled : true);
     c.apply_taskbar = o.opt_taskbar >= 0;
     c.taskbar = o.opt_taskbar == 1;
     return c;
@@ -786,6 +816,7 @@ void clean_stale_integration_keys()
         L"Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\\shell\\opennewwindow",
         L"Software\\Classes\\CLSID\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\shell\\open",
         L"Software\\Classes\\CLSID\\{59031a47-3f72-44a7-89c5-5595fe6b30ee}\\shell\\open",
+        L"Software\\Classes\\CLSID\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\shell\\LightExplorer",
     };
     for (const wchar_t* verb : kVerbs) {
         const std::wstring cmd = reg_get_sz(HKEY_CURRENT_USER, (std::wstring(verb) + L"\\command").c_str(), nullptr);
@@ -813,6 +844,27 @@ void clean_stale_integration_keys()
         reg_delete_value(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", nullptr);
     if (reg_get_sz(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell", nullptr) == kDefaultClass)
         reg_delete_value(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell", nullptr);
+    static const wchar_t* const kLegacyRoots[] = {
+        L"Software\\Classes\\Directory\\shell",
+        L"Software\\Classes\\Directory\\Background\\shell",
+        L"Software\\Classes\\Drive\\shell",
+        L"Software\\Classes\\Folder\\shell",
+        L"Software\\Classes\\Folder\\Background\\shell",
+        L"Software\\Classes\\*\\shell",
+        L"Software\\Classes\\CLSID\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\shell",
+        L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}\\shell",
+    };
+    static const wchar_t* const kLegacyNames[] = {
+        L"LightExplorerOpenInWindows", L"LightExplorerViewIn",
+        L"ShowInLightExplorer", L"ShowInWindowsExplorer",
+        L"ViewInLightExplorer", L"ViewInWindowsExplorer",
+    };
+    for (const wchar_t* root : kLegacyRoots) {
+        for (const wchar_t* name : kLegacyNames) {
+            const std::wstring key = std::wstring(root) + L"\\" + name;
+            RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
+        }
+    }
 }
 
 std::wstring resolve_uninstall_dir(const Options& o)
@@ -928,23 +980,55 @@ int do_install_core(const Options& o_in, const InstallChoices& c, std::wstring& 
     };
 
     bool default_manager_ok = false;
-    if (file_exists(exe) && c.apply_default_manager) {
-        // Taskbar handling is separate (only touched by explicit --taskbar/--no-taskbar), so the
-        // explorer flags always skip it. Preserve a disabled folder verb across upgrades.
-        if (c.default_manager) {
-            std::wstring extra = L"--no-taskbar-pin";
-            if (!c.folder_verb)
-                extra += L" --no-folder-verb";
-            default_manager_ok = run_installed_explorer_flag(exe, L"--explorer-on", extra.c_str());
-            if (!default_manager_ok) {
-                add_warning(L"Could not set LightExplorer as the default file manager; Windows Explorer remains the default.");
-                console_line(L"SETUP_WARN explorer_on");
+    if (file_exists(exe)) {
+        auto run_flags = [&](const wchar_t* flag, const std::wstring& args) {
+            return run_installed_explorer_flag(exe, flag, args.c_str());
+        };
+        if (c.apply_default_manager) {
+            // Taskbar handling is separate (only touched by explicit --taskbar/--no-taskbar), so
+            // the explorer flags always skip it. Preserve a disabled folder verb across upgrades.
+            if (c.default_manager) {
+                std::wstring extra = L"--no-taskbar-pin";
+                if (!c.folder_verb)
+                    extra += L" --no-folder-verb";
+                default_manager_ok = run_flags(L"--explorer-on", extra);
+                if (!default_manager_ok) {
+                    add_warning(L"Could not set LightExplorer as the default file manager; Windows Explorer remains the default.");
+                    console_line(L"SETUP_WARN explorer_on");
+                }
+            } else {
+                const bool ok = run_flags(L"--explorer-off", L"--no-taskbar-pin");
+                if (!ok) {
+                    add_warning(L"Could not reset a previous LightExplorer default file manager setting.");
+                    console_line(L"SETUP_WARN explorer_off");
+                }
             }
         } else {
-            const bool ok = run_installed_explorer_flag(exe, L"--explorer-off", L"--no-taskbar-pin");
-            if (!ok) {
-                add_warning(L"Could not reset a previous LightExplorer default file manager setting.");
-                console_line(L"SETUP_WARN explorer_off");
+            const DetectedState detected = detect_state(o.dir);
+            if (detected.installed_before &&
+                (detected.default_manager_active || detected.hook_host_registered ||
+                 detected.context_entry_enabled)) {
+                // Update/upgrade: refresh integration with the new exe/hook files (canonical verb
+                // labels, host path, hook host restart, one Explorer reload only if hook binaries
+                // changed). Preserves the user's default-manager choice.
+                std::wstring extra = L"--no-taskbar-pin";
+                if (!c.folder_verb)
+                    extra += L" --no-folder-verb";
+                if (detected.default_manager_active) {
+                    default_manager_ok = run_flags(L"--explorer-on", extra);
+                    if (!default_manager_ok) {
+                        add_warning(L"Could not refresh the LightExplorer Explorer integration.");
+                        console_line(L"SETUP_WARN explorer_refresh");
+                    }
+                } else {
+                    if (c.folder_verb)
+                        extra += L" --folder-verb";
+                    const bool ok = run_flags(L"--explorer-off", extra);
+                    if (!ok) {
+                        add_warning(L"Could not refresh the LightExplorer Explorer context entry.");
+                        console_line(L"SETUP_WARN context_refresh");
+                    }
+                }
             }
         }
     }
@@ -1149,6 +1233,8 @@ int do_uninstall_core(const Options& o, std::wstring& status, bool& error)
     clean_stale_integration_keys();
     // Belt-and-braces OFF even if the installed exe was missing/corrupt.
     reg_delete_value(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"HooksEnabled");
+    reg_delete_value(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"DesktopMenuEnabled");
+    reg_delete_value(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"ShowInExplorerEntry");
     reg_delete_value(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                      L"LightExplorerHookHost");
 
@@ -1156,6 +1242,8 @@ int do_uninstall_core(const Options& o, std::wstring& status, bool& error)
     RegDeleteTreeW(HKEY_CURRENT_USER, kVerbDir);
     RegDeleteTreeW(HKEY_CURRENT_USER, kVerbBg);
     RegDeleteTreeW(HKEY_CURRENT_USER, kVerbDrive);
+    RegDeleteTreeW(HKEY_CURRENT_USER,
+                   L"Software\\Classes\\CLSID\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\shell\\LightExplorer");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\LightExplorer.Open");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\LightExplorer.Open");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\CLSID\\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}");

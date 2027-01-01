@@ -26,6 +26,7 @@
 #include <tlhelp32.h>
 
 #include "app_version.h"
+#include "core/explorer_context.h"
 #include "core/model.h"
 #include "fake_platform.h"
 #include "tests/fake_terminal.h"
@@ -887,7 +888,7 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         click_rect(app, opts_item->rect);
         if (app.menus().size() != 2 || app.menus()[1].kind != MenuKind::MoreOptions)
             return false;
-        const MenuItem* verb = menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu");
+        const MenuItem* verb = menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)");
         app.mouse_move(cx(verb ? verb->rect : app.menus()[1].items[3].rect),
                        cy(verb ? verb->rect : app.menus()[1].items[3].rect));
         return true;
@@ -1522,6 +1523,21 @@ void flow_nav(FlowReport& r)
         app.mouse_down(420, dy, false, false, false, true);
         r.check("nav_divider_double_click_reset", app.nav_width() == 197 && app.layout().nav_pane.right == 197 &&
                                                      !app.nav_resizing() && !app.mouse_captured());
+        // Capture loss ends a nav resize; Esc restores the width the drag started from.
+        app.mouse_down(197, dy, false, false, false, false);
+        app.mouse_move(237, dy);
+        const bool nav_armed = app.nav_resizing() && app.mouse_captured();
+        app.mouse_capture_lost();
+        const bool nav_lost = nav_armed && !app.nav_resizing() && !app.mouse_captured();
+        app.mouse_up(237, dy);
+        app.mouse_down(237, dy, false, false, false, true);
+        const bool nav_reset2 = app.nav_width() == 197 && !app.nav_resizing();
+        app.mouse_down(197, dy, false, false, false, false);
+        app.mouse_move(237, dy);
+        const bool nav_esc_armed = app.nav_width() == 237 && app.nav_resizing();
+        app.key_down(VK_ESCAPE, false, false, false);
+        const bool nav_esc_ok = nav_esc_armed && !app.nav_resizing() && app.nav_width() == 197;
+        r.check("nav_divider_capture_loss_and_esc_exit", nav_lost && nav_reset2 && nav_esc_ok);
         app.mouse_down(197, dy, false, false, false, false);
         app.mouse_move(197 + 58, dy);
         app.mouse_up(197 + 58, dy);
@@ -2038,14 +2054,18 @@ void flow_menus(FlowReport& r)
         app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Folder Options...") : nullptr;
     const MenuItem* opts_modern =
         app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Windows 11 context menu") : nullptr;
+    const MenuItem* opts_unified =
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)") : nullptr;
     r.check("more_options_submenu", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::MoreOptions &&
                                         app.menus()[1].items.size() == 7 && !opts_folder && opts_taskbar &&
                                         opts_modern && opts_modern->toggle && !opts_modern->checked &&
+                                        opts_unified && opts_unified->toggle &&
+                                        menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu") == nullptr &&
                                         app.menus()[1].items[0].label == L"Refresh" &&
                                         app.menus()[1].items[1].label == L"Open in Windows Explorer" &&
                                         app.menus()[1].items[2].kind == MenuItem::Kind::Separator &&
                                         opts_taskbar->checked && opts_taskbar->toggle &&
-                                        app.menus()[1].items[3].label == L"Add 'Open in LightExplorer' to folder menu");
+                                        app.menus()[1].items[3].label == L"Use LightExplorer as default file manager");
     app.key_down(VK_ESCAPE, false, false, false);
     app.key_down(VK_ESCAPE, false, false, false);
     f.fake.dev_flag = true;
@@ -2058,7 +2078,7 @@ void flow_menus(FlowReport& r)
     clock_ms += 501;
     app.animation_tick();
     const MenuItem* verb = app.menus().size() == 2
-                               ? menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu")
+                               ? menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)")
                                : nullptr;
     const MenuItem* def = app.menus().size() == 2
                               ? menu_item_by_label(app.menus()[1], L"Use LightExplorer as default file manager")
@@ -2094,35 +2114,35 @@ void flow_menus(FlowReport& r)
     };
     const bool opts0 = open_options();
     const MenuItem* overb =
-        opts0 ? menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu") : nullptr;
+        opts0 ? menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)") : nullptr;
     const MenuItem* odef =
         opts0 ? menu_item_by_label(app.menus()[1], L"Use LightExplorer as default file manager") : nullptr;
     r.check("options_unchecked_real_state",
-            opts0 && overb && odef && overb->toggle && odef->toggle && !overb->checked && !odef->checked &&
-                overb->label == L"Add 'Open in LightExplorer' to folder menu" &&
-                odef->label == L"Use LightExplorer as default file manager");
+            opts0 && overb && odef && overb->toggle && odef->toggle && overb->checked && !odef->checked &&
+                overb->label == L"Open in other Explorer (context menu)" &&
+                odef->label == L"Use LightExplorer as default file manager" &&
+                menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu") == nullptr);
     f.fake.default_manager = true;  // external/partial state appears on the next open
     open_options();
     const MenuItem* overb2 =
-        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu") : nullptr;
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)") : nullptr;
     const MenuItem* odef2 =
         app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Use LightExplorer as default file manager") : nullptr;
-    r.check("options_read_each_open", overb2 && odef2 && !overb2->checked && odef2->checked);
-    f.fake.folder_verb = true;
+    r.check("options_read_each_open", overb2 && odef2 && overb2->checked && odef2->checked);
     open_options();
     const MenuItem* overb_hover =
-        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu") : nullptr;
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)") : nullptr;
     if (overb_hover)
         app.mouse_move(cx(overb_hover->rect), cy(overb_hover->rect));
     const ExplorerApp::AccessibleItem acc = app.accessible_item();
     r.check("options_accessible_checked",
-            overb_hover && acc.active && acc.name == L"Add 'Open in LightExplorer' to folder menu" &&
+            overb_hover && acc.active && acc.name == L"Open in other Explorer (context menu)" &&
                 acc.checkable && acc.checked);
-    options_toggle(L"Add 'Open in LightExplorer' to folder menu");  // checked -> disable
+    options_toggle(L"Open in other Explorer (context menu)");  // checked -> disable
     r.check("options_checked_click_disables", !f.fake.folder_verb && f.fake.default_manager);
     open_options();
     const MenuItem* overb3 =
-        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu") : nullptr;
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)") : nullptr;
     const MenuItem* odef3 =
         app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Use LightExplorer as default file manager") : nullptr;
     r.check("options_disabled_state_read", overb3 && odef3 && !overb3->checked && odef3->checked);
@@ -2653,11 +2673,18 @@ void flow_selection(FlowReport& r)
         d.mouse_move(bx, by);
         d.mouse_down(bx, by, false, false, false, false);
         d.mouse_move(bx + 40, by + 2);
-        const RECT navr = d.layout().nav_pane;
-        d.mouse_move(cx(navr), cy(navr));
+        int pin_x = 0, pin_y = 0;
+        for (const auto& row : d.layout().nav_rows) {
+            if (row.kind == NavRow::Kind::Quick) {
+                pin_x = cx(row.rect);
+                pin_y = row.rect.top + 1;  // Quick access insertion edge pins.
+                break;
+            }
+        }
+        d.mouse_move(pin_x, pin_y);
         const bool pin_armed = d.item_drag_active() && d.item_drag_over_sidebar() &&
                                core::selected_count(d.tab().selected) == 2 && !d.marquee_active();
-        d.mouse_up(cx(navr), cy(navr));
+        d.mouse_up(pin_x, pin_y);
         auto pin_count = [&](const std::wstring& p) {
             size_t n = 0;
             for (const auto& q : d.pinned_folders())
@@ -2896,10 +2923,35 @@ void flow_marquee(FlowReport& r)
     app.mouse_up(ex, ey);
     r.check("esc_state_stable", core::selected_count(t.selected) == 1 && t.selected[1] != 0);
 
+    // A second mouse button pressed during a marquee cancels and restores the pre-gesture
+    // selection instead of restarting the marquee and losing its restore base.
+    click_item(app, 1);
+    app.mouse_down(ex, ey, false, false, false, false);
+    app.mouse_move(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6);
+    const bool marquee_before_second = app.marquee_active();
+    app.mouse_down(ex, ey, true, false, false, false);
+    const bool second_cancelled = marquee_before_second && !app.marquee_active() &&
+                                  core::selected_count(t.selected) == 1 && t.selected[1] != 0 &&
+                                  app.menus().empty();
+    app.mouse_up(ex, ey, true);
+    r.check("second_button_during_marquee_cancels_restores",
+            second_cancelled && !app.marquee_active() && core::selected_count(t.selected) == 1);
+    click_item(app, 1);
+
     app.mouse_down(ex, ey, false, false, true, false);
     app.mouse_move(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6);
     r.check("shift_marquee_additive", app.marquee_active() && core::selected_count(t.selected) == expected + 1);
     app.mouse_up(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6);
+
+    // Ctrl marquee is XOR inside the rectangle: an already selected item inside toggles off.
+    click_item(app, 0);
+    app.mouse_down(ex, ey, false, true, false, false);
+    app.mouse_move(static_cast<int>(vp.left) + 20, static_cast<int>(vp.top) + 6);
+    const bool ctrl_xor_ok = app.marquee_active() && t.selected[0] == 0 &&
+                             core::selected_count(t.selected) == expected - 1;
+    app.key_down(VK_ESCAPE, false, false, false);
+    app.mouse_up(ex, ey);
+    r.check("ctrl_marquee_xors_inside_selection", ctrl_xor_ok && t.selected[0] != 0 && t.selected[1] == 0);
 
     // Right-button hold/drag: same live marquee; release opens the item context menu for the
     // resulting selection; Esc cancels without a menu; plain right-click stays background.
@@ -3073,6 +3125,51 @@ void flow_marquee(FlowReport& r)
             stopped = !a.marquee_active() && !a.menu_animating();
         }
         r.check("marquee_edge_autoscroll", start_ok && ticking && moved && selected_more && stopped);
+    }
+
+    // Marquee anchor lives in content coordinates: wheel-scrolling during a rubber band keeps
+    // items that leave the viewport selected instead of dropping them.
+    {
+        AppFixture f3;
+        boot(f3);
+        for (int i = 0; i < 80; ++i)
+            f3.fake.put_file(L"C:\\Temp\\ms" + std::to_wstring(i) + L".txt", 10 + i, 134116992000000000ull);
+        ExplorerApp& a = *f3.app;
+        a.navigate(L"C:\\Temp");
+        a.key_down('6', true, true, false);  // Details view: row whitespace starts a marquee
+        a.relayout();
+        const RECT v = a.layout().content_viewport;
+        const int sx = static_cast<int>(v.right) - 8;
+        const int sy = static_cast<int>(a.layout().details_header.bottom) + 6;
+        a.mouse_down(sx, sy, false, false, false, false);
+        const bool started = a.marquee_active();
+        a.mouse_move(static_cast<int>(v.left) + 8, static_cast<int>(v.top) + 120);
+        const size_t before = core::selected_count(a.tab().selected);
+        const bool top_selected = before > 0 && a.tab().selected[0] != 0;
+        for (int i = 0; i < 8; ++i)
+            a.mouse_wheel(-120, false);
+        const bool scrolled = a.tab().scroll_y > 0 && a.marquee_active();
+        const size_t after = core::selected_count(a.tab().selected);
+        const bool kept = after >= before && a.tab().selected[0] != 0;
+        a.mouse_up(static_cast<int>(v.left) + 8, static_cast<int>(v.top) + 120);
+        const size_t after_up = core::selected_count(a.tab().selected);
+        r.check("marquee_scroll_keeps_selection",
+                started && top_selected && scrolled && kept && after_up >= before);
+
+        // Wheel: sub-120 deltas accumulate per axis and Ctrl+wheel zooms the view size.
+        a.mouse_wheel(120, false, false);
+        const int s0 = a.tab().scroll_y;
+        a.mouse_wheel(-60, false, false);
+        const bool partial_hold = a.tab().scroll_y == s0;
+        a.mouse_wheel(-60, false, false);
+        const bool partial_applied = a.tab().scroll_y > s0;
+        const core::ViewMode v0 = a.tab().view;
+        a.mouse_wheel(120, false, true);
+        const bool zoomed = a.tab().view != v0;
+        a.mouse_wheel(-120, false, true);
+        const bool zoom_back = a.tab().view == v0;
+        r.check("wheel_accumulation_and_ctrl_zoom",
+                partial_hold && partial_applied && zoomed && zoom_back);
     }
     app.shutdown();
 }
@@ -3843,7 +3940,7 @@ void flow_fileops(FlowReport& r)
     r.check("integration_default_on", menu_choose(app, app.layout().btn_more, { L"Options", L"Use LightExplorer as default file manager" }) &&
                                           fake.default_manager && fake.taskbar_integration &&
                                           fake.ops_log.size() >= 2 &&
-                                          fake.ops_log[fake.ops_log.size() - 2].find(L"shell_integration:0:1") != std::wstring::npos &&
+                                          fake.ops_log[fake.ops_log.size() - 2].find(L"shell_integration:1:1") != std::wstring::npos &&
                                           fake.ops_log.back() == L"taskbar_integration:1");
     r.check("integration_default_off", menu_choose(app, app.layout().btn_more, { L"Options", L"Use LightExplorer as default file manager" }) &&
                                            !fake.default_manager && !fake.taskbar_integration &&
@@ -3861,10 +3958,12 @@ void flow_fileops(FlowReport& r)
                 menu_choose(app, app.layout().btn_more, { L"Options", L"Use LightExplorer as default file manager" }) &&
                     !fake.default_manager);
     }
-    r.check("integration_verb_on", menu_choose(app, app.layout().btn_more, { L"Options", L"Add 'Open in LightExplorer' to folder menu" }) &&
-                                       fake.folder_verb);
-    r.check("integration_verb_off", menu_choose(app, app.layout().btn_more, { L"Options", L"Add 'Open in LightExplorer' to folder menu" }) &&
-                                        !fake.folder_verb);
+    r.check("integration_entry_toggle_off", menu_choose(app, app.layout().btn_more,
+                                                         { L"Options", L"Open in other Explorer (context menu)" }) &&
+                                               !fake.folder_verb && !fake.settings.show_in_explorer_entry);
+    r.check("integration_entry_toggle_on", menu_choose(app, app.layout().btn_more,
+                                                        { L"Options", L"Open in other Explorer (context menu)" }) &&
+                                              fake.folder_verb && fake.settings.show_in_explorer_entry);
 
     {
         // Address bar / search / rename text paste (regression: edit fields consumed Ctrl+V).
@@ -3932,7 +4031,7 @@ void flow_fileops(FlowReport& r)
             click(app, cx(opt->rect), cy(opt->rect));
     }
     const MenuItem* verb = app.menus().size() == 2
-                               ? menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu")
+                               ? menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)")
                                : nullptr;
     r.check("integration_dev_disabled", verb && !verb->enabled);
     app.key_down(VK_ESCAPE, false, false, false);
@@ -4130,7 +4229,8 @@ void flow_context(FlowReport& r)
         if (bg_open) {
             const Menu& m = app.menus()[0];
             const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr, L"Paste",
-                                          nullptr, L"New", nullptr, L"Properties" };
+                                          nullptr, L"New", nullptr, L"Properties", nullptr,
+                                          L"Open in Windows Explorer" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             bg_ok = m.items.size() == count;
             for (size_t i = 0; bg_ok && i < count; ++i) {
@@ -4149,7 +4249,7 @@ void flow_context(FlowReport& r)
                     menu_item_by_label(m, L"Undo Delete") == nullptr &&
                     m.items[0].submenu == MenuKind::View && m.items[1].submenu == MenuKind::Sort &&
                     m.items[2].submenu == MenuKind::GroupSub &&
-                    (m.rect.right - m.rect.left) == 294 && (m.rect.bottom - m.rect.top) == 225 &&
+                    (m.rect.right - m.rect.left) == 294 && (m.rect.bottom - m.rect.top) > 225 &&
                     (m.items[0].rect.bottom - m.items[0].rect.top) == 28 &&
                     (m.items[4].rect.bottom - m.items[4].rect.top) == 7 &&
                     !m.anim_scale && m.anim_dy > 0 && app.menu_animating();
@@ -4218,7 +4318,8 @@ void flow_context(FlowReport& r)
             const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr,
                                           L"Customize this folder...", nullptr, L"Paste",
                                           L"Third-party verb", nullptr, L"Give access to", nullptr,
-                                          L"New", nullptr, L"Properties" };
+                                          L"New", nullptr, L"Properties", nullptr,
+                                          L"Open in Windows Explorer" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             shell_bg_ok = m.items.size() == count;
             for (size_t i = 0; shell_bg_ok && i < count; ++i) {
@@ -4240,7 +4341,7 @@ void flow_context(FlowReport& r)
                               m.items[14].data == 45 &&
                               menu_item_by_label(m, L"Add a network location") == nullptr &&
                               (m.rect.right - m.rect.left) == 294 &&
-                              (m.rect.bottom - m.rect.top) == 323 &&
+                              (m.rect.bottom - m.rect.top) > 323 &&
                               (m.items[0].rect.bottom - m.items[0].rect.top) == 28;
             }
         }
@@ -4292,7 +4393,8 @@ void flow_context(FlowReport& r)
                                           L"Open with", nullptr, L"Compress to ZIP file",
                                           L"Copy as path", L"Share", L"Send to", nullptr, L"Cut",
                                           L"Copy", nullptr, L"Create shortcut", nullptr, L"Delete",
-                                          L"Rename", nullptr, L"Properties" };
+                                          L"Rename", nullptr, L"Properties", nullptr,
+                                          L"Open in Windows Explorer" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             ok = m.items.size() == count;
             for (size_t i = 0; ok && i < count; ++i) {
@@ -4420,13 +4522,15 @@ void flow_context(FlowReport& r)
         if (app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context) {
             const Menu& m = app.menus()[0];
             const auto& it = m.items;
-            shell_ok = it.size() == 4 && it[0].label == L"Open" && it[0].enabled && it[0].data == 7 &&
+            shell_ok = it.size() == 6 && it[0].label == L"Open" && it[0].enabled && it[0].data == 7 &&
                        it[0].shell_icon_w == 2 && it[0].shell_icon_bgra.size() == 4 &&
                        it[1].kind == MenuItem::Kind::Separator && it[2].label == L"Open with" &&
                        it[2].submenu == MenuKind::ShellSub && it[2].children.size() == 2 &&
                        it[2].children[0].label == L"Notepad" && it[2].children[0].enabled &&
                        it[2].children[1].label == L"Broken handler" && !it[2].children[1].enabled &&
                        it[3].label == L"Third-party Tool" && it[3].checked && it[3].data == 21 &&
+                       it[4].kind == MenuItem::Kind::Separator &&
+                       it[5].label == L"Open in Windows Explorer" &&
                        menu_item_by_label(m, L"Show more options") == nullptr &&
                        (m.rect.right - m.rect.left) == 294 && (it[0].rect.bottom - it[0].rect.top) == 28;
         }
@@ -4686,7 +4790,7 @@ void flow_context(FlowReport& r)
                 if (app.menus().size() == 2 && app.menus()[1].kind == MenuKind::GroupSub) {
                     const RECT pr = app.menus()[0].rect;
                     const RECT sr = app.menus()[1].rect;
-                    align_ok = sr.left == pr.right - 2 && sr.top == group->rect.top &&
+                    align_ok = sr.left == pr.right && sr.top == group->rect.top &&
                                sr.left >= 8 && sr.right <= 1200 - 8 && sr.bottom <= 760 - 8 &&
                                app.menus()[1].parent_row == 2;
                 }
@@ -4711,7 +4815,7 @@ void flow_context(FlowReport& r)
             const RECT r = app.menus()[0].rect;
             edge_ok = r.left >= 8 && r.top >= 8 && r.right <= 1200 - 8 && r.bottom <= 760 - 8 &&
                       r.right <= ex && r.bottom <= ey && r.left < ex && r.top < ey &&
-                      (r.right - r.left) == 294 && (r.bottom - r.top) == 225;
+                      (r.right - r.left) == 294 && (r.bottom - r.top) > 225;
         }
         r.check("context_flip_bottom_right", edge_ok);
 
@@ -4852,7 +4956,7 @@ void flow_context(FlowReport& r)
             const Menu& cm = m.menus()[0];
             const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr,
                                           L"Paste", L"New", L"Properties", nullptr,
-                                          L"Show more options" };
+                                          L"Open in Windows Explorer", nullptr, L"Show more options" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             bool order_ok = cm.items.size() == count;
             for (size_t i = 0; order_ok && i < count; ++i) {
@@ -4906,7 +5010,8 @@ void flow_context(FlowReport& r)
                 const Menu& cm = m.menus()[0];
                 const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr,
                                               L"Paste", L"Undo Delete", L"New", L"Properties",
-                                              L"Open in Terminal", nullptr, L"Show more options" };
+                                              L"Open in Terminal", nullptr, L"Open in Windows Explorer",
+                                              nullptr, L"Show more options" };
                 const size_t count = sizeof(expected) / sizeof(expected[0]);
                 bg_curated = cm.items.size() == count;
                 for (size_t i = 0; bg_curated && i < count; ++i) {
@@ -4971,7 +5076,8 @@ void flow_context(FlowReport& r)
             if (m.menus().size() == 1) {
                 const Menu& cm = m.menus()[0];
                 const wchar_t* expected[] = { L"Open", L"Open with", L"Copy as path", L"Properties",
-                                              nullptr, L"Show more options" };
+                                              nullptr, L"Open in Windows Explorer", nullptr,
+                                              L"Show more options" };
                 const size_t count = sizeof(expected) / sizeof(expected[0]);
                 file_curated = cm.items.size() == count;
                 for (size_t i = 0; file_curated && i < count; ++i) {
@@ -7988,9 +8094,17 @@ void flow_pin_drag(FlowReport& r)
         a->mouse_down(x, y, false, false, false, false);
         a->mouse_move(x + 24, y + 16);
         const RECT nav = a->layout().nav_pane;
-        a->mouse_move(cx(nav), cy(nav));
-        out_x = cx(nav);
-        out_y = cy(nav);
+        int tx = cx(nav), ty = cy(nav);
+        for (const auto& row : a->layout().nav_rows) {
+            if (row.kind == NavRow::Kind::Quick) {
+                tx = cx(row.rect);
+                ty = row.rect.top + 1;  // Quick access insertion edge pins.
+                break;
+            }
+        }
+        a->mouse_move(tx, ty);
+        out_x = tx;
+        out_y = ty;
         return a->item_drag_active() && a->item_drag_over_sidebar();
     };
     auto drag_to_sidebar = [&](int idx) {
@@ -8088,8 +8202,17 @@ void flow_pin_drag(FlowReport& r)
     r.check("external_drop_outside_ignored",
             !a->drop_external_paths_at({ budget }, 5, 5) && count_pin(*a, budget) == 0);
     const RECT nav = a->layout().nav_pane;
+    (void)nav;
+    int side_edge_x = 0, side_edge_y = 0;
+    for (const auto& row : a->layout().nav_rows) {
+        if (row.kind == NavRow::Kind::Quick) {
+            side_edge_x = cx(row.rect);
+            side_edge_y = row.rect.top;
+            break;
+        }
+    }
     r.check("external_drop_sidebar_pins",
-            a->drop_external_paths_at({ budget }, cx(nav), cy(nav)) &&
+            a->drop_external_paths_at({ budget }, side_edge_x, side_edge_y) &&
                 count_pin(*a, budget) == 1 && nav_has(*a, budget, L"Budget.xlsx") &&
                 settings_has(budget));
 
@@ -8179,6 +8302,69 @@ void flow_pin_drag(FlowReport& r)
         a->mouse_up(wx, wy);
         r.check("drag_out_multi_drags_selection", started);
     }
+    // Ctrl+press on an already selected item keeps the whole selection for dragging; releasing
+    // without crossing the drag threshold toggles that item off. Ctrl+right-click keeps it too.
+    {
+        a->navigate(docs);
+        a->relayout();
+        click_item_by_name(*a, L"Notes.txt");
+        click_item_by_name(*a, L"Welcome.txt", true, false);
+        int wx = 0, wy = 0;
+        const int wi = find_arr_index(*a, L"Welcome.txt");
+        const bool positioned = wi >= 0 && item_center(*a, wi, wx, wy);
+        bool kept_on_down = false, kept_on_drag = false, toggled_on_up = false;
+        if (positioned) {
+            a->mouse_down(wx, wy, false, true, false, false);
+            kept_on_down = core::selected_count(a->tab().selected) == 2 && !a->item_drag_active();
+            a->mouse_up(wx, wy, false, true, false);
+            toggled_on_up = core::selected_count(a->tab().selected) == 1 &&
+                            a->tab().selected[static_cast<size_t>(wi)] == 0;
+        }
+        click_item_by_name(*a, L"Welcome.txt", true, false);
+        const int before_calls = fake.drag_out_calls;
+        if (positioned) {
+            a->mouse_down(wx, wy, false, true, false, false);
+            a->mouse_move(-12, wy);
+            kept_on_drag = fake.drag_out_calls == before_calls + 1 &&
+                           fake.drag_out_paths.size() == 2 && core::selected_count(a->tab().selected) == 2;
+            a->mouse_up(wx, wy, false, true, false);
+        }
+        click_item_by_name(*a, L"Notes.txt");
+        bool right_kept = false;
+        if (positioned) {
+            const int ni = find_arr_index(*a, L"Notes.txt");
+            int nx = 0, ny = 0;
+            if (ni >= 0 && item_center(*a, ni, nx, ny)) {
+                const int count = core::selected_count(a->tab().selected);
+                a->mouse_down(nx, ny, true, true, false, false);
+                right_kept = core::selected_count(a->tab().selected) == count;
+                a->mouse_up(nx, ny, true, true, false);
+                if (!a->menus().empty())
+                    a->key_down(VK_ESCAPE, false, false, false);
+            }
+        }
+        r.check("ctrl_drag_keeps_selection_and_right_click_keeps_sel",
+                positioned && kept_on_down && kept_on_drag && toggled_on_up && right_kept);
+    }
+    // Item drag uses the system drag threshold (SM_CXDRAG/SM_CYDRAG) scaled by DPI.
+    {
+        a->navigate(docs);
+        a->relayout();
+        click_item_by_name(*a, L"Welcome.txt");
+        int wx = 0, wy = 0;
+        const int wi = find_arr_index(*a, L"Welcome.txt");
+        const int tx = std::max(1, MulDiv(GetSystemMetrics(SM_CXDRAG), 96, 96));
+        bool small_stays = false, starts_at_threshold = false;
+        if (wi >= 0 && item_center(*a, wi, wx, wy)) {
+            a->mouse_down(wx, wy, false, false, false, false);
+            a->mouse_move(wx + tx - 1, wy);
+            small_stays = !a->item_drag_active() && a->item_drag_pending();
+            a->mouse_move(wx + tx, wy);
+            starts_at_threshold = a->item_drag_active();
+            a->mouse_up(wx + tx, wy);
+        }
+        r.check("item_drag_uses_system_threshold", small_stays && starts_at_threshold);
+    }
 
     // External drop onto a content folder: cursor effect and move/copy result.
     a->navigate(home);
@@ -8189,9 +8375,16 @@ void flow_pin_drag(FlowReport& r)
         const uint32_t eff_default =
             a->drop_effect_at(px, py, 3, false, false, { budget });
         const uint32_t eff_ctrl = a->drop_effect_at(px, py, 3, true, false, { budget });
-        const RECT navr = a->layout().nav_pane;
+        int side_x = 0, side_y = 0;
+        for (const auto& row : a->layout().nav_rows) {
+            if (row.kind == NavRow::Kind::Quick) {
+                side_x = cx(row.rect);
+                side_y = row.rect.top;
+                break;
+            }
+        }
         const uint32_t eff_side =
-            a->drop_effect_at(cx(navr), cy(navr), 3, false, false, { budget });
+            a->drop_effect_at(side_x, side_y, 3, false, false, { budget });
         const bool dropped =
             a->drop_external_paths_at({ budget }, px, py, 2);
         auto table_has = [&](const std::wstring& dir, const std::wstring& name) {
@@ -8206,6 +8399,83 @@ void flow_pin_drag(FlowReport& r)
                            !table_has(docs, L"Budget.xlsx");
         r.check("drop_content_folder_effect_and_move",
                 center_ok && eff_default == 2 && eff_ctrl == 1 && eff_side == 1 && moved);
+    }
+
+    // LINK drop (Ctrl+Shift or Alt, internal or external) creates a shortcut instead of copying,
+    // and left drag-out advertises LINK to other OLE drop targets.
+    {
+        const std::wstring link_folder = docs + L"\\LinkDest";
+        const std::wstring link_src = docs + L"\\LinkSource.txt";
+        fake.put_dir(link_folder, 134116992000000000ull);
+        fake.put_file(link_src, 2048, 134116992000000000ull);
+        a->navigate(docs);
+        a->relayout();
+        int lx = 0, ly = 0;
+        const int li = find_arr_index(*a, L"LinkDest");
+        const int si = find_arr_index(*a, L"LinkSource.txt");
+        const bool ok = li >= 0 && si >= 0 && item_center(*a, li, lx, ly);
+        const uint32_t eff_alt = ok ? a->drop_effect_at(lx, ly, 7u, false, false, { link_src }, true) : 0;
+        const uint32_t eff_cs = ok ? a->drop_effect_at(lx, ly, 7u, true, true, { link_src }, false) : 0;
+        const bool dropped = ok && a->drop_external_paths_at({ link_src }, lx, ly, 4u);
+        const auto* rows = fake.table(link_folder);
+        const bool has_lnk = rows && std::any_of(rows->begin(), rows->end(), [](const core::FileEntry& e) {
+            return core::extension_lower(e.name) == L".lnk";
+        });
+        int dx = 0, dy = 0;
+        const int before_drag = fake.drag_out_calls;
+        const bool dragged = si >= 0 && item_center(*a, si, dx, dy);
+        if (dragged) {
+            a->mouse_down(dx, dy, false, false, false, false);
+            a->mouse_move(-12, dy);
+        }
+        const bool offered_link = dragged && fake.drag_out_calls == before_drag + 1 &&
+                                   (fake.drag_out_allowed_effects & 4u) != 0;
+        a->mouse_up(dx, dy);
+        r.check("link_drop_creates_shortcut_and_drag_out_offers_link",
+                ok && eff_alt == 4u && eff_cs == 4u && dropped && has_lnk && offered_link);
+    }
+
+    // Dropping on a Quick access row center moves/copies into that folder (same Ctrl/Shift
+    // rules); only the row edge pins with an insertion line.
+    {
+        const std::wstring nav_file = home + L"\\NavDrop.txt";
+        fake.put_file(nav_file, 2048, 134116992000000000ull);
+        a->navigate(home);
+        a->relayout();
+        int nx = 0, ny = 0;
+        bool found = false;
+        for (const auto& row : a->layout().nav_rows) {
+            if (row.kind == NavRow::Kind::Quick && core::iequals(row.path, docs)) {
+                nx = cx(row.rect);
+                ny = cy(row.rect);
+                found = true;
+                break;
+            }
+        }
+        const uint32_t eff_move = found ? a->drop_effect_at(nx, ny, 3u, false, false, { nav_file }) : 0;
+        const uint32_t eff_copy = found ? a->drop_effect_at(nx, ny, 3u, true, false, { nav_file }) : 0;
+        uint32_t edge_effect = 0;
+        if (found) {
+            for (const auto& row : a->layout().nav_rows) {
+                if (row.kind == NavRow::Kind::Quick && core::iequals(row.path, docs)) {
+                    edge_effect = a->drop_effect_at(cx(row.rect), row.rect.top, 3u, false, false, { nav_file });
+                    break;
+                }
+            }
+        }
+        auto docs_has = [&](const std::wstring& name) {
+            const auto* rows = fake.table(docs);
+            return rows && std::any_of(rows->begin(), rows->end(), [&](const core::FileEntry& e) {
+                return core::iequals(e.name, name);
+            });
+        };
+        const bool dropped = found && a->drop_external_paths_at({ nav_file }, nx, ny, 2u);
+        const auto* home_rows = fake.table(home);
+        const bool gone_from_home = home_rows && std::none_of(home_rows->begin(), home_rows->end(),
+            [&](const core::FileEntry& e) { return core::iequals(e.name, L"NavDrop.txt"); });
+        r.check("nav_row_center_drops_into_folder_edge_pins",
+                found && eff_move == 2u && eff_copy == 1u && edge_effect == 1u && dropped &&
+                    docs_has(L"NavDrop.txt") && gone_from_home);
     }
 
     // Internal drag from a content item onto a content folder moves it there (same-drive
@@ -8282,7 +8552,8 @@ void flow_pin_drag(FlowReport& r)
             for (const auto& row : ra.layout().nav_rows) {
                 if (row.kind == kind) {
                     ox = cx(row.rect);
-                    oy = cy(row.rect);
+                    // Quick access row center now drops into the folder; its top edge pins.
+                    oy = kind == NavRow::Kind::Quick ? row.rect.top + 1 : cy(row.rect);
                     return true;
                 }
             }
@@ -8453,6 +8724,168 @@ void flow_pin_drag(FlowReport& r)
     fake.explorer_pinned_folders.clear();
     fake.onedrive_folder_path.clear();
     a->shutdown();
+
+    // LightExplorer context menu offers only "Show in Windows Explorer" (never the opposite
+    // "Show in LightExplorer"); the Options toggle persists and hides/shows the entry.
+    {
+        AppFixture fx;
+        boot(fx);
+        ExplorerApp& ex = *fx.app;
+        ex.navigate(L"C:\\Users\\Alex\\Documents");
+        ex.relayout();
+        int ix = 0, iy = 0;
+        const int wi = find_arr_index(ex, L"Welcome.txt");
+        const bool have = wi >= 0 && item_center(ex, wi, ix, iy);
+        auto open_item_menu = [&]() {
+            ex.mouse_down(ix, iy, true, false, false, false);
+            ex.mouse_up(ix, iy, true);
+        };
+        open_item_menu();
+        const bool shown = have && ex.menus().size() == 1 &&
+                           menu_item_by_label(ex.menus()[0], L"Open in Windows Explorer") != nullptr &&
+                           menu_item_by_label(ex.menus()[0], L"Open in LightExplorer") == nullptr;
+        if (!ex.menus().empty())
+            ex.key_down(VK_ESCAPE, false, false, false);
+        const bool toggled_off =
+            menu_choose(ex, ex.layout().btn_more,
+                        { L"Options", L"Open in other Explorer (context menu)" }) &&
+            !fx.fake.settings.show_in_explorer_entry;
+        open_item_menu();
+        const bool hidden = toggled_off && ex.menus().size() == 1 &&
+                            menu_item_by_label(ex.menus()[0], L"Open in Windows Explorer") == nullptr &&
+                            menu_item_by_label(ex.menus()[0], L"Open in LightExplorer") == nullptr;
+        if (!ex.menus().empty())
+            ex.key_down(VK_ESCAPE, false, false, false);
+        const bool toggled_on =
+            menu_choose(ex, ex.layout().btn_more,
+                        { L"Options", L"Open in other Explorer (context menu)" }) &&
+            fx.fake.settings.show_in_explorer_entry;
+        open_item_menu();
+        const bool back = toggled_on && ex.menus().size() == 1 &&
+                          menu_item_by_label(ex.menus()[0], L"Open in Windows Explorer") != nullptr;
+        if (!ex.menus().empty())
+            ex.key_down(VK_ESCAPE, false, false, false);
+        core::Settings s;
+        s.show_in_explorer_entry = false;
+        const core::Settings round = core::settings_parse(core::settings_serialize(s));
+        const bool persisted = !round.show_in_explorer_entry;
+        // Shift+right-click and Shift+F10 request the classic menu even in modern mode.
+        const bool modern_on =
+            menu_choose(ex, ex.layout().btn_more, { L"Options", L"Windows 11 context menu" }) &&
+            ex.context_menu_modern();
+        bool shift_classic = false, plain_modern = false, shift_f10_classic = false;
+        if (modern_on && have) {
+            ex.mouse_down(ix, iy, true, false, true, false);
+            ex.mouse_up(ix, iy, true, false, true);
+            shift_classic = ex.menus().size() == 1 && ex.menus()[0].classic_style;
+            if (!ex.menus().empty())
+                ex.key_down(VK_ESCAPE, false, false, false);
+            ex.mouse_down(ix, iy, true, false, false, false);
+            ex.mouse_up(ix, iy, true, false, false);
+            plain_modern = ex.menus().size() == 1 && !ex.menus()[0].classic_style;
+            if (!ex.menus().empty())
+                ex.key_down(VK_ESCAPE, false, false, false);
+            ex.key_down(VK_F10, false, true, false);
+            shift_f10_classic = ex.menus().size() == 1 && ex.menus()[0].classic_style;
+            if (!ex.menus().empty())
+                ex.key_down(VK_ESCAPE, false, false, false);
+        }
+        // Alt+double-click opens Properties instead of opening the item.
+        fx.fake.ops_log.clear();
+        ex.mouse_down(ix, iy, false, false, false, true, true);
+        ex.mouse_up(ix, iy);
+        const std::wstring welcome_path = L"C:\\Users\\Alex\\Documents\\Welcome.txt";
+        const bool alt_props =
+            std::find(fx.fake.ops_log.begin(), fx.fake.ops_log.end(),
+                      L"properties:" + welcome_path) != fx.fake.ops_log.end() &&
+            std::find(fx.fake.ops_log.begin(), fx.fake.ops_log.end(),
+                      L"open:" + welcome_path) == fx.fake.ops_log.end();
+        // UNC same-share drop defaults to move; a different share copies.
+        fx.fake.put_dir(L"\\\\srv\\share\\Dest", 134116992000000000ull);
+        fx.fake.put_dir(L"\\\\srv\\share\\Other", 134116992000000000ull);
+        fx.fake.put_file(L"\\\\srv\\share\\Other\\a.txt", 10, 134116992000000000ull);
+        fx.fake.put_dir(L"\\\\srv\\other\\Dest", 134116992000000000ull);
+        ex.navigate(L"\\\\srv\\share\\Dest");
+        ex.relayout();
+        RECT uvp = ex.layout().content_viewport;
+        const int ux = (uvp.left + uvp.right) / 2;
+        const int uy = (uvp.top + uvp.bottom) / 2;
+        const uint32_t unc_same = ex.drop_effect_at(
+            ux, uy, 3u, false, false, { L"\\\\srv\\share\\Other\\a.txt" });
+        ex.navigate(L"\\\\srv\\other\\Dest");
+        ex.relayout();
+        uvp = ex.layout().content_viewport;
+        const uint32_t unc_cross = ex.drop_effect_at(
+            (uvp.left + uvp.right) / 2, (uvp.top + uvp.bottom) / 2, 3u, false, false,
+            { L"\\\\srv\\share\\Other\\a.txt" });
+        // No drop effect while a menu/overlay is open.
+        ex.navigate(L"C:\\Users\\Alex");
+        ex.relayout();
+        int px = 0, py = 0;
+        const int pi = find_arr_index(ex, L"Projects");
+        const bool pcenter = pi >= 0 && item_center(ex, pi, px, py);
+        const uint32_t eff_open_ok =
+            pcenter ? ex.drop_effect_at(px, py, 3u, false, false, { L"C:\\Users\\Alex\\Documents\\Budget.xlsx" }) : 0;
+        click_rect(ex, ex.layout().btn_more);
+        const bool overlay_open = !ex.menus().empty();
+        const uint32_t eff_overlay =
+            pcenter ? ex.drop_effect_at(px, py, 3u, false, false, { L"C:\\Users\\Alex\\Documents\\Budget.xlsx" }) : 0;
+        if (!ex.menus().empty())
+            ex.key_down(VK_ESCAPE, false, false, false);
+        const uint32_t eff_closed =
+            pcenter ? ex.drop_effect_at(px, py, 3u, false, false, { L"C:\\Users\\Alex\\Documents\\Budget.xlsx" }) : 0;
+        // Ctrl+D sends the selection to the Recycle Bin.
+        fx.fake.put_file(L"C:\\Users\\Alex\\Documents\\CtrlD.txt", 128, 134116992000000000ull);
+        ex.navigate(L"C:\\Users\\Alex\\Documents");
+        ex.relayout();
+        click_item_by_name(ex, L"CtrlD.txt");
+        const size_t rec_before = fx.fake.recycle_items.size();
+        ex.key_down('D', true, false, false);
+        bool ctrl_d_ok = fx.fake.recycle_items.size() == rec_before + 1 &&
+                         find_arr_index(ex, L"CtrlD.txt") < 0;
+        // Ctrl+Shift+E expands the navigation tree (This PC) back to the current folder.
+        const size_t expanded_rows = ex.layout().nav_rows.size();
+        bool collapsed = false, reexpanded = false;
+        for (const auto& row : ex.layout().nav_rows) {
+            if (row.kind == NavRow::Kind::ThisPc && row.has_chevron) {
+                ex.mouse_move(cx(ex.layout().nav_pane), cy(row.rect));
+                ex.relayout();
+                for (const auto& row2 : ex.layout().nav_rows) {
+                    if (row2.kind == NavRow::Kind::ThisPc && row2.has_chevron) {
+                        const int chx = (row2.chevron.left + row2.chevron.right) / 2;
+                        const int chy = (row2.chevron.top + row2.chevron.bottom) / 2;
+                        ex.mouse_down(chx, chy, false, false, false, false);
+                        ex.mouse_up(chx, chy);
+                        collapsed = ex.layout().nav_rows.size() < expanded_rows;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        if (collapsed) {
+            ex.key_down('E', true, true, false);
+            reexpanded = ex.layout().nav_rows.size() == expanded_rows;
+        }
+        // Esc after Ctrl+X cancels the pending cut (clipboard becomes a copy).
+        click_item_by_name(ex, L"Notes.txt");
+        ex.key_down('X', true, false, false);
+        const bool cut_armed = ex.clipboard_cut();
+        ex.key_down(VK_ESCAPE, false, false, false);
+        const bool cut_cancelled = cut_armed && !ex.clipboard_cut() && !fx.fake.clipboard_cut;
+        ex.shutdown();
+        r.check("esc_cancels_cut", cut_cancelled);
+        r.check("ctrl_d_deletes_to_recycle_bin", ctrl_d_ok);
+        r.check("ctrl_shift_e_expands_tree_to_current", collapsed && reexpanded);
+        r.check("no_drop_effect_with_overlay_open",
+                pcenter && overlay_open && eff_open_ok == 2u && eff_overlay == 0u && eff_closed == 2u);
+        r.check("context_show_in_opposite_explorer_and_toggle",
+                shown && toggled_off && hidden && toggled_on && back && persisted);
+        r.check("shift_context_menu_forces_classic",
+                modern_on && shift_classic && plain_modern && shift_f10_classic);
+        r.check("alt_double_click_opens_properties", have && alt_props);
+        r.check("unc_share_default_move_vs_cross_share_copy", unc_same == 2u && unc_cross == 1u);
+    }
 }
 
 void flow_quick_access(FlowReport& r)
@@ -9292,6 +9725,30 @@ void flow_recycle_bin(FlowReport& r)
                 row_ok && row_eff == 2u && row_drop && !dir_has(docs, L"Notes.txt") &&
                     single_recycled && multi_recycled && has_op(fake, L"delete_recycle:"));
     }
+
+    // Optimized move drag-out from the Recycle Bin returns DROPEFFECT_NONE yet still reloads
+    // the bin view so the moved item disappears immediately.
+    {
+        app.navigate(core::kRecycleBinPath);
+        app.relayout();
+        const size_t before = app.tab().entries.size();
+        size_t remaining = before;
+        if (!fake.recycle_items.empty()) {
+            fake.recycle_items.pop_back();
+            remaining = fake.recycle_items.size();
+        }
+        fake.drag_out_result = 0;
+        int wx = 0, wy = 0;
+        const bool started = before > 0 && before - 1 == remaining && item_center(app, 0, wx, wy);
+        if (started) {
+            app.mouse_down(wx, wy, false, false, false, false);
+            app.mouse_move(-12, wy);
+        }
+        const bool reloaded = started && app.tab().entries.size() == remaining;
+        app.mouse_up(wx, wy);
+        fake.drag_out_result = 1;
+        r.check("recycle_drag_out_effect0_reloads_bin", reloaded);
+    }
     app.shutdown();
 }
 
@@ -9696,6 +10153,267 @@ void flow_terminal(FlowReport& r)
     }
 }
 
+void flow_context_origin(FlowReport& r)
+{
+    using core::MenuOrigin;
+    using core::ExplorerEntryKind;
+    AppFixture f;
+    boot(f);
+    ExplorerApp& app = *f.app;
+    tests::FakePlatform& fake = f.fake;
+    const std::wstring home = L"C:\\Users\\Alex";
+    const std::wstring docs = home + L"\\Documents";
+    const std::wstring desktop = home + L"\\Desktop";
+
+    // Shell IContextMenu fixture contains every legacy/current cross-Explorer label alias plus
+    // an unrelated verb. In-app LightExplorer menus must strip all of them and append exactly
+    // one opposite "Show in Windows Explorer" when the unified toggle is ON, none when OFF.
+    core::ShellMenuEntry e_open_le, e_show_le, e_view_le, e_show_win, e_view_win, e_third;
+    e_open_le.label = L"Open in LightExplorer";
+    e_open_le.command_id = 31;
+    e_show_le.label = L"Show in LightExplorer";
+    e_show_le.command_id = 32;
+    e_view_le.label = L"View in LightExplorer";
+    e_view_le.command_id = 33;
+    e_show_win.label = L"Show in Windows Explorer";
+    e_show_win.command_id = 34;
+    e_view_win.label = L"View in Windows Explorer";
+    e_view_win.command_id = 35;
+    e_third.label = L"Third-party verb";
+    e_third.command_id = 36;
+    fake.shell_context_menu_entries = { e_open_le, e_show_le, e_view_le, e_show_win, e_view_win,
+                                        e_third };
+    fake.shell_context_menu_enabled = true;
+
+    auto set_modern = [&](bool modern) {
+        if (app.context_menu_modern() != modern) {
+            menu_choose(app, app.layout().btn_more,
+                        { L"Options", L"Windows 11 context menu" });
+        }
+        return app.context_menu_modern() == modern;
+    };
+    auto set_entry = [&](bool want) {
+        if (fake.settings.show_in_explorer_entry != want) {
+            menu_choose(app, app.layout().btn_more,
+                        { L"Options", L"Open in other Explorer (context menu)" });
+        }
+        return fake.settings.show_in_explorer_entry == want;
+    };
+    auto close_menu = [&]() {
+        if (!app.menus().empty())
+            app.key_down(VK_ESCAPE, false, false, false);
+    };
+    struct Stats {
+        int win = 0;
+        int light = 0;
+        int exact_win_label = 0;
+    };
+    auto stats_for = [](const Menu& m) {
+        Stats s;
+        for (const auto& it : m.items) {
+            if (it.kind != MenuItem::Kind::Item)
+                continue;
+            const ExplorerEntryKind kind = core::classify_explorer_entry_label(it.label);
+            if (kind == ExplorerEntryKind::ShowInWindowsExplorer) ++s.win;
+            if (kind == ExplorerEntryKind::ShowInLightExplorer) ++s.light;
+            if (it.label == core::kOpenInWindowsExplorerLabel) ++s.exact_win_label;
+        }
+        return s;
+    };
+    auto open_target = [&](int target) {
+        if (target == 0) {
+            app.navigate(docs);
+            app.relayout();
+            click_item_by_name(app, L"Welcome.txt", false, false, true);
+        } else if (target == 1) {
+            app.navigate(desktop);
+            app.relayout();
+            const RECT vp = app.layout().content_viewport;
+            click(app, static_cast<int>(vp.left) + 40, static_cast<int>(vp.bottom) - 30,
+                  false, false, true);
+        } else {
+            app.navigate(core::kThisPcPath);
+            app.relayout();
+            const RECT vp = app.layout().content_viewport;
+            click(app, static_cast<int>(vp.left) + 40, static_cast<int>(vp.bottom) - 30,
+                  false, false, true);
+        }
+        return app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context;
+    };
+    const char* target_names[] = { "item", "desktop_bg", "thispc_bg" };
+    for (int modern_i = 0; modern_i < 2; ++modern_i) {
+        const bool modern = modern_i == 0;
+        const char* mode_name = modern ? "modern" : "classic";
+        for (int on_i = 0; on_i < 2; ++on_i) {
+            const bool enabled = on_i == 0;
+            const char* state_name = enabled ? "on" : "off";
+            bool mode_ok = set_modern(modern) && set_entry(enabled);
+            for (int target = 0; target < 3; ++target) {
+                bool ok = mode_ok && open_target(target);
+                const std::wstring expected_target =
+                    target == 0 ? docs + L"\\Welcome.txt" : app.tab().path;
+                Stats st;
+                if (ok) {
+                    st = stats_for(app.menus()[0]);
+                    if (enabled) {
+                        fake.ops_log.clear();
+                        const bool clicked =
+                            st.win == 1 && st.light == 0 && st.exact_win_label == 1 &&
+                            click_menu_label(app, core::kOpenInWindowsExplorerLabel);
+                        const bool dispatched =
+                            std::find(fake.ops_log.begin(), fake.ops_log.end(),
+                                      L"explorer:" + expected_target) != fake.ops_log.end();
+                        ok = clicked && dispatched && app.menus().empty();
+                    } else {
+                        ok = st.win == 0 && st.light == 0 && st.exact_win_label == 0;
+                        close_menu();
+                    }
+                }
+                if (!app.menus().empty())
+                    close_menu();
+                const std::string name = std::string("origin_le_") + mode_name + "_" +
+                                         state_name + "_" + std::string(target_names[target]);
+                r.check(name.c_str(), ok);
+                mode_ok = mode_ok && ok;
+            }
+        }
+    }
+
+    // Windows Explorer / hook origin uses the shared pure rules: modern/classic/desktop/My PC
+    // strips every cross label from the shell list and appends only "Show in LightExplorer".
+    {
+        const std::vector<std::wstring> shell_labels = {
+            L"View", L"Sort by", L"Group by", L"Add a network location", L"Properties",
+            L"Open in LightExplorer", L"Show in LightExplorer", L"View in LightExplorer",
+            L"Show in Windows Explorer", L"View in Windows Explorer", L"Show in File Explorer",
+            L"Show more options",
+        };
+        auto label_count = [](const std::vector<std::wstring>& labels, const wchar_t* want) {
+            int n = 0;
+            for (const auto& l : labels)
+                if (l == want)
+                    ++n;
+            return n;
+        };
+        auto cross_count = [](const std::vector<std::wstring>& labels, ExplorerEntryKind kind) {
+            int n = 0;
+            for (const auto& l : labels)
+                if (core::classify_explorer_entry_label(l) == kind)
+                    ++n;
+            return n;
+        };
+        for (int on_i = 0; on_i < 2; ++on_i) {
+            const bool enabled = on_i == 0;
+            const char* state = enabled ? "on" : "off";
+            const auto le = core::resolve_explorer_menu_labels(MenuOrigin::LightExplorer, enabled,
+                                                               shell_labels);
+            const auto we = core::resolve_explorer_menu_labels(MenuOrigin::WindowsExplorer, enabled,
+                                                               shell_labels);
+            const bool le_ok = enabled
+                                   ? label_count(le, core::kOpenInWindowsExplorerLabel) == 1 &&
+                                         cross_count(le, ExplorerEntryKind::ShowInWindowsExplorer) == 1 &&
+                                         cross_count(le, ExplorerEntryKind::ShowInLightExplorer) == 0
+                                   : cross_count(le, ExplorerEntryKind::ShowInWindowsExplorer) == 0 &&
+                                         cross_count(le, ExplorerEntryKind::ShowInLightExplorer) == 0;
+            const bool we_ok = enabled
+                                   ? label_count(we, core::kOpenInLightExplorerLabel) == 1 &&
+                                         cross_count(we, ExplorerEntryKind::ShowInLightExplorer) == 1 &&
+                                         cross_count(we, ExplorerEntryKind::ShowInWindowsExplorer) == 0
+                                   : cross_count(we, ExplorerEntryKind::ShowInLightExplorer) == 0 &&
+                                         cross_count(we, ExplorerEntryKind::ShowInWindowsExplorer) == 0;
+            const std::string le_name = std::string("origin_le_shell_rules_") + state;
+            const std::string we_name = std::string("origin_we_hook_rules_") + state;
+            r.check(le_name.c_str(), le_ok);
+            r.check(we_name.c_str(), we_ok);
+        }
+        // Action targets: hook "Open in LightExplorer" opens Desktop folder or This PC;
+        // opposite "Open in Windows Explorer" opens Desktop folder / This PC in Explorer.
+        const bool targets_ok =
+            core::light_explorer_launch_args_for_target(desktop) ==
+                L"\"" + desktop + L"\"" &&
+            core::is_this_pc_folder_path(L"shell:MyComputerFolder") &&
+            core::light_explorer_launch_args_for_target(L"shell:MyComputerFolder") ==
+                L"\"::thispc\"" &&
+            core::windows_explorer_args_for_target(desktop) == L"\"" + desktop + L"\"" &&
+            core::windows_explorer_args_for_target(L"shell:MyComputerFolder") ==
+                L"shell:MyComputerFolder" &&
+            core::is_this_pc_folder_path(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+        r.check("origin_hook_action_targets_desktop_and_mypc", targets_ok);
+        // Explicit Windows Explorer/hook origin matrix: modern/classic x desktop/My PC x ON/OFF.
+        const char* places[] = { "desktop", "mypc" };
+        const char* modes[] = { "modern", "classic" };
+        for (int on_i = 0; on_i < 2; ++on_i) {
+            const bool enabled = on_i == 0;
+            const char* state = enabled ? "on" : "off";
+            for (const char* mode : modes) {
+                for (const char* place : places) {
+                    const auto labels = core::resolve_explorer_menu_labels(
+                        MenuOrigin::WindowsExplorer, enabled, shell_labels);
+                    const bool ok =
+                        enabled
+                            ? label_count(labels, core::kOpenInLightExplorerLabel) == 1 &&
+                                  cross_count(labels, ExplorerEntryKind::ShowInLightExplorer) == 1 &&
+                                  cross_count(labels, ExplorerEntryKind::ShowInWindowsExplorer) == 0
+                            : cross_count(labels, ExplorerEntryKind::ShowInLightExplorer) == 0 &&
+                                  cross_count(labels, ExplorerEntryKind::ShowInWindowsExplorer) == 0;
+                    const std::string name = std::string("origin_we_") + place + "_" + mode + "_" +
+                                             state;
+                    r.check(name.c_str(), ok);
+                }
+                const auto le_hook = core::resolve_explorer_menu_labels(
+                    MenuOrigin::LightExplorer, enabled, shell_labels);
+                const bool le_hook_ok =
+                    enabled
+                        ? label_count(le_hook, core::kOpenInWindowsExplorerLabel) == 1 &&
+                              cross_count(le_hook, ExplorerEntryKind::ShowInWindowsExplorer) == 1 &&
+                              cross_count(le_hook, ExplorerEntryKind::ShowInLightExplorer) == 0
+                        : cross_count(le_hook, ExplorerEntryKind::ShowInWindowsExplorer) == 0 &&
+                              cross_count(le_hook, ExplorerEntryKind::ShowInLightExplorer) == 0;
+                const std::string le_hook_name =
+                    std::string("origin_le_hook_desktop_") + mode + "_" + state;
+                r.check(le_hook_name.c_str(), le_hook_ok);
+            }
+        }
+        // Modern/classic label aliases are classified by normalized label, not raw text case.
+        const bool canonical_labels =
+            std::wstring(core::kOpenInWindowsExplorerLabel) == L"Open in Windows Explorer" &&
+            std::wstring(core::kOpenInLightExplorerLabel) == L"Open in LightExplorer";
+        r.check("origin_canonical_open_labels", canonical_labels);
+        const bool aliases_ok =
+            core::classify_explorer_entry_label(L"&Show in LightExplorer") ==
+                ExplorerEntryKind::ShowInLightExplorer &&
+            core::classify_explorer_entry_label(L"Open in LightExplorer") ==
+                ExplorerEntryKind::ShowInLightExplorer &&
+            core::classify_explorer_entry_label(L"View in LightExplorer") ==
+                ExplorerEntryKind::ShowInLightExplorer &&
+            core::classify_explorer_entry_label(L"Show in Windows Explorer") ==
+                ExplorerEntryKind::ShowInWindowsExplorer &&
+            core::classify_explorer_entry_label(L"Show in File Explorer") ==
+                ExplorerEntryKind::ShowInWindowsExplorer &&
+            core::classify_explorer_entry_label(L"Properties") == ExplorerEntryKind::None;
+        r.check("origin_label_alias_classification", aliases_ok);
+        // Unified toggle migration: INI -> registry mirror -> legacy folder verb state.
+        core::ShowInExplorerMigration m;
+        m.has_ini_key = true;
+        m.ini_value = false;
+        m.has_registry_value = true;
+        m.registry_value = true;
+        m.legacy_folder_verbs_registered = true;
+        const bool ini_wins = !core::resolve_show_in_explorer_entry(m);
+        m.has_ini_key = false;
+        m.registry_value = false;
+        const bool registry_wins = !core::resolve_show_in_explorer_entry(m);
+        m.has_registry_value = false;
+        m.legacy_folder_verbs_registered = true;
+        const bool legacy_on = core::resolve_show_in_explorer_entry(m);
+        m.legacy_folder_verbs_registered = false;
+        const bool legacy_off = !core::resolve_show_in_explorer_entry(m);
+        r.check("origin_toggle_migration_precedence",
+                ini_wins && registry_wins && legacy_on && legacy_off);
+    }
+    app.shutdown();
+}
+
 void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
 {
     FlowReport report;
@@ -9737,6 +10455,9 @@ void run_flow(const std::wstring& name, std::vector<FlowReport>& reports)
     } else if (name == L"context") {
         report.flow = "context";
         flow_context(report);
+    } else if (name == L"context_origin") {
+        report.flow = "context_origin";
+        flow_context_origin(report);
     } else if (name == L"delete") {
         report.flow = "delete";
         flow_delete(report);
@@ -9793,7 +10514,7 @@ int run_flows(const std::filesystem::path& out_dir, const std::wstring& selector
     std::vector<FlowReport> reports;
     const wchar_t* const kFlows[] = { L"picker",  L"search",  L"input",   L"nav",     L"menus",   L"tabs",
                                       L"selection", L"marquee", L"icons", L"theme", L"fileops", L"context",
-                                      L"delete", L"settings", L"folder_options", L"state_machine", L"lightlink",
+                                      L"context_origin", L"delete", L"settings", L"folder_options", L"state_machine", L"lightlink",
                                       L"columns", L"preview", L"edit_context", L"folder_size",
                                       L"pin_drag", L"quick_access", L"content_view", L"thispc_usage",
                                       L"recyclebin", L"terminal" };

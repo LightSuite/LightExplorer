@@ -197,8 +197,10 @@ std::wstring normalize_path_lexical(const std::wstring& path)
         if (ch == L'/')
             ch = L'\\';
         if (ch == L'\\' && !out.empty() && out.back() == L'\\') {
-            if (unc && out.size() == 1)
-                continue;  // keep the leading double backslash of UNC paths
+            if (unc && out.size() == 1) {
+                out.push_back(ch);  // preserve the leading double backslash of UNC paths
+                continue;
+            }
             continue;
         }
         out.push_back(ch);
@@ -1650,6 +1652,7 @@ std::wstring settings_serialize(const Settings& input)
     line(L"compact_view", std::to_wstring(b(s.compact_view)));
     line(L"item_check_boxes", std::to_wstring(b(s.item_check_boxes)));
     line(L"context_menu_modern", std::to_wstring(b(s.context_menu_modern)));
+    line(L"show_in_explorer_entry", std::to_wstring(b(s.show_in_explorer_entry)));
     line(L"details_pane", std::to_wstring(b(s.details_pane)));
     line(L"preview_pane", std::to_wstring(b(s.preview_pane)));
     line(L"show_in_taskbar", std::to_wstring(b(s.show_in_taskbar)));
@@ -1772,6 +1775,7 @@ Settings settings_parse(const std::wstring& text)
         else if (key == L"compact_view") s.compact_view = to_int(value, 0) != 0;
         else if (key == L"item_check_boxes") s.item_check_boxes = to_int(value, 0) != 0;
         else if (key == L"context_menu_modern") s.context_menu_modern = to_int(value, 0) != 0;
+        else if (key == L"show_in_explorer_entry") s.show_in_explorer_entry = to_int(value, 1) != 0;
         else if (key == L"details_pane") s.details_pane = to_int(value, 0) != 0;
         else if (key == L"preview_pane") s.preview_pane = to_int(value, 0) != 0;
         else if (key == L"show_in_taskbar") s.show_in_taskbar = to_int(value, 1) != 0;

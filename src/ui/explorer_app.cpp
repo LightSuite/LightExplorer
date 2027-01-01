@@ -1,4 +1,5 @@
 #include "explorer_app.h"
+#include "core/explorer_context.h"
 
 #include <algorithm>
 #include <cmath>
@@ -123,6 +124,7 @@ void ExplorerApp::initialize(bool fresh_window)
     compact_view_ = s.compact_view;
     item_check_boxes_ = s.item_check_boxes;
     context_menu_modern_ = s.context_menu_modern;
+    show_in_explorer_entry_ = s.show_in_explorer_entry;
     preview_pane_ = s.preview_pane;
     details_pane_ = s.details_pane && !preview_pane_;
     show_in_taskbar_ = s.show_in_taskbar;
@@ -443,6 +445,7 @@ core::Settings ExplorerApp::current_settings() const
     s.compact_view = compact_view_;
     s.item_check_boxes = item_check_boxes_;
     s.context_menu_modern = context_menu_modern_;
+    s.show_in_explorer_entry = show_in_explorer_entry_;
     s.details_pane = details_pane_;
     s.preview_pane = preview_pane_;
     s.show_in_taskbar = show_in_taskbar_;
@@ -570,6 +573,7 @@ void ExplorerApp::reset_pointer_state()
     marquee_right_ = false;
     marquee_base_.clear();
     marquee_additive_ = false;
+    marquee_xor_ = false;
     header_press_active_ = false;
     header_drag_active_ = false;
     header_drop_index_ = -1;
@@ -584,6 +588,7 @@ void ExplorerApp::reset_pointer_state()
     item_drag_over_recycle_ = false;
     item_drag_item_ = -1;
     item_drag_deferred_collapse_ = false;
+    item_drag_deferred_toggle_ = false;
     item_drag_single_open_ = false;
     item_drag_right_ = false;
     item_drag_paths_.clear();
@@ -607,12 +612,21 @@ void ExplorerApp::cancel_item_drag()
 {
     if (!item_drag_pending_ && !item_drag_active_)
         return;
+    // Restore the pre-gesture selection captured when the drag was armed.
+    if (!tabs_.empty() && !item_drag_base_selection_.empty()) {
+        TabState& t = tab();
+        t.selected = item_drag_base_selection_;
+        t.selected.resize(t.arrangement.items.size(), 0);
+        t.anchor = item_drag_base_anchor_;
+        update_preview_text();
+    }
     item_drag_pending_ = false;
     item_drag_active_ = false;
     item_drag_over_sidebar_ = false;
     item_drag_over_recycle_ = false;
     item_drag_item_ = -1;
     item_drag_deferred_collapse_ = false;
+    item_drag_deferred_toggle_ = false;
     item_drag_single_open_ = false;
     item_drag_right_ = false;
     item_drag_paths_.clear();
@@ -620,6 +634,7 @@ void ExplorerApp::cancel_item_drag()
     item_drag_base_anchor_ = -1;
     item_drop_index_ = -1;
     item_drop_y_ = -1;
+    relayout();
     invalidate();
 }
 
@@ -4135,6 +4150,45 @@ bool ExplorerApp::drop_target_is_recycle_at(int x, int y) const
     return true;
 }
 
+ExplorerApp::NavDropMode ExplorerApp::nav_drop_target_at(int x, int y,
+                                                        std::wstring* folder) const
+{
+    if (tabs_.empty() || !show_nav_pane_ || picker_mode_ != 0)
+        return NavDropMode::None;
+    const RECT nav = layout_.nav_pane;
+    if (x < nav.left || x >= nav.right || y < nav.top || y >= nav.bottom)
+        return NavDropMode::None;
+    if (nav_recycle_row_at(x, y))
+        return NavDropMode::None;  // Recycle Bin is handled before this helper.
+    const NavRow* hit = nullptr;
+    for (const auto& row : layout_.nav_rows) {
+        if (x >= row.rect.left && x < row.rect.right && y >= row.rect.top && y < row.rect.bottom) {
+            hit = &row;
+            break;
+        }
+    }
+    if (hit) {
+        const bool quick = hit->kind == NavRow::Kind::Quick;
+        const int edge = std::max(S(3), S(5));
+        const int top_dist = y - static_cast<int>(hit->rect.top);
+        const int bottom_dist = static_cast<int>(hit->rect.bottom) - 1 - y;
+        if (quick && (top_dist <= edge || bottom_dist <= edge))
+            return NavDropMode::Pin;
+        const bool virtual_path = hit->path.size() >= 2 && hit->path[0] == L':' && hit->path[1] == L':';
+        const bool folder_row = !hit->path.empty() && !core::is_this_pc(hit->path) && !virtual_path &&
+                                !core::is_recycle_bin_path(hit->path) && !(quick && hit->is_file);
+        if (folder_row) {
+            if (folder)
+                *folder = hit->path;
+            return NavDropMode::Folder;
+        }
+        if (quick)
+            return NavDropMode::Pin;  // Pinned file row: keep pin/drop-edge behavior.
+        return NavDropMode::None;
+    }
+    return NavDropMode::Pin;  // Gap between rows/empty pane area: insertion slot.
+}
+
 bool ExplorerApp::drop_destination_at(int x, int y, std::wstring* dest) const
 {
     auto in_rect = [](const RECT& r, int px, int py) {
@@ -4168,29 +4222,41 @@ bool ExplorerApp::drop_destination_at(int x, int y, std::wstring* dest) const
 }
 
 uint32_t ExplorerApp::drop_effect_at(int x, int y, uint32_t allowed_effects, bool ctrl,
-                                     bool shift, const std::vector<std::wstring>& sources) const
+                                     bool shift, const std::vector<std::wstring>& sources,
+                                     bool alt) const
 {
     constexpr uint32_t kCopy = 1;
     constexpr uint32_t kMove = 2;
     constexpr uint32_t kLink = 4;
     if (tabs_.empty() || allowed_effects == 0)
         return 0;
+    // Never accept a drop behind an open menu/overlay/dialog (Windows returns DROPEFFECT_NONE).
+    if (!menus_.empty() || settings_active_ || columns_dialog_active_ || folder_options_active_ ||
+        picker_mode_ != 0 || picker_overwrite_active_ || picker_help_active_)
+        return 0;
     if (drop_target_is_recycle_at(x, y))
         return (allowed_effects & kMove) ? kMove : 0;
-    const RECT nav = layout_.nav_pane;
-    if (show_nav_pane_ && x >= nav.left && x < nav.right && y >= nav.top && y < nav.bottom) {
-        // Dropping over the navigation pane pins to Quick access: show the copy/link cursor.
+    std::wstring dest;
+    const NavDropMode nav_mode = nav_drop_target_at(x, y, &dest);
+    if (nav_mode == NavDropMode::Pin) {
+        // Dropping on a Quick access insertion edge pins to Quick access: copy/link cursor.
         return (allowed_effects & kCopy) ? kCopy : 0;
     }
-    std::wstring dest;
-    if (!drop_destination_at(x, y, &dest))
-        return 0;
+    if (nav_mode == NavDropMode::None) {
+        // Content targets (and drop_destination_at rejections). A pointer inside the nav pane
+        // without a target must not fall through to the content viewport behind it.
+        const RECT nav = layout_.nav_pane;
+        if (show_nav_pane_ && x >= nav.left && x < nav.right && y >= nav.top && y < nav.bottom)
+            return 0;
+        if (!drop_destination_at(x, y, &dest))
+            return 0;
+    }
     const bool can_copy = (allowed_effects & kCopy) != 0;
     const bool can_move = (allowed_effects & kMove) != 0;
     const bool can_link = (allowed_effects & kLink) != 0;
     if (!can_copy && !can_move && !can_link)
         return 0;
-    if (ctrl && shift && can_link)
+    if ((alt || (ctrl && shift)) && can_link)
         return kLink;
     if (ctrl && can_copy)
         return kCopy;
@@ -4200,6 +4266,14 @@ uint32_t ExplorerApp::drop_effect_at(int x, int y, uint32_t allowed_effects, boo
         auto drive_key = [](const std::wstring& path) {
             if (path.size() >= 2 && path[1] == L':')
                 return core::to_lower(path.substr(0, 2));
+            if (path.rfind(L"\\\\", 0) == 0) {
+                // UNC: same-drive means same \\server\share root, not the whole path.
+                const size_t s1 = path.find(L'\\', 2);
+                if (s1 != std::wstring::npos && s1 + 1 < path.size()) {
+                    const size_t s2 = path.find(L'\\', s1 + 1);
+                    return core::to_lower(path.substr(0, s2 == std::wstring::npos ? path.size() : s2));
+                }
+            }
             return core::to_lower(path);
         };
         // Same-drive moves, cross-drive copies (Windows default); fall back to the current folder
@@ -4243,12 +4317,14 @@ bool ExplorerApp::start_file_drag(int x, int y)
     item_drag_over_recycle_ = false;
     item_drag_item_ = -1;
     item_drag_deferred_collapse_ = false;
+    item_drag_deferred_toggle_ = false;
     item_drag_single_open_ = false;
     item_drag_right_ = false;
     marquee_active_ = false;
     marquee_right_ = false;
     marquee_base_.clear();
     marquee_additive_ = false;
+    marquee_xor_ = false;
     item_drop_index_ = -1;
     item_drop_y_ = -1;
     item_drag_paths_.clear();
@@ -4261,14 +4337,16 @@ bool ExplorerApp::start_file_drag(int x, int y)
     update_preview_text();
     relayout();
     invalidate();
-    const uint32_t allowed = right_drag ? (1u | 2u | 4u) : (1u | 2u);
+    // Left and right drags both offer copy/move/link so Ctrl+Shift or Alt creates shortcuts
+    // in other apps (Shell IDList Array advertises LINK).
+    const uint32_t allowed = 1u | 2u | 4u;
     const uint32_t effect = platform_.drag_files_out_ext(paths, allowed, right_drag);
     mouse_ = { x, y };
     hover_ = hit_test(x, y);
     // Dragging a Recycle Bin item out restores/moves it out of the bin on drop; reload the bin
     // view so the item disappears immediately like Explorer instead of staying listed stale.
-    if (from_recycle && effect != 0 && !tabs_.empty() &&
-        core::is_recycle_bin_path(tab().path)) {
+    // Reload even when effect == 0: an optimized move reports DROPEFFECT_NONE to the source.
+    if (from_recycle && !tabs_.empty() && core::is_recycle_bin_path(tab().path)) {
         const int old_scroll = tab().scroll_y;
         load_tab(active_);
         if (!tabs_.empty()) {
@@ -4412,9 +4490,18 @@ void ExplorerApp::show_right_drag_drop_menu(const std::vector<std::wstring>& pat
         right_drag_drop_recycle_ = true;
     } else if (show_nav_pane_ && x >= layout_.nav_pane.left && x < layout_.nav_pane.right &&
                y >= layout_.nav_pane.top && y < layout_.nav_pane.bottom) {
-        int line_y = -1;
-        right_drag_drop_index_ = quick_drop_index_for_y(y, std::wstring(), &line_y);
-        right_drag_drop_sidebar_ = true;
+        std::wstring nav_dest;
+        const NavDropMode nav_mode = nav_drop_target_at(x, y, &nav_dest);
+        if (nav_mode == NavDropMode::Folder) {
+            right_drag_drop_dest_ = nav_dest;
+        } else if (nav_mode == NavDropMode::Pin) {
+            int line_y = -1;
+            right_drag_drop_index_ = quick_drop_index_for_y(y, std::wstring(), &line_y);
+            right_drag_drop_sidebar_ = true;
+        } else {
+            right_drag_drop_paths_.clear();
+            return;
+        }
     } else {
         std::wstring dest;
         if (!drop_destination_at(x, y, &dest)) {
@@ -4436,15 +4523,27 @@ bool ExplorerApp::drop_external_paths_at(const std::vector<std::wstring>& paths,
             return false;
         return recycle_drop_paths(paths);
     }
-    const RECT nav = layout_.nav_pane;
-    if (show_nav_pane_ && x >= nav.left && x < nav.right && y >= nav.top && y < nav.bottom) {
-        int line_y = -1;
-        const int slot = quick_drop_index_for_y(y, std::wstring(), &line_y);
-        return pin_paths(paths, slot) > 0;
+    if (show_nav_pane_ && x >= layout_.nav_pane.left && x < layout_.nav_pane.right &&
+        y >= layout_.nav_pane.top && y < layout_.nav_pane.bottom) {
+        std::wstring nav_dest;
+        const NavDropMode nav_mode = nav_drop_target_at(x, y, &nav_dest);
+        if (nav_mode == NavDropMode::Folder) {
+            if (effect == 4u)
+                return create_shortcuts_in_folder(paths, nav_dest);
+            return apply_drop_to_folder(paths, nav_dest, effect);
+        }
+        if (nav_mode == NavDropMode::Pin) {
+            int line_y = -1;
+            const int slot = quick_drop_index_for_y(y, std::wstring(), &line_y);
+            return pin_paths(paths, slot) > 0;
+        }
+        return false;
     }
     std::wstring dest;
     if (!drop_destination_at(x, y, &dest))
         return false;
+    if (effect == 4u)
+        return create_shortcuts_in_folder(paths, dest);
     return apply_drop_to_folder(paths, dest, effect);
 }
 
@@ -5739,9 +5838,6 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
         add(L"Refresh", Command::MoreRefresh);
         add(L"Open in Windows Explorer", Command::MoreOpenInExplorer);
         add_sep();
-        add(L"Add 'Open in LightExplorer' to folder menu", Command::MoreFolderVerb,
-            IconId::None, platform_.shell_folder_verb_registered(), false, walls_ok);
-        items.back().toggle = true;
         add(L"Use LightExplorer as default file manager", Command::MoreDefaultManager,
             IconId::None, platform_.shell_default_manager(), false, walls_ok);
         items.back().toggle = true;
@@ -5750,6 +5846,11 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
         items.back().toggle = true;
         add(L"Windows 11 context menu", Command::ToggleContextMenuModern,
             IconId::None, context_menu_modern_, false, true);
+        items.back().toggle = true;
+        // Single unified Explorer-context toggle: registers the canonical "Open in LightExplorer"
+        // shell verb for Windows Explorer and shows the opposite "Open in Windows Explorer" in-app.
+        add(L"Open in other Explorer (context menu)", Command::MoreShowInExplorerEntry,
+            IconId::None, show_in_explorer_entry_, false, walls_ok);
         items.back().toggle = true;
         break;
     }
@@ -5791,6 +5892,11 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                 add_sep();
                 add(L"Delete permanently", Command::CtxDeleteRecycle,
                     modern_context ? IconId::CmdDelete : IconId::None);
+            }
+            if (show_in_explorer_entry_) {
+                add_sep();
+                add(core::kOpenInWindowsExplorerLabel, Command::CtxShowInExplorer,
+                    modern_context ? IconId::CtxOpen : IconId::None);
             }
             break;
         }
@@ -5857,6 +5963,26 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
             if (!items.empty())
                 add_sep();
             add(L"Show more options", Command::CtxShowMoreOptions, IconId::CtxShowMore);
+        };
+        // LightExplorer opens this menu: the opposite Explorer entry is "Open in Windows
+        // Explorer" only; every cross-Explorer shell verb is stripped so duplicates never show.
+        auto append_show_windows_explorer = [&]() {
+            if (!show_in_explorer_entry_)
+                return;
+            if (!items.empty())
+                add_sep();
+            add(core::kOpenInWindowsExplorerLabel, Command::CtxShowInExplorer,
+                modern_context ? IconId::CtxOpen : IconId::None);
+        };
+        auto strip_opposite_explorer_entry = [](std::vector<MenuItem>& list) {
+            // Remove EVERY cross-Explorer entry (legacy and current aliases from shell verbs)
+            // so the owner appends exactly one opposite entry when enabled.
+            list.erase(std::remove_if(list.begin(), list.end(),
+                                      [](const MenuItem& it) {
+                                          return it.kind == MenuItem::Kind::Item &&
+                                                 core::is_cross_explorer_entry_label(it.label);
+                                      }),
+                       list.end());
         };
         // Win11 modern file menu is curated, not the classic verb dump: top-bar commands
         // (Cut/Copy/Rename/Share/Delete) and classic-only verbs (Send to/Create shortcut/
@@ -5935,6 +6061,7 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
             std::vector<MenuItem> shell_items;
             if (shell_menu_active_ && !shell_entries_.empty()) {
                 convert_shell_menu_entries(shell_entries_, shell_items, {});
+                strip_opposite_explorer_entry(shell_items);
                 trim_separators(shell_items);
             }
             auto label_eq = [](const std::wstring& a, const wchar_t* b) {
@@ -6037,6 +6164,7 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                     add_sep();
                     for (auto& it : middle) items.push_back(std::move(it));
                 }
+                append_show_windows_explorer();
                 append_show_more_options();
                 break;
             }
@@ -6058,10 +6186,12 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
             append_group(give_items);
             append_group(new_items);
             append_group(prop_items);
+            append_show_windows_explorer();
             break;
         }
         if (shell_menu_active_ && !shell_entries_.empty()) {
             convert_shell_menu_entries(shell_entries_, items, {});
+            strip_opposite_explorer_entry(items);
             trim_separators(items);
             // Double-click/default action "Open" belongs first and bold in the classic menu.
             for (size_t oi = 0; oi < items.size(); ++oi) {
@@ -6080,7 +6210,10 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                 if (modern_context) {
                     simplify_modern_file(items);
                     decorate_modern_items(items);
+                    append_show_windows_explorer();
                     append_show_more_options();
+                } else {
+                    append_show_windows_explorer();
                 }
                 break;
             }
@@ -6152,7 +6285,10 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
         if (modern_context) {
             simplify_modern_file(items);
             decorate_modern_items(items);
+            append_show_windows_explorer();
             append_show_more_options();
+        } else {
+            append_show_windows_explorer();
         }
         break;
     }
@@ -6476,20 +6612,9 @@ void ExplorerApp::execute_command(Command command, int data)
     case Command::MoreInvert: cmd_invert_selection(); break;
     case Command::MoreRefresh: refresh(); break;
     case Command::MoreOpenInExplorer: show_in_explorer_selected(); break;
-    case Command::MoreFolderVerb: {
-        const bool want = !platform_.shell_folder_verb_registered();
-        const core::OpResult r = platform_.set_shell_integration(want, platform_.shell_default_manager());
-        if (r.ok)
-            set_notice(want ? L"Added 'Open in LightExplorer' to the folder context menu."
-                            : L"Removed 'Open in LightExplorer' from the folder context menu.");
-        else
-            report_operation_error(L"Explorer integration failed",
-                                   r.error.empty() ? L"Could not update the folder context menu." : r.error);
-        break;
-    }
     case Command::MoreDefaultManager: {
         const bool want = !platform_.shell_default_manager();
-        core::OpResult r = platform_.set_shell_integration(platform_.shell_folder_verb_registered(), want);
+        core::OpResult r = platform_.set_shell_integration(show_in_explorer_entry_, want);
         if (r.ok && platform_.shell_default_manager() != want) {
             r.ok = false;
             r.error = L"Windows did not keep the default file manager change.";
@@ -6513,6 +6638,25 @@ void ExplorerApp::execute_command(Command command, int data)
             set_notice(want ? L"LightExplorer is now the default file manager."
                             : L"Restored Windows Explorer as the default file manager.");
         }
+        break;
+    }
+    case Command::MoreShowInExplorerEntry: {
+        const bool want = !show_in_explorer_entry_;
+        const core::OpResult r = platform_.set_shell_integration(want, platform_.shell_default_manager());
+        if (r.ok && want != platform_.shell_folder_verb_registered()) {
+            report_operation_error(L"Explorer integration failed",
+                                   L"Windows did not keep the Explorer context entry change.");
+            break;
+        }
+        if (!r.ok) {
+            report_operation_error(L"Explorer integration failed",
+                                   r.error.empty() ? L"Could not update the Explorer context entry." : r.error);
+            break;
+        }
+        show_in_explorer_entry_ = want;
+        persist_settings();
+        set_notice(want ? L"Explorer context entries enabled."
+                        : L"Explorer context entries disabled.");
         break;
     }
     case Command::MoreShowInTaskbar:

@@ -99,9 +99,9 @@ enum class Command {
     MoreProperties,
     MoreRefresh,
     MoreOpenInExplorer,
-    MoreFolderVerb,
     MoreDefaultManager,
     MoreShowInTaskbar,
+    MoreShowInExplorerEntry,
     CmdExtractAll,
     CmdStatusDetails,
     CmdStatusLarge,
@@ -588,10 +588,12 @@ public:
     // arms or executes single-click point-to-select.
     void mouse_move(int x, int y, bool ctrl = false, bool shift = false, bool from_wheel = false);
     void mouse_leave();
-    void mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click);
+    void mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click,
+                    bool alt = false);
     // `right` selects the right-button release path (held right-drag marquee then menu).
-    void mouse_up(int x, int y, bool right = false, bool ctrl = false, bool shift = false);
-    void mouse_wheel(int delta, bool horizontal = false);
+    void mouse_up(int x, int y, bool right = false, bool ctrl = false, bool shift = false,
+                  bool alt = false);
+    void mouse_wheel(int delta, bool horizontal = false, bool ctrl = false);
     void prewarm_shell_context();
     // Minimized/hidden window: drop warm shell-menu helper processes until the next use.
     void suspend_shell_context();
@@ -846,7 +848,7 @@ public:
                                 uint32_t effect = 1);
     // Effect to display while dragging external files over the window (0 = none).
     uint32_t drop_effect_at(int x, int y, uint32_t allowed_effects, bool ctrl, bool shift,
-                            const std::vector<std::wstring>& sources = {}) const;
+                            const std::vector<std::wstring>& sources = {}, bool alt = false) const;
     // Right-button drag-drop menu (Copy/Move/Create shortcut/Cancel for content targets, Pin
     // here/Cancel for sidebar, Move here/Cancel for Recycle Bin targets).
     void show_right_drag_drop_menu(const std::vector<std::wstring>& paths, int x, int y);
@@ -856,7 +858,7 @@ public:
     bool mouse_captured() const
     {
         return marquee_active_ || nav_resize_active_ || pane_resize_active_ || column_resize_active_ ||
-               hscroll_drag_active_ || scroll_drag_active_ || header_press_active_ ||
+               usage_drag_active_ || hscroll_drag_active_ || scroll_drag_active_ || header_press_active_ ||
                item_drag_pending_ || item_drag_active_ || nav_drag_pending_ || nav_drag_active_ ||
                columns_dialog_pressed_.kind != Hit::Kind::None || pressed_.kind != Hit::Kind::None;
     }
@@ -866,6 +868,8 @@ public:
     // Current rubber-band rectangle in client coordinates (clamped to the content viewport;
     // empty when no marquee is active).
     RECT marquee_rect() const;
+    // Rubber-band rectangle in unclipped content coordinates (independent of scroll offset).
+    RECT marquee_content_rect() const;
     // Ends the rubber band without applying further changes; restores the pre-drag selection
     // when `restore` is true (Esc / capture loss).
     void cancel_marquee();
@@ -1177,6 +1181,10 @@ private:
     bool start_file_drag(int x, int y);
     bool drop_destination_at(int x, int y, std::wstring* dest) const;
     bool nav_recycle_row_at(int x, int y) const;
+    // Navigation-pane drop target: Quick access row edges pin (insertion line); row center
+    // drops into that folder; gaps inside the pane act as a pin slot.
+    enum class NavDropMode { None, Pin, Folder };
+    NavDropMode nav_drop_target_at(int x, int y, std::wstring* folder) const;
     bool drop_target_is_recycle_at(int x, int y) const;
     bool apply_drop_to_folder(const std::vector<std::wstring>& paths, const std::wstring& dest,
                               uint32_t effect);
@@ -1184,7 +1192,7 @@ private:
     bool create_shortcuts_in_folder(const std::vector<std::wstring>& paths,
                                     const std::wstring& dest);
     void arm_item_drag(int x, int y, int hit_index, bool right, bool single_open,
-                       bool deferred_collapse);
+                       bool deferred_collapse, bool deferred_toggle = false);
     void begin_item_drag(int x, int y);
     void cancel_nav_drag();
     void update_nav_drag_drop(int x, int y);
@@ -1201,7 +1209,7 @@ private:
     void update_folder_size_requests();
     void on_folder_size_done(uint64_t generation, const std::wstring& key, core::FolderSizeResult result);
     static std::wstring folder_size_key(const std::wstring& path);
-    void activate_hit(const Hit& hit, bool ctrl, bool shift, bool double_click);
+    void activate_hit(const Hit& hit, bool ctrl, bool shift, bool double_click, bool alt = false);
     void open_menu(MenuKind kind, POINT anchor, bool from_context);
     void open_anchored_menu(MenuKind kind);
     void open_submenu(MenuKind kind, bool focus_first = false, int parent_row = -1, int parent_level = 0);
@@ -1265,6 +1273,7 @@ private:
     bool compact_view_ = false;
     bool item_check_boxes_ = false;
     bool context_menu_modern_ = false;  // Win11 modern context menu (vs classic shell style)
+    bool show_in_explorer_entry_ = true;  // mirrored in HKCU for the Explorer hook DLL
     bool preview_pane_ = false;
     bool details_pane_ = false;
     bool show_in_taskbar_ = true;
@@ -1390,6 +1399,9 @@ private:
     POINT marquee_start_{};
     POINT marquee_end_{};
     bool marquee_additive_ = false;
+    bool marquee_xor_ = false;  // Ctrl marquee: base XOR inside (Shift stays additive).
+    int wheel_accum_v_ = 0;     // Sub-120 high-resolution wheel deltas.
+    int wheel_accum_h_ = 0;
     std::vector<char> marquee_base_;
     bool item_drag_pending_ = false;  // left press on an item, threshold not reached yet
     bool item_drag_active_ = false;   // threshold crossed: floating hint / sidebar drop armed
@@ -1398,6 +1410,7 @@ private:
     POINT item_drag_pos_{};
     int item_drag_item_ = -1;
     bool item_drag_deferred_collapse_ = false;
+    bool item_drag_deferred_toggle_ = false;  // Ctrl press on a selected item: toggle only if no drag.
     bool item_drag_single_open_ = false;  // single-click mode opens on release unless dragged
     bool item_drag_right_ = false;        // right-button drag (OLE right drag / right-drop menu)
     bool item_drag_over_recycle_ = false; // pointer over the sidebar Recycle Bin row

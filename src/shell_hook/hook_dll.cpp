@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <unordered_map>
 
+#include "../core/explorer_context.h"
 #include "../core/menu_timing.h"
 
 namespace {
@@ -79,6 +80,40 @@ bool hooks_enabled()
                                     reinterpret_cast<BYTE*>(&v), &size);
     RegCloseKey(k);
     return r == ERROR_SUCCESS && type == REG_DWORD && v == 1;
+}
+
+// Desktop/Explorer window modern menu hook. Explicit DesktopMenuEnabled wins when present;
+// older installs with only HooksEnabled keep the previous behavior.
+bool desktop_menu_enabled()
+{
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\LightExplorer", 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return false;
+    DWORD v = 0, type = 0, size = sizeof(v);
+    const LONG r = RegQueryValueExW(k, L"DesktopMenuEnabled", nullptr, &type,
+                                    reinterpret_cast<BYTE*>(&v), &size);
+    if (r == ERROR_SUCCESS && type == REG_DWORD) {
+        RegCloseKey(k);
+        return v == 1;
+    }
+    DWORD hv = 0, htype = 0, hsize = sizeof(hv);
+    const LONG hr = RegQueryValueExW(k, L"HooksEnabled", nullptr, &htype,
+                                     reinterpret_cast<BYTE*>(&hv), &hsize);
+    RegCloseKey(k);
+    return hr == ERROR_SUCCESS && htype == REG_DWORD && hv == 1;
+}
+
+// Unified Explorer-context toggle mirrored from LightExplorer settings (default ON).
+bool show_in_explorer_entry_enabled()
+{
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\LightExplorer", 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return true;
+    DWORD v = 1, type = 0, size = sizeof(v);
+    const LONG r = RegQueryValueExW(k, L"ShowInExplorerEntry", nullptr, &type,
+                                    reinterpret_cast<BYTE*>(&v), &size);
+    RegCloseKey(k);
+    return r != ERROR_SUCCESS || type != REG_DWORD || v != 0;
 }
 
 std::wstring module_dir()
@@ -667,11 +702,37 @@ bool patch_iat_for_module(HMODULE mod)
     return changed;
 }
 
-// ---- desktop right-click replacement (only inside explorer.exe) ----
+// ---- desktop / My PC right-click replacement (only inside explorer.exe) ----
 WNDPROC g_defview_orig = nullptr;
 HWND g_defview = nullptr;
 WNDPROC g_desktop_lv_orig = nullptr;
 HWND g_desktop_lv = nullptr;
+struct DefViewHookEntry {
+    HWND hwnd = nullptr;
+    WNDPROC orig = nullptr;
+};
+DefViewHookEntry g_defview_hooks[32]{};
+int g_defview_hook_count = 0;
+
+WNDPROC defview_orig_for(HWND h)
+{
+    for (int i = 0; i < g_defview_hook_count; ++i)
+        if (g_defview_hooks[i].hwnd == h)
+            return g_defview_hooks[i].orig;
+    return nullptr;
+}
+
+void remember_defview_hook(HWND h, WNDPROC orig)
+{
+    for (int i = 0; i < g_defview_hook_count; ++i) {
+        if (g_defview_hooks[i].hwnd == h) {
+            g_defview_hooks[i].orig = orig;
+            return;
+        }
+    }
+    if (g_defview_hook_count < 32)
+        g_defview_hooks[g_defview_hook_count++] = DefViewHookEntry{ h, orig };
+}
 
 HWND find_desktop_listview(HWND defview)
 {
@@ -793,6 +854,59 @@ void launch_light_explorer(const std::wstring& args)
                   SW_SHOWNORMAL);
 }
 
+// Opens/appears in the genuine Windows Explorer using absolute explorer.exe (bypasses our
+// default-manager/App Paths overrides). Desktop opens the Desktop folder; My PC opens My PC.
+bool open_in_windows_explorer(const std::wstring& target_folder)
+{
+    wchar_t windir[MAX_PATH]{};
+    const UINT n = GetWindowsDirectoryW(windir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH)
+        return false;
+    const std::wstring exe = std::wstring(windir, n) + L"\\explorer.exe";
+    const std::wstring params = core::windows_explorer_args_for_target(target_folder);
+    std::wstring cmd = L"\"" + exe + L"\" " + params;
+    std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
+    mutable_cmd.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                        &si, &pi))
+        return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+// Origin detection for Explorer/desktop menus: LightExplorer foreground means the user is in
+// LightExplorer (offer Windows Explorer); otherwise Explorer/desktop/My PC is the origin
+// (offer LightExplorer).
+bool foreground_is_light_explorer()
+{
+    const HWND fg = GetForegroundWindow();
+    if (!fg || _wcsicmp(exe_base_name().c_str(), L"explorer.exe") != 0)
+        return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (!pid)
+        return false;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc)
+        return false;
+    wchar_t path[32768]{};
+    DWORD size = static_cast<DWORD>(std::size(path));
+    const bool ok = QueryFullProcessImageNameW(proc, 0, path, &size) != 0;
+    CloseHandle(proc);
+    if (!ok || size == 0)
+        return false;
+    const wchar_t* slash = wcsrchr(path, L'\\');
+    const wchar_t* base = slash ? slash + 1 : path;
+    if (_wcsnicmp(base, L"LightExplorerHookHost", 21) == 0 ||
+        _wcsnicmp(base, L"LightExplorerSetup", 18) == 0)
+        return false;
+    return _wcsnicmp(base, L"LightExplorer", 13) == 0 || _wcsnicmp(base, L"LightExplorer-DEV", 17) == 0;
+}
+
 // ---- LightExplorer modern desktop menu (drawn with GDI+, real shell commands) ----
 namespace gp = Gdiplus;
 
@@ -803,6 +917,7 @@ constexpr UINT kSyntheticAmd = 0xFFFB;
 constexpr UINT kSyntheticTerminal = 0xFFFA;
 constexpr UINT kSyntheticNvidia = 0xFFF9;
 constexpr UINT kSyntheticIntel = 0xFFF8;
+constexpr UINT kSyntheticOpenWE = 0xFFF7;
 std::wstring g_amd_shortcut;
 std::wstring g_amd_label;
 std::wstring g_nvidia_shortcut;
@@ -823,6 +938,41 @@ struct DeskMenuItem {
     bool populated = false;
     std::vector<DeskMenuItem> children;
 };
+
+// Locale-independent This PC / My Computer view detection (compares the active shell folder
+// PIDL against CSIDL_DRIVES instead of relying on localized titles or location URLs).
+bool shell_view_is_this_pc(IShellView* view)
+{
+    if (!view)
+        return false;
+    IFolderView* fv = nullptr;
+    if (FAILED(view->QueryInterface(IID_IFolderView, reinterpret_cast<void**>(&fv))) || !fv)
+        return false;
+    IShellFolder* folder = nullptr;
+    const HRESULT fhr = fv->GetFolder(IID_IShellFolder, reinterpret_cast<void**>(&folder));
+    fv->Release();
+    if (FAILED(fhr) || !folder)
+        return false;
+    IPersistFolder2* pf = nullptr;
+    const HRESULT phr =
+        folder->QueryInterface(IID_IPersistFolder2, reinterpret_cast<void**>(&pf));
+    folder->Release();
+    if (FAILED(phr) || !pf)
+        return false;
+    PIDLIST_ABSOLUTE cur = nullptr;
+    const HRESULT ghr = pf->GetCurFolder(&cur);
+    pf->Release();
+    if (FAILED(ghr) || !cur)
+        return false;
+    PIDLIST_ABSOLUTE drives = nullptr;
+    const bool have_drives =
+        SUCCEEDED(SHGetSpecialFolderLocation(nullptr, CSIDL_DRIVES, &drives)) && drives != nullptr;
+    const bool same = have_drives && ILIsEqual(cur, drives);
+    if (drives)
+        CoTaskMemFree(drives);
+    CoTaskMemFree(cur);
+    return same;
+}
 
 struct DeskShellMenu {
     IContextMenu* cm = nullptr;
@@ -847,6 +997,26 @@ struct DeskShellMenu {
             cm3->HandleMenuMsg2(WM_INITMENUPOPUP, wp, lp, nullptr);
         else if (cm2)
             cm2->HandleMenuMsg(WM_INITMENUPOPUP, wp, lp);
+    }
+    bool is_open() const { return cm != nullptr && root != nullptr; }
+    bool build_from_view(IShellView* view)
+    {
+        if (!view)
+            return false;
+        const HRESULT chr = view->GetItemObject(SVGIO_BACKGROUND, IID_IContextMenu,
+                                                reinterpret_cast<void**>(&cm));
+        if (FAILED(chr) || !cm) return false;
+        root = CreatePopupMenu();
+        if (!root) return false;
+        const HRESULT qhr = cm->QueryContextMenu(root, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE);
+        if (FAILED(qhr)) return false;
+        if (FAILED(cm->QueryInterface(IID_IContextMenu3, reinterpret_cast<void**>(&cm3))) || !cm3) {
+            cm3 = nullptr;
+            if (FAILED(cm->QueryInterface(IID_IContextMenu2, reinterpret_cast<void**>(&cm2))))
+                cm2 = nullptr;
+        }
+        init_popup(root, 0);
+        return true;
     }
     bool open()
     {
@@ -874,21 +1044,122 @@ struct DeskShellMenu {
         const HRESULT vhr = sb->QueryActiveShellView(&view);
         sb->Release();
         if (FAILED(vhr) || !view) return false;
-        const HRESULT chr = view->GetItemObject(SVGIO_BACKGROUND, IID_IContextMenu,
-                                                reinterpret_cast<void**>(&cm));
+        const bool ok = build_from_view(view);
         view->Release();
-        if (FAILED(chr) || !cm) return false;
-        root = CreatePopupMenu();
-        if (!root) return false;
-        const HRESULT qhr = cm->QueryContextMenu(root, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE);
-        if (FAILED(qhr)) return false;
-        if (FAILED(cm->QueryInterface(IID_IContextMenu3, reinterpret_cast<void**>(&cm3))) || !cm3) {
-            cm3 = nullptr;
-            if (FAILED(cm->QueryInterface(IID_IContextMenu2, reinterpret_cast<void**>(&cm2))))
-                cm2 = nullptr;
+        return ok;
+    }
+    // Opens the background IContextMenu for an Explorer/desktop/My PC DefView and returns the
+    // shell folder path (e.g. Desktop path or My Computer CLSID path) for the opposite action.
+    bool open_for_view(HWND defview, std::wstring* folder_path)
+    {
+        if (!defview)
+            return false;
+        HWND top = GetAncestor(defview, GA_ROOT);
+        IShellWindows* sw = nullptr;
+        if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
+                                    IID_IShellWindows, reinterpret_cast<void**>(&sw))) || !sw)
+            return false;
+        long count = 0;
+        if (FAILED(sw->get_Count(&count))) {
+            sw->Release();
+            return false;
         }
-        init_popup(root, 0);
-        return true;
+        bool built = false;
+        for (long i = count; i-- > 0 && !built;) {
+            VARIANT idx;
+            VariantInit(&idx);
+            idx.vt = VT_I4;
+            idx.lVal = i;
+            IDispatch* disp = nullptr;
+            if (FAILED(sw->Item(idx, &disp)) || !disp) {
+                VariantClear(&idx);
+                continue;
+            }
+            VariantClear(&idx);
+            IWebBrowser2* browser = nullptr;
+            HWND match = nullptr;
+            if (SUCCEEDED(disp->QueryInterface(IID_IWebBrowser2, reinterpret_cast<void**>(&browser))) &&
+                browser) {
+                SHANDLE_PTR wh = 0;
+                if (SUCCEEDED(browser->get_HWND(&wh)) && wh) {
+                    HWND bh = reinterpret_cast<HWND>(wh);
+                    if (bh == top || bh == defview || IsChild(bh, defview) ||
+                        GetAncestor(bh, GA_ROOT) == top) {
+                        match = bh;
+                    }
+                }
+                if (match) {
+                    IServiceProvider* sp = nullptr;
+                    if (SUCCEEDED(disp->QueryInterface(IID_IServiceProvider,
+                                                       reinterpret_cast<void**>(&sp))) && sp) {
+                        IShellBrowser* sb = nullptr;
+                        if (SUCCEEDED(sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser,
+                                                       reinterpret_cast<void**>(&sb))) && sb) {
+                            IShellView* view = nullptr;
+                            if (SUCCEEDED(sb->QueryActiveShellView(&view)) && view) {
+                                // Locale-independent This PC detection + best-effort folder path.
+                                const bool this_pc_view = shell_view_is_this_pc(view);
+                                std::wstring path;
+                                std::wstring folder_title;
+                                IDispatch* doc = nullptr;
+                                if (SUCCEEDED(browser->get_Document(&doc)) && doc) {
+                                    IShellFolderViewDual* fv = nullptr;
+                                    if (SUCCEEDED(doc->QueryInterface(
+                                            IID_IShellFolderViewDual, reinterpret_cast<void**>(&fv))) && fv) {
+                                        Folder* folder = nullptr;
+                                        if (SUCCEEDED(fv->get_Folder(&folder)) && folder) {
+                                            BSTR btitle = nullptr;
+                                            if (SUCCEEDED(folder->get_Title(&btitle)) && btitle) {
+                                                folder_title.assign(btitle, SysStringLen(btitle));
+                                                SysFreeString(btitle);
+                                            }
+                                            folder->Release();
+                                        }
+                                        fv->Release();
+                                    }
+                                    doc->Release();
+                                }
+                                {
+                                    BSTR url = nullptr;
+                                    if (SUCCEEDED(browser->get_LocationURL(&url)) && url) {
+                                        path.assign(url, SysStringLen(url));
+                                        SysFreeString(url);
+                                    }
+                                }
+                                if (this_pc_view || core::is_this_pc_folder_path(path) ||
+                                    core::is_this_pc_folder_path(folder_title)) {
+                                    path = L"shell:MyComputerFolder";
+                                } else if (!folder_title.empty()) {
+                                    // Localized My PC / This PC display name from CSIDL_DRIVES.
+                                    PIDLIST_ABSOLUTE pidl = nullptr;
+                                    if (SUCCEEDED(SHGetSpecialFolderLocation(nullptr, CSIDL_DRIVES, &pidl)) && pidl) {
+                                        PWSTR nm = nullptr;
+                                        if (SUCCEEDED(SHGetNameFromIDList(pidl, SIGDN_NORMALDISPLAY, &nm)) && nm) {
+                                            if (_wcsicmp(nm, folder_title.c_str()) == 0)
+                                                path = L"shell:MyComputerFolder";
+                                            CoTaskMemFree(nm);
+                                        }
+                                        CoTaskMemFree(pidl);
+                                    }
+                                }
+                                if (build_from_view(view)) {
+                                    built = true;
+                                    if (folder_path)
+                                        *folder_path = path;
+                                }
+                                view->Release();
+                            }
+                            sb->Release();
+                        }
+                        sp->Release();
+                    }
+                }
+                browser->Release();
+            }
+            disp->Release();
+        }
+        sw->Release();
+        return built;
     }
     void invoke(HWND owner, UINT id, POINT pt)
     {
@@ -911,6 +1182,7 @@ struct DeskShellMenu {
 DeskShellMenu g_cached_shell;
 bool g_cached_shell_valid = false;
 std::vector<DeskMenuItem> g_cached_root;
+std::vector<DeskMenuItem> g_cached_root_le;
 std::vector<DeskMenuItem> g_cached_raw_root;
 bool g_host_com_ready = false;
 
@@ -1003,6 +1275,30 @@ bool label_has(const std::wstring& a, const wchar_t* b)
     return !a.empty() && StrStrIW(a.c_str(), b) != nullptr;
 }
 
+void filter_cross_explorer_entries(std::vector<DeskMenuItem>& items)
+{
+    items.erase(std::remove_if(items.begin(), items.end(),
+                               [](const DeskMenuItem& it) {
+                                   return !it.sep && core::is_cross_explorer_entry_label(it.label);
+                               }),
+                items.end());
+    // Collapse separators left adjacent after removals.
+    for (size_t i = 0; i < items.size();) {
+        if (items[i].sep && (i == 0 || items[i - 1].sep || i + 1 == items.size()))
+            items.erase(items.begin() + static_cast<long long>(i));
+        else
+            ++i;
+    }
+}
+
+void trim_desk_separators(std::vector<DeskMenuItem>& items)
+{
+    while (!items.empty() && items.front().sep)
+        items.erase(items.begin());
+    while (!items.empty() && items.back().sep)
+        items.pop_back();
+}
+
 int icon_kind_for_label(const std::wstring& label)
 {
     if (label_starts(label, L"View") || label_starts(label, L"Group")) return 1;
@@ -1018,7 +1314,8 @@ int icon_kind_for_label(const std::wstring& label)
     if (label.find(L"background") != std::wstring::npos) return 9;
     if (label_starts(label, L"Properties")) return 10;
     if (label_starts(label, L"Show more")) return 11;
-    if (label_starts(label, L"Open in LightExplorer")) return 12;
+    if (core::is_cross_explorer_entry_label(label))
+        return 12;
     if (label_starts(label, L"Paste")) return 13;
     if (label_starts(label, L"AMD Software") || label_starts(label, L"Radeon")) return 14;
     if (label_starts(label, L"NVIDIA") || label.find(L"NVIDIA") != std::wstring::npos) return 24;
@@ -1537,7 +1834,7 @@ int flyout_icon_asset_id(const std::wstring& label, bool dark, int size_idx)
 
 int root_icon_asset_id(const std::wstring& label, bool dark, int size_idx)
 {
-    if (label_starts(label, L"Open in LightExplorer"))
+    if (core::is_cross_explorer_entry_label(label))
         return 2000 + size_idx;  // new/folder asset
     int slot = -1;
     if (label_is(label, L"View")) slot = VA_SMALL;
@@ -1706,6 +2003,8 @@ struct DeskMenuSession {
     DeskShellMenu* shell = nullptr;
     HWND owner = nullptr;
     HMENU root_menu = nullptr;
+    std::wstring target_folder;  // Desktop folder / My PC shell path for the opposite entry
+    core::MenuOrigin menu_origin = core::MenuOrigin::WindowsExplorer;
 
     // Root modern context menu palette (theme.cpp menu_modern_* exact values).
     gp::Color col_text{255, 26, 26, 26};
@@ -2100,6 +2399,22 @@ void DeskMenuSession::open_classic_full_menu()
     panels.clear();
     DeskPanel root;
     root.items = *raw_root;
+    // Classic shell menu from raw cached items: remove any cross-Explorer entries and append
+    // exactly one opposite entry before Properties when the unified toggle is ON.
+    filter_cross_explorer_entries(root.items);
+    if (show_in_explorer_entry_enabled()) {
+        DeskMenuItem it;
+        it.label = core::opposite_explorer_entry_label(menu_origin);
+        it.id = menu_origin == core::MenuOrigin::LightExplorer ? kSyntheticOpenWE : kSyntheticOpenLE;
+        auto pos = root.items.end();
+        for (auto iter = root.items.begin(); iter != root.items.end(); ++iter) {
+            if (!iter->sep && label_is(iter->label, L"Properties")) {
+                pos = iter;
+                break;
+            }
+        }
+        root.items.insert(pos, std::move(it));
+    }
     layout_panel(root, true);
     int x = click_pt.x;
     int y = click_pt.y;
@@ -2229,8 +2544,12 @@ void DeskMenuSession::on_click(POINT pt)
     finish(1);
     if (id == kSyntheticOpenLE) {
         invoking = true;
-        const std::wstring desk = desktop_path();
-        launch_light_explorer(desk.empty() ? L"" : L"\"" + desk + L"\"");
+        launch_light_explorer(core::light_explorer_launch_args_for_target(target_folder));
+        return;
+    }
+    if (id == kSyntheticOpenWE) {
+        invoking = true;
+        open_in_windows_explorer(target_folder);
         return;
     }
     if (id == kSyntheticAmd) {
@@ -2632,7 +2951,8 @@ bool register_modern_menu_class()
     return registered;
 }
 
-void curate_desktop_root(std::vector<DeskMenuItem>& raw, std::vector<DeskMenuItem>& out)
+void curate_desktop_root(std::vector<DeskMenuItem>& raw, std::vector<DeskMenuItem>& out,
+                         core::MenuOrigin origin = core::MenuOrigin::WindowsExplorer)
 {
     std::vector<bool> used(raw.size(), false);
     auto take_if = [&](auto&& pred) -> DeskMenuItem* {
@@ -2710,11 +3030,12 @@ void curate_desktop_root(std::vector<DeskMenuItem>& raw, std::vector<DeskMenuIte
     }
     // Always synthetic: shell verb invocation for our own folder handler was unreliable
     // (some shell builds return success without launching); launch LightExplorer directly.
-    take_if([](const std::wstring& l) { return label_starts(l, L"Open in LightExplorer"); });
-    {
+    // Opposite entry by menu origin: LightExplorer-owned desktop menu offers "Open in Windows
+    // Explorer"; Windows Explorer/stock menus offer "Open in LightExplorer"; never both.
+    if (show_in_explorer_entry_enabled()) {
         DeskMenuItem it;
-        it.label = L"Open in LightExplorer";
-        it.id = kSyntheticOpenLE;
+        it.label = core::opposite_explorer_entry_label(origin);
+        it.id = origin == core::MenuOrigin::LightExplorer ? kSyntheticOpenWE : kSyntheticOpenLE;
         out.push_back(std::move(it));
     }
     DeskMenuItem* props = take_if([](const std::wstring& l) { return label_is(l, L"Properties"); });
@@ -2733,6 +3054,52 @@ void curate_desktop_root(std::vector<DeskMenuItem>& raw, std::vector<DeskMenuIte
     more.id = kSyntheticShowMore;
     out.push_back(std::move(more));
     trim_sep();
+}
+
+// Generic Explorer window background menu (My PC / This PC): keep real shell items, strip all
+// cross-Explorer entries, add exactly one canonical "Open in LightExplorer" when enabled.
+void curate_window_root(const std::vector<DeskMenuItem>& raw, std::vector<DeskMenuItem>& out,
+                        core::MenuOrigin origin = core::MenuOrigin::WindowsExplorer)
+{
+    out.clear();
+    DeskMenuItem props;
+    bool has_props = false;
+    for (const auto& r : raw) {
+        if (r.sep)
+            continue;
+        if (label_is(r.label, L"Properties")) {
+            props = r;
+            has_props = true;
+            continue;
+        }
+        out.push_back(r);
+    }
+    trim_desk_separators(out);
+    auto push_sep = [&]() {
+        if (!out.empty() && !out.back().sep) {
+            DeskMenuItem s;
+            s.sep = true;
+            out.push_back(std::move(s));
+        }
+    };
+    if (has_props)
+        push_sep();
+    if (show_in_explorer_entry_enabled()) {
+        push_sep();
+        DeskMenuItem it;
+        it.label = core::opposite_explorer_entry_label(origin);
+        it.id = origin == core::MenuOrigin::LightExplorer ? kSyntheticOpenWE : kSyntheticOpenLE;
+        out.push_back(std::move(it));
+    }
+    if (has_props)
+        push_sep();
+    if (has_props)
+        out.push_back(std::move(props));
+    push_sep();
+    DeskMenuItem more;
+    more.label = L"Show more options";
+    more.id = kSyntheticShowMore;
+    out.push_back(std::move(more));
 }
 
 void ensure_host_com()
@@ -2759,14 +3126,21 @@ bool ensure_cached_shell(bool force)
     }
     std::vector<DeskMenuItem> raw;
     parse_hmnu(g_cached_shell.root, raw);
+    // Never keep cross-Explorer entries from the raw shell menu (legacy registry verbs,
+    // duplicates); the owner appends exactly one canonical "Open in ..." entry when enabled.
+    filter_cross_explorer_entries(raw);
     g_cached_raw_root = raw;  // copy BEFORE curation (curation moves labels out of raw)
     std::vector<DeskMenuItem> curated;
-    curate_desktop_root(raw, curated);
-    if (curated.empty()) {
+    curate_desktop_root(raw, curated, core::MenuOrigin::WindowsExplorer);
+    std::vector<DeskMenuItem> raw_for_le = g_cached_raw_root;
+    std::vector<DeskMenuItem> curated_le;
+    curate_desktop_root(raw_for_le, curated_le, core::MenuOrigin::LightExplorer);
+    if (curated.empty() || curated_le.empty()) {
         g_cached_shell.close();
         return false;
     }
     g_cached_root = std::move(curated);
+    g_cached_root_le = std::move(curated_le);
     g_cached_shell_valid = true;
     return true;
 }
@@ -2786,20 +3160,72 @@ gp::FontFamily* cached_menu_family(bool fallback)
     return fallback ? secondary : primary;
 }
 
+bool is_desktop_defview(HWND defview)
+{
+    if (!defview)
+        return true;
+    wchar_t cls[64]{};
+    HWND cur = defview;
+    for (int depth = 0; depth < 8 && cur; ++depth) {
+        if (GetClassNameW(cur, cls, 63) && (_wcsicmp(cls, L"Progman") == 0 ||
+                                             _wcsicmp(cls, L"WorkerW") == 0))
+            return true;
+        cur = GetParent(cur);
+    }
+    return false;
+}
+
 // Returns -1 when cancelled/invoked, 0 when the stock Windows menu should be shown.
-int show_light_explorer_desktop_menu(HWND owner, POINT pt)
+int show_light_explorer_context_menu(HWND owner, HWND defview, POINT pt,
+                                     core::MenuOrigin origin = core::MenuOrigin::WindowsExplorer)
 {
     if (!register_modern_menu_class()) return 0;
     ensure_gdiplus();
     ensure_host_com();
-    if (!ensure_cached_shell(false)) return 0;
+    const bool desktop = is_desktop_defview(defview);
+    if (!desktop)
+        origin = core::MenuOrigin::WindowsExplorer;  // Explorer window/My PC is Explorer origin
+    DeskShellMenu local_shell;
+    std::vector<DeskMenuItem> local_raw;
+    std::vector<DeskMenuItem> local_curated;
+    DeskShellMenu* shell = nullptr;
+    const std::vector<DeskMenuItem>* raw_root = nullptr;
+    const std::vector<DeskMenuItem>* curated = nullptr;
+    std::wstring target_folder;
+    if (desktop) {
+        if (!ensure_cached_shell(false)) return 0;
+        shell = &g_cached_shell;
+        raw_root = &g_cached_raw_root;
+        curated = origin == core::MenuOrigin::LightExplorer ? &g_cached_root_le : &g_cached_root;
+        target_folder = desktop_path();
+    } else {
+        if (!local_shell.open_for_view(defview, &target_folder) || !local_shell.is_open())
+            return 0;
+        std::vector<DeskMenuItem> parsed;
+        parse_hmnu(local_shell.root, parsed);
+        filter_cross_explorer_entries(parsed);
+        // Explorer window backgrounds: only the My PC / This PC view is handled here.
+        if (!core::is_this_pc_folder_path(target_folder))
+            return 0;
+        local_raw = parsed;
+        curate_window_root(local_raw, local_curated, origin);
+        if (local_curated.empty())
+            return 0;
+        shell = &local_shell;
+        raw_root = &local_raw;
+        curated = &local_curated;
+        if (target_folder.empty())
+            target_folder = L"shell:MyComputerFolder";
+    }
     DeskMenuSession s;
     s.owner = owner;
     s.click_pt = pt;
-    s.shell = &g_cached_shell;
-    s.root_menu = g_cached_shell.root;
-    s.curated = g_cached_root;
-    s.raw_root = &g_cached_raw_root;
+    s.shell = shell;
+    s.root_menu = shell->root;
+    s.curated = *curated;
+    s.raw_root = raw_root;
+    s.target_folder = target_folder;
+    s.menu_origin = origin;
     if (s.curated.empty()) return 0;
     // DPI scale of the monitor actually clicked (mixed-DPI setups) and light/dark preference.
     UINT dpi = 0;
@@ -3027,78 +3453,128 @@ int show_light_explorer_desktop_menu(HWND owner, POINT pt)
     return s.outcome == 0 ? 0 : -1;
 }
 
-bool invoke_desktop_menu_in_host(POINT pt)
+bool invoke_menu_in_host(POINT pt, HWND defview, bool origin_light_explorer)
 {
     HWND host = FindWindowW(L"LightExplorerHookHostWnd", nullptr);
     if (!host) return false;
     // The menu itself is built and owned by the separate hook-host process: IShellWindows
-    // desktop lookup fails when called re-entrantly from inside explorer.exe, but works from
-    // an external process. Grant foreground rights so the popup gets keyboard focus.
+    // lookup fails when called re-entrantly from inside explorer.exe, but works from an
+    // external process. Grant foreground rights so the popup gets keyboard focus.
     AllowSetForegroundWindow(ASFW_ANY);
+    LPARAM lparam = static_cast<LPARAM>(
+        static_cast<DWORD>(MAKELPARAM(static_cast<short>(pt.x), static_cast<short>(pt.y))));
+    if (origin_light_explorer)
+        lparam |= static_cast<LPARAM>(1) << 32;
     DWORD_PTR res = 0;
     const DWORD_PTR sent = SendMessageTimeoutW(
-        host, WM_APP + 0x51, reinterpret_cast<WPARAM>(g_defview),
-        MAKELPARAM(static_cast<short>(pt.x), static_cast<short>(pt.y)), SMTO_ABORTIFHUNG, 500, &res);
+        host, WM_APP + 0x51, reinterpret_cast<WPARAM>(defview), lparam, SMTO_ABORTIFHUNG, 500,
+        &res);
     if (!sent)
         return false;  // host hung: fail open to the stock menu
     return res == 2;
 }
 
+bool over_explorer_item(HWND defview, POINT screen_pt)
+{
+    HWND lv = find_desktop_listview(defview);
+    if (!lv) return false;
+    POINT pt = screen_pt;
+    ScreenToClient(lv, &pt);
+    LVHITTESTINFO hit{};
+    hit.pt = pt;
+    return ListView_HitTest(lv, &hit) >= 0;
+}
+
 LRESULT CALLBACK defview_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (msg == WM_CONTEXTMENU && hooks_enabled() && h == g_defview && lp != -1) {
+    const bool is_desktop = h == g_defview;
+    if (msg == WM_CONTEXTMENU && desktop_menu_enabled() && lp != -1 && defview_orig_for(h)) {
         // DefView may arm a wait cursor before dispatching WM_CONTEXTMENU; clear it
-        // immediately so the desktop right-click never flashes the loading cursor.
+        // immediately so the right-click never flashes the loading cursor.
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         const POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-        if (!over_desktop_item(h, pt)) {
-            if (invoke_desktop_menu_in_host(pt)) {
-                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-                return TRUE;
-            }
-            // Host missing / failed / user chose Show more options: fall through to stock menu.
+        const bool over_item = is_desktop ? over_desktop_item(h, pt) : over_explorer_item(h, pt);
+        const bool origin_le = is_desktop && foreground_is_light_explorer();
+        if (!over_item && invoke_menu_in_host(pt, h, origin_le)) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return TRUE;
         }
+        // Host missing / failed / not My PC / user chose Show more options: fall through.
     }
-    const LRESULT res = g_defview_orig ? CallWindowProcW(g_defview_orig, h, msg, wp, lp)
-                                       : DefWindowProcW(h, msg, wp, lp);
-    if (hooks_enabled() && h == g_defview &&
+    WNDPROC orig = defview_orig_for(h);
+    const LRESULT res = orig ? CallWindowProcW(orig, h, msg, wp, lp)
+                             : DefWindowProcW(h, msg, wp, lp);
+    if (desktop_menu_enabled() &&
         (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_RBUTTONDBLCLK))
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
     return res;
 }
 
-void install_desktop_hook()
+void install_defview_hook(HWND defview)
 {
-    if (g_defview || !g_defview_orig) {
-        if (g_defview) return;
-    }
-    HWND defview = nullptr;
-    if (HWND progman = FindWindowW(L"Progman", nullptr))
-        defview = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
-    if (!defview) {
-        HWND worker = nullptr;
-        while ((worker = FindWindowExW(nullptr, worker, L"WorkerW", nullptr)) != nullptr) {
-            defview = FindWindowExW(worker, nullptr, L"SHELLDLL_DefView", nullptr);
-            if (defview) break;
-        }
-    }
-    if (!defview) return;
+    if (!defview || defview_orig_for(defview)) return;
     HMODULE self = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                            GET_MODULE_HANDLE_EX_FLAG_PIN,
                        reinterpret_cast<LPCWSTR>(&defview_proc), &self);
-    g_defview = defview;
-    g_defview_orig = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
-        defview, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&defview_proc)));
-    if (!g_defview_orig) {
+    const LONG_PTR prev = SetWindowLongPtrW(defview, GWLP_WNDPROC,
+                                            reinterpret_cast<LONG_PTR>(&defview_proc));
+    if (!prev) return;
+    remember_defview_hook(defview, reinterpret_cast<WNDPROC>(prev));
+}
+
+void install_desktop_hook()
+{
+    if (g_defview && !IsWindow(g_defview)) {
         g_defview = nullptr;
-        return;
+        g_defview_orig = nullptr;
     }
-    hlog(L"desktop DefView hook installed hwnd=%p", static_cast<void*>(defview));
-    // Tell the hook host the desktop is ready so it can pre-warm the cached shell menu
-    // immediately (keeps the first right-click fast after explorer restart/logon).
-    if (HWND host = FindWindowW(L"LightExplorerHookHostWnd", nullptr))
-        PostMessageW(host, WM_APP + 0x53, 0, 0);
+    if (!g_defview) {
+        HWND defview = nullptr;
+        if (HWND progman = FindWindowW(L"Progman", nullptr))
+            defview = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+        if (!defview) {
+            HWND worker = nullptr;
+            while ((worker = FindWindowExW(nullptr, worker, L"WorkerW", nullptr)) != nullptr) {
+                defview = FindWindowExW(worker, nullptr, L"SHELLDLL_DefView", nullptr);
+                if (defview) break;
+            }
+        }
+        if (!defview) return;
+        install_defview_hook(defview);
+        g_defview = defview;
+        g_defview_orig = defview_orig_for(defview);
+        if (!g_defview_orig) {
+            g_defview = nullptr;
+            return;
+        }
+        hlog(L"desktop DefView hook installed hwnd=%p", static_cast<void*>(defview));
+        // Tell the hook host the desktop is ready so it can pre-warm the cached shell menu
+        // immediately (keeps the first right-click fast after explorer restart/logon).
+        if (HWND host = FindWindowW(L"LightExplorerHookHostWnd", nullptr))
+            PostMessageW(host, WM_APP + 0x53, 0, 0);
+    }
+    // Also subclass Explorer window DefViews so the My PC / This PC modern menu gets the
+    // canonical "Open in LightExplorer" entry (non-My-PC views fall through to stock).
+    struct EnumCtx { int unused; } ctx;
+    EnumWindows([](HWND top, LPARAM lp) -> BOOL {
+        wchar_t cls[64]{};
+        if (!GetClassNameW(top, cls, 63) ||
+            (_wcsicmp(cls, L"CabinetWClass") != 0 && _wcsicmp(cls, L"ExploreWClass") != 0))
+            return TRUE;
+        struct FindCtx { HWND dv = nullptr; } fc;
+        EnumChildWindows(top, [](HWND child, LPARAM p) -> BOOL {
+            wchar_t cc[64]{};
+            if (GetClassNameW(child, cc, 63) && _wcsicmp(cc, L"SHELLDLL_DefView") == 0) {
+                reinterpret_cast<FindCtx*>(p)->dv = child;
+                return FALSE;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&fc));
+        if (fc.dv)
+            install_defview_hook(fc.dv);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
 }
 
 void init_process_hooks()
@@ -3116,12 +3592,17 @@ void init_process_hooks()
         return;
     checked_once = true;
     last_check = now;
-    if (!hooks_enabled()) {
+    const bool comdlg_on = hooks_enabled();
+    const bool desktop_on = desktop_menu_enabled();
+    if (!comdlg_on && !desktop_on) {
         InterlockedExchange(&once, 0);
         return;
     }
-    if (InterlockedCompareExchange(&once, 1, 0) == 0) {
-        // comdlg32 legacy IAT hooks.
+    if (!comdlg_on) {
+        InterlockedExchange(&once, 0);
+    } else if (InterlockedCompareExchange(&once, 1, 0) == 0) {
+        // comdlg32 legacy IAT hooks (file-dialog interception stays gated by HooksEnabled /
+        // default manager, not by the lightweight desktop context-menu hook).
         HMODULE comdlg = LoadLibraryW(L"comdlg32.dll");
         if (comdlg) {
             g_openW = reinterpret_cast<GetOpenFileNameWFn>(GetProcAddress(comdlg, "GetOpenFileNameW"));
@@ -3141,15 +3622,10 @@ void init_process_hooks()
         is_explorer = _wcsicmp(exe_base_name().c_str(), L"explorer.exe") == 0;
         exe_checked = true;
     }
-    if (is_explorer) {
+    if (is_explorer && desktop_on) {
         // The shell may still be starting up when the hook is first injected: retry the
-        // DefView subclass until the desktop window exists (or it was recreated).
-        if (g_defview && !IsWindow(g_defview)) {
-            g_defview = nullptr;
-            g_defview_orig = nullptr;
-        }
-        if (!g_defview)
-            install_desktop_hook();
+        // DefView subclass until the desktop/Explorer windows exist (or were recreated).
+        install_desktop_hook();
         if (g_defview)
             install_desktop_lv_hook();
     }
@@ -3166,8 +3642,21 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK LightExplorerHookProc(int code
 
 extern "C" __declspec(dllexport) int WINAPI LightExplorerShowDesktopMenu(HWND owner, int x, int y)
 {
-    const int out = show_light_explorer_desktop_menu(owner, POINT{ x, y });
+    const int out = show_light_explorer_context_menu(owner, nullptr, POINT{ x, y },
+                                                     core::MenuOrigin::WindowsExplorer);
     return out < 0 ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) int WINAPI LightExplorerShowContextMenu(HWND owner, HWND defview,
+                                                                         int x, int y,
+                                                                         int origin_light_explorer)
+{
+    const int out = show_light_explorer_context_menu(
+        owner, defview, POINT{ x, y },
+        origin_light_explorer ? core::MenuOrigin::LightExplorer : core::MenuOrigin::WindowsExplorer);
+    if (out < 0)
+        return 1;  // handled (invoked/cancelled)
+    return out == 0 ? 0 : 1;
 }
 
 extern "C" __declspec(dllexport) int WINAPI LightExplorerWarmDesktopMenu(int force)

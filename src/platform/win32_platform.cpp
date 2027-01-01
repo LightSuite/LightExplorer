@@ -38,6 +38,7 @@
 
 #include "app_version.h"
 #include "core/diag_log.h"
+#include "core/explorer_context.h"
 #include "disk_scan.h"
 #include "lightlink.h"
 #include "preview_decode.h"
@@ -680,10 +681,12 @@ bool path_exists_any(const std::wstring& path)
     return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-// Restart explorer.exe in the current session so a freshly enabled/disabled hook DLL is
-// loaded/unloaded cleanly (old subclass WndProcs pin the previous DLL). Only our session's
-// explorer is touched; if the shell does not auto-restart we start it ourselves.
-void restart_explorer_shell()
+// Restart explorer.exe in the current session so a freshly written hook DLL is loaded cleanly
+// (old subclass WndProcs pin the previous DLL). Only our session's explorer is touched; batch-
+// terminate the shell, wait for it to exit, start it once if Windows does not auto-restart,
+// and wait for the desktop/taskbar to be ready. Callers only invoke this when hook binaries
+// are newer than the running shell; registry-only toggles never restart Explorer.
+bool restart_explorer_shell()
 {
     DWORD my_session = 0;
     const bool have_session = ProcessIdToSessionId(GetCurrentProcessId(), &my_session) != 0;
@@ -708,27 +711,70 @@ void restart_explorer_shell()
         CloseHandle(snap);
         return pids;
     };
-    for (DWORD pid : explorer_pids()) {
+    const std::vector<DWORD> old_pids = explorer_pids();
+    std::vector<HANDLE> handles;
+    for (DWORD pid : old_pids) {
         HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
         if (!p)
             continue;
         TerminateProcess(p, 1);
-        WaitForSingleObject(p, 1500);
-        CloseHandle(p);
+        handles.push_back(p);
     }
-    for (int i = 0; i < 15; ++i) {
-        Sleep(100);
-        if (!explorer_pids().empty())
-            return;
+    for (HANDLE h : handles) {
+        WaitForSingleObject(h, 1500);
+        CloseHandle(h);
     }
-    std::wstring cmd = L"explorer.exe";
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+    // Wait briefly until the old shell processes are gone (Windows may auto-restart it).
+    bool old_gone = false;
+    for (int i = 0; i < 60; ++i) {
+        bool any_old = false;
+        const auto now = explorer_pids();
+        for (DWORD pid : old_pids) {
+            if (std::find(now.begin(), now.end(), pid) != now.end()) {
+                any_old = true;
+                break;
+            }
+        }
+        if (!any_old) {
+            old_gone = true;
+            break;
+        }
+        if (i > 20) {
+            for (DWORD pid : now) {
+                if (std::find(old_pids.begin(), old_pids.end(), pid) == old_pids.end())
+                    continue;
+                HANDLE p = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+                if (p) {
+                    TerminateProcess(p, 1);
+                    CloseHandle(p);
+                }
+            }
+        }
+        Sleep(25);
     }
+    if (old_gone && explorer_pids().empty()) {
+        wchar_t windir[MAX_PATH]{};
+        const UINT n = GetWindowsDirectoryW(windir, MAX_PATH);
+        const std::wstring exe =
+            (n > 0 && n < MAX_PATH) ? (std::wstring(windir, n) + L"\\explorer.exe") : L"explorer.exe";
+        std::wstring cmd = L"\"" + exe + L"\"";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_SHOWNORMAL;
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+    // Wait for the shell surface to come back (bounded); avoids racing the first menu/clicks.
+    for (int i = 0; i < 120; ++i) {
+        if (FindWindowW(L"Shell_TrayWnd", nullptr) || FindWindowW(L"Progman", nullptr))
+            return true;
+        Sleep(25);
+    }
+    return !explorer_pids().empty();
 }
 
 // Hook binaries are copied under content-hashed names so updates never overwrite files that
@@ -962,6 +1008,37 @@ const wchar_t* kWinEHomeClsidKey =
 // entry never disables the default manager, and selecting a real verb avoids shadowing the
 // inherited HKLM `open` delegate (empty DelegateExecute hacks are ignored on some Win11 builds).
 const wchar_t* kDefaultManagerVerb = L"LightExplorer.Open";
+
+// Older builds registered a second set of verbs/key labels (View in / Show in / Open in
+// Windows Explorer). They duplicate the single canonical context entry and point at stale
+// handlers; remove them from every folder/desktop/This PC shell scope.
+void remove_legacy_explorer_verbs()
+{
+    static const wchar_t* const kRoots[] = {
+        L"Software\\Classes\\Directory\\shell",
+        L"Software\\Classes\\Directory\\Background\\shell",
+        L"Software\\Classes\\Drive\\shell",
+        L"Software\\Classes\\Folder\\shell",
+        L"Software\\Classes\\Folder\\Background\\shell",
+        L"Software\\Classes\\*\\shell",
+        L"Software\\Classes\\CLSID\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\shell",
+        L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}\\shell",
+    };
+    static const wchar_t* const kNames[] = {
+        L"LightExplorerOpenInWindows",
+        L"LightExplorerViewIn",
+        L"ShowInLightExplorer",
+        L"ShowInWindowsExplorer",
+        L"ViewInLightExplorer",
+        L"ViewInWindowsExplorer",
+    };
+    for (const wchar_t* root : kRoots) {
+        for (const wchar_t* name : kNames) {
+            const std::wstring key = std::wstring(root) + L"\\" + name;
+            RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
+        }
+    }
+}
 
 }  // namespace
 
@@ -2919,154 +2996,15 @@ void Win32Platform::show_properties(const std::wstring& path)
     ShellExecuteExW(&sei);
 }
 
-namespace {
-
-// Select file_name in the newest live Explorer shell window whose location matches folder_url.
-// Uses IShellFolderViewDual::SelectItem so the window lives in the real shell instance and keeps
-// the user's live Explorer state (pinned Quick access items, tabs, saved views).
-HWND select_file_in_matching_explorer(IShellWindows* windows, const std::wstring& folder_url,
-                                      const std::wstring& file_name)
-{
-    if (!windows || folder_url.empty() || file_name.empty())
-        return nullptr;
-    long count = 0;
-    if (FAILED(windows->get_Count(&count)))
-        return nullptr;
-    for (long i = count; i-- > 0;) {
-        VARIANT idx;
-        VariantInit(&idx);
-        idx.vt = VT_I4;
-        idx.lVal = i;
-        IDispatch* disp = nullptr;
-        HWND selected = nullptr;
-        if (SUCCEEDED(windows->Item(idx, &disp)) && disp) {
-            IWebBrowser2* browser = nullptr;
-            if (SUCCEEDED(disp->QueryInterface(IID_IWebBrowser2, reinterpret_cast<void**>(&browser))) &&
-                browser) {
-                BSTR location = nullptr;
-                if (SUCCEEDED(browser->get_LocationURL(&location)) && location &&
-                    _wcsicmp(location, folder_url.c_str()) == 0) {
-                    SHANDLE_PTR wh = 0;
-                    IDispatch* doc_disp = nullptr;
-                    if (SUCCEEDED(browser->get_HWND(&wh)) && wh &&
-                        SUCCEEDED(browser->get_Document(&doc_disp)) && doc_disp) {
-                        IShellFolderViewDual* view = nullptr;
-                        if (SUCCEEDED(doc_disp->QueryInterface(
-                                IID_IShellFolderViewDual, reinterpret_cast<void**>(&view))) &&
-                            view) {
-                            Folder* folder = nullptr;
-                            if (SUCCEEDED(view->get_Folder(&folder)) && folder) {
-                                BSTR bname = SysAllocString(file_name.c_str());
-                                FolderItem* item = nullptr;
-                                if (bname && SUCCEEDED(folder->ParseName(bname, &item)) && item) {
-                                    VARIANT vfi;
-                                    VariantInit(&vfi);
-                                    vfi.vt = VT_DISPATCH;
-                                    vfi.pdispVal = item;
-                                    // SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE |
-                                    // SVSI_FOCUSED: same selection/focus state as Explorer /select.
-                                    if (SUCCEEDED(view->SelectItem(&vfi, 0x1D)))
-                                        selected = reinterpret_cast<HWND>(wh);
-                                    VariantClear(&vfi);
-                                }
-                                if (bname)
-                                    SysFreeString(bname);
-                                release_com(folder);
-                            }
-                            release_com(view);
-                        }
-                        release_com(doc_disp);
-                    }
-                }
-                if (location)
-                    SysFreeString(location);
-                release_com(browser);
-            }
-            release_com(disp);
-        }
-        VariantClear(&idx);
-        if (selected)
-            return selected;
-    }
-    return nullptr;
-}
-
-// Ask the already-running genuine Windows Explorer shell to open a new Explorer window via
-// Shell.Application.Explore. This reuses the live shell instance/user profile state (pinned
-// Quick access items, tabs, saved views) instead of spawning an isolated explorer.exe process,
-// and bypasses our HKCU default-manager/App Paths overrides. Returns false on COM failure so the
-// caller can fall back to a direct absolute explorer.exe launch.
-bool shell_explore_existing(const std::wstring& folder, const std::wstring& select_file)
-{
-    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    const bool uninit_com = SUCCEEDED(co);
-    auto finish = [&]() {
-        if (uninit_com)
-            CoUninitialize();
-    };
-    IShellDispatch* shell = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_Shell, nullptr, CLSCTX_INPROC_SERVER, IID_IShellDispatch,
-                                reinterpret_cast<void**>(&shell))) ||
-        !shell) {
-        finish();
-        return false;
-    }
-    IShellWindows* windows = nullptr;
-    CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
-                     IID_IShellWindows, reinterpret_cast<void**>(&windows));
-    std::wstring folder_url;
-    if (!select_file.empty()) {
-        wchar_t url[2048]{};
-        DWORD len = static_cast<DWORD>(std::size(url));
-        if (SUCCEEDED(UrlCreateFromPathW(folder.c_str(), url, &len, 0)) && len > 0 && url[0])
-            folder_url = url;
-    }
-
-    VARIANT vdir;
-    VariantInit(&vdir);
-    vdir.vt = VT_BSTR;
-    vdir.bstrVal = SysAllocString(folder.c_str());
-    const HRESULT hr = vdir.bstrVal ? shell->Explore(vdir) : E_OUTOFMEMORY;
-    VariantClear(&vdir);
-    release_com(shell);
-    bool ok = SUCCEEDED(hr);
-    if (ok && !select_file.empty() && windows && !folder_url.empty()) {
-        // Explore may create a new window asynchronously or focus an existing one at the same
-        // folder; poll briefly for the matching live window, then select the target file.
-        for (int attempt = 0; attempt < 100; ++attempt) {
-            if (HWND hwnd = select_file_in_matching_explorer(windows, folder_url, select_file)) {
-                SetForegroundWindow(hwnd);
-                break;
-            }
-            Sleep(10);
-        }
-    }
-    release_com(windows);
-    finish();
-    return ok;
-}
-
-}  // namespace
-
 void Win32Platform::show_in_explorer(const std::wstring& path)
 {
-    // Prefer asking the live Windows Explorer shell to open the folder (Shell.Application.Explore)
-    // so the window lives in the real shell instance and sees the user's current Explorer state
-    // (pinned Quick access entries, tabs, saved views). Direct explorer.exe launching can create
-    // an isolated process that looks stale relative to Explorer's live state and would also be
-    // vulnerable to our HKCU default-manager/App Paths overrides. Fallback: absolute explorer.exe.
+    // Launch the real explorer.exe by absolute path. Shell.Application.Explore reports success
+    // without opening a visible window while LightExplorer owns the HKCU default manager keys,
+    // so do not rely on its HRESULT; CreateProcessW with the absolute exe opens the native
+    // Explorer window in the live shell instance (folder, /select file, or This PC).
     const bool this_pc = core::is_this_pc(path) || path.empty();
     const std::wstring normalized = this_pc ? std::wstring() : core::normalize_path_lexical(path);
     const bool is_folder = this_pc || core::is_drive_root(normalized) || dir_exists(normalized);
-    const std::wstring target_folder =
-        this_pc ? std::wstring(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
-                : (is_folder ? normalized : core::parent_path(normalized));
-    const std::wstring select_file = is_folder ? std::wstring() : core::file_name(normalized);
-    if (shell_explore_existing(target_folder, select_file))
-        return;
-
-    // Fallback when the shell COM object is unavailable: launch the real explorer.exe by
-    // absolute path with CreateProcessW so neither App Paths nor HKCU defaults loop back.
     std::wstring params;
     if (this_pc)
         params = L"shell:MyComputerFolder";
@@ -3444,12 +3382,15 @@ bool Win32Platform::shell_folder_verb_registered() const
         { kFolderVerbKey, L" \"%1\"" },
         { kFolderVerbBgKey, L" \"%V\"" },
         { kDriveVerbKey, L" \"%1\"" },
+        { L"Software\\Classes\\CLSID\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\shell\\LightExplorer",
+          L" \"shell:MyComputerFolder\"" },
     };
     for (const auto& target : targets) {
         const std::wstring key(target.key);
         if (!reg_key_exists(HKEY_CURRENT_USER, target.key))
             return false;
-        if (reg_get_string(HKEY_CURRENT_USER, target.key, nullptr) != L"Open in LightExplorer")
+        const std::wstring label = reg_get_string(HKEY_CURRENT_USER, target.key, nullptr);
+        if (label != core::kOpenInLightExplorerLabel)
             return false;
         if (reg_get_string(HKEY_CURRENT_USER, key.c_str(), L"Icon") != icon)
             return false;
@@ -3505,8 +3446,6 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         r.error = L"Blocked in DEV sandbox.";
         return r;
     }
-    const bool hooks_were_on =
-        reg_value_exists(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"HooksEnabled");
     std::wstring pending_host_exe;
     std::wstring pending_host_cmd;
     const std::wstring exe = exe_path();
@@ -3698,6 +3637,7 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
                 RegDeleteTreeW(HKEY_CURRENT_USER, key);
         if (reg_key_exists(HKEY_CURRENT_USER, L"Software\\Classes\\LightExplorer.Open"))
             RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\LightExplorer.Open");
+        remove_legacy_explorer_verbs();
     };
 
     bool ok = true;
@@ -3705,33 +3645,41 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         ok = ok && backup_save();
 
     const wchar_t* const verb_keys[] = { kFolderVerbKey, kFolderVerbBgKey, kDriveVerbKey };
+    const std::wstring thispc_menu_verb = thispc + L"\\shell\\LightExplorer";
     if (folder_verb) {
         for (int i = 0; i < 3; ++i) {
             const std::wstring key = verb_keys[i];
-            ok = ok && reg_set_string(HKEY_CURRENT_USER, key.c_str(), nullptr, L"Open in LightExplorer");
+            ok = ok && reg_set_string(HKEY_CURRENT_USER, key.c_str(), nullptr, core::kOpenInLightExplorerLabel);
             ok = ok && reg_set_string(HKEY_CURRENT_USER, key.c_str(), L"Icon", (quoted + L",0").c_str());
             const std::wstring cmd_key = key + L"\\command";
             const wchar_t* arg = (i == 1) ? L" \"%V\"" : L" \"%1\"";
             ok = ok && reg_set_string(HKEY_CURRENT_USER, cmd_key.c_str(), nullptr, (quoted + arg).c_str());
         }
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, thispc_menu_verb.c_str(), nullptr,
+                                  core::kOpenInLightExplorerLabel);
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, thispc_menu_verb.c_str(), L"Icon",
+                                  (quoted + L",0").c_str());
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, (thispc_menu_verb + L"\\command").c_str(), nullptr,
+                                  (quoted + L" \"shell:MyComputerFolder\"").c_str());
     } else {
         for (int i = 0; i < 3; ++i) {
             if (RegDeleteTreeW(HKEY_CURRENT_USER, verb_keys[i]) != ERROR_SUCCESS &&
                 reg_key_exists(HKEY_CURRENT_USER, verb_keys[i]))
                 ok = false;
         }
+        if (RegDeleteTreeW(HKEY_CURRENT_USER, thispc_menu_verb.c_str()) != ERROR_SUCCESS &&
+            reg_key_exists(HKEY_CURRENT_USER, thispc_menu_verb.c_str()))
+            ok = false;
     }
 
     if (default_manager) {
         ok = ok && reg_set_string(HKEY_CURRENT_USER, kClassesDirShellKey, nullptr, kDefaultManagerVerb);
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_def_verb.c_str(), nullptr,
-                                  L"Open in LightExplorer");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_def_verb.c_str(), nullptr, L"Open");
         ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_def_verb.c_str(), L"Icon",
                                   (quoted + L",0").c_str());
         ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_def_cmd.c_str(), nullptr, open_cmd.c_str());
         ok = ok && reg_set_string(HKEY_CURRENT_USER, kClassesDriveShellKey, nullptr, kDefaultManagerVerb);
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_def_verb.c_str(), nullptr,
-                                  L"Open in LightExplorer");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_def_verb.c_str(), nullptr, L"Open");
         ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_def_verb.c_str(), L"Icon",
                                   (quoted + L",0").c_str());
         ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_def_cmd.c_str(), nullptr, open_cmd.c_str());
@@ -3775,22 +3723,6 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
                 reg_set_string(HKEY_CURRENT_USER, ip.c_str(), nullptr, fdlg_dll.c_str());
                 reg_set_string(HKEY_CURRENT_USER, ip.c_str(), L"ThreadingModel", L"Apartment");
             }
-            // User-level global hook (legacy comdlg32 + desktop context menu): registry flag
-            // read by the injected DLL, HKCU Run autostart, and the hidden hook host process.
-            ok = ok && reg_set_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"HooksEnabled", 1);
-            const std::wstring host_exe =
-                newest_hook_file(exe_dir, L"LightExplorerHookHost*.exe", L"LightExplorerHookHost.exe");
-            const std::wstring host_cmd = L"\"" + host_exe + L"\"";
-            if (GetFileAttributesW(host_exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                ok = ok && reg_set_string(HKEY_CURRENT_USER,
-                                          L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                                          L"LightExplorerHookHost", host_cmd.c_str());
-                stop_hook_host();
-                // Started after explorer restarts below so the warmed shell cache points at
-                // the fresh explorer instance and the first right-click is immediately fast.
-                pending_host_exe = host_exe;
-                pending_host_cmd = host_cmd;
-            }
         }
     } else {
         ok = ok && backup_restore();
@@ -3801,12 +3733,94 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
             L"Software\\Classes\\CLSID\\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}");
         RegDeleteTreeW(HKEY_CURRENT_USER,
             L"Software\\Classes\\CLSID\\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}");
-        // Real OFF: disable the injected DLLs, remove autostart and stop the hidden host so
-        // Windows Explorer and comdlg32 behave as stock again.
+        // Default manager OFF: disable file-dialog/comdlg hooks; the desktop/Explorer menu
+        // hook may still be needed when the unified context entry toggle is ON.
         delete_value(L"Software\\LightExplorer", L"HooksEnabled");
-        delete_value(L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"LightExplorerHookHost");
-        stop_hook_host();
     }
+
+    // Unified Explorer-context entry toggle (folder verbs + registry mirror for the hook DLL).
+    ok = ok && reg_set_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"ShowInExplorerEntry",
+                             folder_verb ? 1 : 0);
+    // The hidden hook host is needed for the desktop/Explorer modern menu when the context
+    // entry toggle is ON, or for the default file manager hooks when default_manager is ON.
+    const bool hook_needed = default_manager || folder_verb;
+    // Explicit 0 keeps the desktop menu hook off when only the default-manager hooks are on
+    // (otherwise hook_dll falls back to HooksEnabled and still draws the desktop menu).
+    ok = ok && reg_set_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"DesktopMenuEnabled",
+                             folder_verb ? 1 : 0);
+    // A running Explorer only needs a restart when hook binaries changed since it started.
+    bool hook_restart_needed = false;
+    if (hook_needed && !exe_dir.empty()) {
+        auto file_mtime = [](const std::wstring& path) -> ULONGLONG {
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+                return 0;
+            return (static_cast<ULONGLONG>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+                   fad.ftLastWriteTime.dwLowDateTime;
+        };
+        ULONGLONG newest_hook = 0;
+        const std::wstring hook_host_path =
+            newest_hook_file(exe_dir, L"LightExplorerHookHost*.exe", L"LightExplorerHookHost.exe");
+        const std::wstring hook_dll_path =
+            newest_hook_file(exe_dir, L"LightExplorerHook*.dll", L"LightExplorerHook.dll");
+        newest_hook = std::max(newest_hook, file_mtime(hook_host_path));
+        newest_hook = std::max(newest_hook, file_mtime(hook_dll_path));
+        if (newest_hook > 0) {
+            DWORD my_session = 0;
+            const bool have_session =
+                ProcessIdToSessionId(GetCurrentProcessId(), &my_session) != 0;
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snap != INVALID_HANDLE_VALUE) {
+                PROCESSENTRY32W pe{};
+                pe.dwSize = sizeof(pe);
+                if (Process32FirstW(snap, &pe)) {
+                    do {
+                        if (_wcsicmp(pe.szExeFile, L"explorer.exe") != 0)
+                            continue;
+                        DWORD sess = 0;
+                        if (have_session && ProcessIdToSessionId(pe.th32ProcessID, &sess) &&
+                            sess != my_session)
+                            continue;
+                        HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                                  pe.th32ProcessID);
+                        if (!proc)
+                            continue;
+                        FILETIME creation{}, exit_f{}, kernel{}, user{};
+                        if (GetProcessTimes(proc, &creation, &exit_f, &kernel, &user)) {
+                            const ULONGLONG created =
+                                (static_cast<ULONGLONG>(creation.dwHighDateTime) << 32) |
+                                creation.dwLowDateTime;
+                            if (created + 20000000ULL < newest_hook)
+                                hook_restart_needed = true;
+                        }
+                        CloseHandle(proc);
+                    } while (Process32NextW(snap, &pe) && !hook_restart_needed);
+                }
+                CloseHandle(snap);
+            }
+        }
+    }
+    if (hook_needed && !exe_dir.empty()) {
+        const std::wstring host_exe =
+            newest_hook_file(exe_dir, L"LightExplorerHookHost*.exe", L"LightExplorerHookHost.exe");
+        const std::wstring host_cmd = L"\"" + host_exe + L"\"";
+        if (GetFileAttributesW(host_exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            ok = ok && reg_set_string(HKEY_CURRENT_USER,
+                                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                                      L"LightExplorerHookHost", host_cmd.c_str());
+            stop_hook_host();
+            // Started after explorer restarts below so the warmed shell cache points at
+            // the fresh explorer instance and the first right-click is immediately fast.
+            pending_host_exe = host_exe;
+            pending_host_cmd = host_cmd;
+        }
+    } else {
+        delete_value(L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"LightExplorerHookHost");
+        if (!default_manager)
+            stop_hook_host();
+    }
+    if (default_manager)
+        ok = ok && reg_set_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"HooksEnabled", 1);
     cleanup_old_layout();
     if (ok && default_manager && !shell_default_manager())
         ok = false;
@@ -3832,12 +3846,10 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         }
     }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-    if (default_manager || hooks_were_on)
-        restart_explorer_shell();
-    if (!pending_host_exe.empty()) {
-        Sleep(250);
+    if (!pending_host_exe.empty())
         start_hook_host(pending_host_exe, pending_host_cmd);
-    }
+    if (hook_restart_needed)
+        restart_explorer_shell();
     r.ok = true;
     return r;
 }
@@ -3878,18 +3890,39 @@ core::Settings Win32Platform::read_settings_disk() const
         hide_ext = 1;
     core::Settings s;
     s.show_extensions = hide_ext == 0;
+    auto migrate_context_toggle = [&](bool has_ini_key, bool ini_value) {
+        core::ShowInExplorerMigration m;
+        m.has_ini_key = has_ini_key;
+        m.ini_value = ini_value;
+        DWORD mirror = 0;
+        if (reg_get_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"ShowInExplorerEntry", mirror)) {
+            m.has_registry_value = true;
+            m.registry_value = mirror != 0;
+        }
+        m.legacy_folder_verbs_registered = reg_key_exists(HKEY_CURRENT_USER, kFolderVerbKey) ||
+                                           reg_key_exists(HKEY_CURRENT_USER, kFolderVerbBgKey) ||
+                                           reg_key_exists(HKEY_CURRENT_USER, kDriveVerbKey);
+        return core::resolve_show_in_explorer_entry(m);
+    };
     const std::wstring text = read_utf8_file(settings_path(), 256 * 1024);
-    if (text.empty())
+    if (text.empty()) {
+        s.show_in_explorer_entry = migrate_context_toggle(false, s.show_in_explorer_entry);
         return s;
+    }
     const bool has_ext_key = text.find(L"show_extensions=") != std::wstring::npos;
+    const bool has_ctx_key = text.find(L"show_in_explorer_entry=") != std::wstring::npos;
     s = core::settings_parse(text);
     if (!has_ext_key)
         s.show_extensions = hide_ext == 0;
+    if (!has_ctx_key)
+        s.show_in_explorer_entry = migrate_context_toggle(false, s.show_in_explorer_entry);
     return s;
 }
 
 core::Settings Win32Platform::load_settings()
 {
+    if (!dev_)
+        remove_legacy_explorer_verbs();
     core::Settings s = read_settings_disk();
     settings_baseline_ = s;
     settings_baseline_valid_ = true;
@@ -3916,6 +3949,10 @@ void Win32Platform::save_settings(const core::Settings& settings)
     if (ok) {
         settings_baseline_ = out;
         settings_baseline_valid_ = true;
+        // Mirror the context-menu entry toggle for the Explorer hook DLL (not in DEV).
+        if (!dev_)
+            reg_set_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"ShowInExplorerEntry",
+                          out.show_in_explorer_entry ? 1 : 0);
     }
     if (ok)
         DIAG_INFO("settings", "save", L"path=\"%ls\" dev=%d theme=%d tabs=%zu view=%d",

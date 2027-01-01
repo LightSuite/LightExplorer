@@ -1463,7 +1463,8 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         SetFocus(hwnd_);
         if (app_) {
             app_->mouse_down(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), false,
-                             (wparam & MK_CONTROL) != 0, (wparam & MK_SHIFT) != 0, false);
+                             (wparam & MK_CONTROL) != 0, (wparam & MK_SHIFT) != 0, false,
+                             (GetKeyState(VK_MENU) & 0x8000) != 0);
             if (app_->mouse_captured())
                 SetCapture(hwnd_);
             if (app_->take_close_request())
@@ -1473,9 +1474,15 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
+        SetFocus(hwnd_);
         if (app_) {
             app_->mouse_down(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), false,
-                             (wparam & MK_CONTROL) != 0, (wparam & MK_SHIFT) != 0, true);
+                             (wparam & MK_CONTROL) != 0, (wparam & MK_SHIFT) != 0, true,
+                             (GetKeyState(VK_MENU) & 0x8000) != 0);
+            // Same capture contract as WM_LBUTTONDOWN: a double-click may start a marquee,
+            // divider drag or header drag and must still receive the release outside.
+            if (app_->mouse_captured())
+                SetCapture(hwnd_);
             if (app_->take_close_request())
                 PostMessageW(hwnd_, WM_CLOSE, 0, 0);
         }
@@ -1486,7 +1493,8 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (app_)
             app_->mouse_up(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), false,
                            (GetKeyState(VK_CONTROL) & 0x8000) != 0,
-                           (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                           (GetKeyState(VK_SHIFT) & 0x8000) != 0,
+                           (GetKeyState(VK_MENU) & 0x8000) != 0);
         if (GetCapture() == hwnd_)
             ReleaseCapture();
         sync_accessible();
@@ -1496,11 +1504,13 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             app_->mouse_capture_lost();
         return 0;
     case WM_MBUTTONDOWN:
+    case WM_MBUTTONDBLCLK:
         if (app_)
             app_->middle_click(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
         sync_accessible();
         return 0;
     case WM_XBUTTONDOWN:
+    case WM_XBUTTONDBLCLK:
         if (app_) {
             const WORD btn = GET_XBUTTON_WPARAM(wparam);
             if (btn == XBUTTON1)
@@ -1511,6 +1521,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         sync_accessible();
         return TRUE;
     case WM_RBUTTONDOWN:
+    case WM_RBUTTONDBLCLK:
         if (app_) {
             app_->mouse_down(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), true,
                              (wparam & MK_CONTROL) != 0, (wparam & MK_SHIFT) != 0, false);
@@ -1524,7 +1535,8 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (app_)
             app_->mouse_up(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), true,
                            (GetKeyState(VK_CONTROL) & 0x8000) != 0,
-                           (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                           (GetKeyState(VK_SHIFT) & 0x8000) != 0,
+                           (GetKeyState(VK_MENU) & 0x8000) != 0);
         if (GetCapture() == hwnd_)
             ReleaseCapture();
         sync_accessible();
@@ -1534,7 +1546,21 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
             ScreenToClient(hwnd_, &pt);
             app_->mouse_move(pt.x, pt.y, (GetKeyState(VK_CONTROL) & 0x8000) != 0, false, true);
-            app_->mouse_wheel(GET_WHEEL_DELTA_WPARAM(wparam), (LOWORD(wparam) & MK_SHIFT) != 0);
+            app_->mouse_wheel(GET_WHEEL_DELTA_WPARAM(wparam), (LOWORD(wparam) & MK_SHIFT) != 0,
+                              (GET_KEYSTATE_WPARAM(wparam) & MK_CONTROL) != 0);
+        }
+        sync_accessible();
+        return 0;
+    }
+    case WM_MOUSEHWHEEL: {
+        if (app_) {
+            POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+            ScreenToClient(hwnd_, &pt);
+            app_->mouse_move(pt.x, pt.y, (GetKeyState(VK_CONTROL) & 0x8000) != 0, false, true);
+            // Positive horizontal wheel delta scrolls right; mouse_wheel treats negative as
+            // advancing right/down like a vertical wheel.
+            app_->mouse_wheel(-GET_WHEEL_DELTA_WPARAM(wparam), true,
+                              (GET_KEYSTATE_WPARAM(wparam) & MK_CONTROL) != 0);
         }
         sync_accessible();
         return 0;

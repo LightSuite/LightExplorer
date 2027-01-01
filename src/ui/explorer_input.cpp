@@ -371,26 +371,49 @@ Hit ExplorerApp::hit_test(int x, int y) const
     return Hit{};
 }
 
-RECT ExplorerApp::marquee_rect() const
+RECT ExplorerApp::marquee_content_rect() const
 {
     if (!marquee_active_ || tabs_.empty())
         return RECT{};
     const RECT vp = layout_.content_viewport;
-    int x0 = std::min(marquee_start_.x, marquee_end_.x);
-    int x1 = std::max(marquee_start_.x, marquee_end_.x);
-    int y0 = std::min(marquee_start_.y, marquee_end_.y);
-    int y1 = std::max(marquee_start_.y, marquee_end_.y);
+    const TabState& t = tab();
+    // Anchor and current pointer are stored in content space (scroll-independent) so
+    // autoscroll/wheel never deselects items that scrolled out of the viewport.
+    const int ex = static_cast<int>(mouse_.x) - static_cast<int>(vp.left);
+    const int ey = static_cast<int>(mouse_.y) - static_cast<int>(vp.top) + t.scroll_y;
+    const int sx = static_cast<int>(marquee_start_.x);
+    const int sy = static_cast<int>(marquee_start_.y);
+    int x0 = std::min(sx, ex);
+    int x1 = std::max(sx, ex);
+    int y0 = std::min(sy, ey);
+    int y1 = std::max(sy, ey);
+    const int tx = std::max(1, MulDiv(GetSystemMetrics(SM_CXDRAG), dpi_, 96));
+    const int ty = std::max(1, MulDiv(GetSystemMetrics(SM_CYDRAG), dpi_, 96));
+    if (x1 - x0 < tx && y1 - y0 < ty)
+        return RECT{};
+    // Allow one-axis drags (a thin 1 px selection band still has to intersect items).
+    x1 = std::max(x1, x0 + 1);
+    y1 = std::max(y1, y0 + 1);
+    return RECT{ x0, y0, x1, y1 };
+}
+
+RECT ExplorerApp::marquee_rect() const
+{
+    const RECT c = marquee_content_rect();
+    if (c.right <= c.left || c.bottom <= c.top || tabs_.empty())
+        return RECT{};
+    const RECT vp = layout_.content_viewport;
+    const TabState& t = tab();
+    int x0 = static_cast<int>(c.left) + static_cast<int>(vp.left);
+    int x1 = static_cast<int>(c.right) + static_cast<int>(vp.left);
+    int y0 = static_cast<int>(c.top) + static_cast<int>(vp.top) - t.scroll_y;
+    int y1 = static_cast<int>(c.bottom) + static_cast<int>(vp.top) - t.scroll_y;
     x0 = std::clamp(x0, static_cast<int>(vp.left), static_cast<int>(vp.right));
     x1 = std::clamp(x1, static_cast<int>(vp.left), static_cast<int>(vp.right));
     y0 = std::clamp(y0, static_cast<int>(vp.top), static_cast<int>(vp.bottom));
     y1 = std::clamp(y1, static_cast<int>(vp.top), static_cast<int>(vp.bottom));
-    // Ignore click jitter below the drag threshold; allow one-axis drags (horizontal or
-    // vertical marquee still needs to show a thin 1 px selection band).
-    const int min_drag = S(2);
-    if (x1 - x0 < min_drag && y1 - y0 < min_drag)
+    if (x1 <= x0 || y1 <= y0)
         return RECT{};
-    x1 = std::max(x1, x0 + 1);
-    y1 = std::max(y1, y0 + 1);
     return RECT{ x0, y0, x1, y1 };
 }
 
@@ -409,6 +432,7 @@ void ExplorerApp::cancel_marquee()
     }
     marquee_base_.clear();
     marquee_additive_ = false;
+    marquee_xor_ = false;
     marquee_right_ = false;
     item_drag_single_open_ = false;
     item_drag_right_ = false;
@@ -421,6 +445,14 @@ void ExplorerApp::cancel_marquee()
 
 void ExplorerApp::mouse_capture_lost()
 {
+    if (usage_drag_active_) {
+        usage_drag_active_ = false;
+        persist_settings();
+        hover_ = Hit{};
+        relayout();
+        invalidate();
+        return;
+    }
     if (nav_resize_active_) {
         nav_resize_active_ = false;
         hover_ = Hit{};
@@ -533,18 +565,16 @@ void ExplorerApp::update_marquee_selection()
     // (marquee_base_ still holds the pre-marquee selection so Esc/capture-loss restores it.)
     std::vector<char> sel = marquee_additive_ ? marquee_base_ : std::vector<char>();
     sel.resize(count, 0);
-    const RECT mr = marquee_rect();
+    const RECT mr = marquee_content_rect();
     if (mr.right > mr.left && mr.bottom > mr.top) {
-        const RECT vp = layout_.content_viewport;
         for (const auto& v : visuals_) {
             if (v.header || v.item < 0 || static_cast<size_t>(v.item) >= count)
                 continue;
-            const RECT abs{ static_cast<int>(vp.left + v.rect.left),
-                            static_cast<int>(vp.top + v.rect.top) - t.scroll_y,
-                            static_cast<int>(vp.left + v.rect.right),
-                            static_cast<int>(vp.top + v.rect.bottom) - t.scroll_y };
-            if (abs.left < mr.right && abs.right > mr.left && abs.top < mr.bottom && abs.bottom > mr.top)
-                sel[static_cast<size_t>(v.item)] = 1;
+            const RECT& vr = v.rect;  // content coordinates, same space as the marquee
+            if (vr.left < mr.right && vr.right > mr.left && vr.top < mr.bottom && vr.bottom > mr.top) {
+                const size_t idx = static_cast<size_t>(v.item);
+                sel[idx] = marquee_xor_ ? (sel[idx] ? 0 : 1) : 1;
+            }
         }
     }
     if (picker_single_select()) {
@@ -614,8 +644,15 @@ void ExplorerApp::update_nav_drag_drop(int x, int y)
 
 void ExplorerApp::update_item_drag_drop(int x, int y)
 {
-    (void)x;
     if (!item_drag_active_ || !item_drag_over_sidebar_ || item_drag_over_recycle_) {
+        item_drop_index_ = -1;
+        item_drop_y_ = -1;
+        return;
+    }
+    // Only the Quick access insertion edges pin; hovering a row center highlights the folder
+    // as a drop destination instead of drawing an insertion line.
+    std::wstring folder;
+    if (nav_drop_target_at(x, y, &folder) != NavDropMode::Pin) {
         item_drop_index_ = -1;
         item_drop_y_ = -1;
         return;
@@ -626,7 +663,7 @@ void ExplorerApp::update_item_drag_drop(int x, int y)
 }
 
 void ExplorerApp::arm_item_drag(int x, int y, int hit_index, bool right, bool single_open,
-                                bool deferred_collapse)
+                                bool deferred_collapse, bool deferred_toggle)
 {
     if (tabs_.empty())
         return;
@@ -639,6 +676,7 @@ void ExplorerApp::arm_item_drag(int x, int y, int hit_index, bool right, bool si
     item_drag_pos_ = { x, y };
     item_drag_item_ = hit_index;
     item_drag_deferred_collapse_ = deferred_collapse;
+    item_drag_deferred_toggle_ = deferred_toggle;
     item_drag_single_open_ = single_open;
     item_drag_right_ = right;
     item_drag_base_selection_ = t.selected;
@@ -681,6 +719,7 @@ void ExplorerApp::begin_item_drag(int x, int y)
     }
     marquee_base_.clear();
     marquee_additive_ = false;
+    marquee_xor_ = false;
     item_drag_pending_ = false;
     item_drag_active_ = true;
     item_drag_single_open_ = false;
@@ -720,9 +759,12 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
             invalidate();
         return;
     }
+    const int drag_tx = std::max(1, MulDiv(GetSystemMetrics(SM_CXDRAG), dpi_, 96));
+    const int drag_ty = std::max(1, MulDiv(GetSystemMetrics(SM_CYDRAG), dpi_, 96));
     if (nav_drag_pending_ || nav_drag_active_) {
         if (nav_drag_pending_ && !from_wheel) {
-            if (std::abs(x - nav_drag_start_.x) >= S(4) || std::abs(y - nav_drag_start_.y) >= S(4)) {
+            if (std::abs(x - nav_drag_start_.x) >= drag_tx ||
+                std::abs(y - nav_drag_start_.y) >= drag_ty) {
                 nav_drag_pending_ = false;
                 nav_drag_active_ = true;
                 pressed_ = Hit{};
@@ -744,7 +786,8 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
             return;
         }
         if (item_drag_pending_ && !from_wheel) {
-            if (std::abs(x - item_drag_start_.x) >= S(4) || std::abs(y - item_drag_start_.y) >= S(4)) {
+            if (std::abs(x - item_drag_start_.x) >= drag_tx ||
+                std::abs(y - item_drag_start_.y) >= drag_ty) {
                 // Press-and-hold drag that started on an item is always a file drag (drag to
                 // sidebar to pin, drag inside content to move/copy, drag out starts OLE), never
                 // a marquee selection.
@@ -876,7 +919,8 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
         return;
     }
     if (marquee_active_) {
-        marquee_end_ = { x, y };
+        marquee_end_ = { x - static_cast<int>(layout_.content_viewport.left),
+                         y - static_cast<int>(layout_.content_viewport.top) + tab().scroll_y };
         update_marquee_selection();
         invalidate();
         return;
@@ -1003,23 +1047,27 @@ void ExplorerApp::mouse_leave()
         invalidate_hit_change(old, empty);
 }
 
-void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click)
+void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click,
+                             bool alt)
 {
     user_interacted_ = true;
     mouse_ = { x, y };
+    // A second button pressed during an active gesture cancels and restores it instead of
+    // restarting the gesture on top of the previous one (which overwrote the restore base).
+    if (marquee_active_) {
+        cancel_marquee();
+        return;
+    }
+    if (item_drag_pending_ || item_drag_active_) {
+        cancel_item_drag();
+        return;
+    }
+    if (nav_drag_pending_ || nav_drag_active_) {
+        cancel_nav_drag();
+        return;
+    }
     pressed_ = Hit{};
     hover_select_armed_ = false;
-    if (item_drag_pending_ || item_drag_active_) {
-        item_drag_pending_ = false;
-        item_drag_active_ = false;
-        item_drag_over_sidebar_ = false;
-        item_drag_over_recycle_ = false;
-        item_drag_item_ = -1;
-        item_drag_deferred_collapse_ = false;
-        item_drag_single_open_ = false;
-        item_drag_right_ = false;
-        item_drag_paths_.clear();
-    }
     if (!right) {
         const Hit cap = hit_test(x, y);
         if (cap.kind == Hit::Kind::CaptionMin || cap.kind == Hit::Kind::CaptionMax ||
@@ -1431,7 +1479,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         if (h.kind == Hit::Kind::Item && h.index >= 0) {
             TabState& t = tab();
             if (h.index >= static_cast<int>(t.selected.size()) ||
-                t.selected[static_cast<size_t>(h.index)] == 0 || ctrl)
+                t.selected[static_cast<size_t>(h.index)] == 0)
                 select_arrangement_item(h.index, ctrl, false);
             // Right press on an item arms a right-drag / right-click gesture: the context menu
             // opens on release without threshold, or a right-drag starts after ~4 px.
@@ -1447,10 +1495,13 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             // the resulting selection. A plain right click opens the background menu on
             // release with no drag. Esc cancels without opening any menu.
             TabState& t = tab();
+            const RECT vp = layout_.content_viewport;
             marquee_active_ = true;
             marquee_right_ = true;
-            marquee_start_ = { x, y };
-            marquee_end_ = { x, y };
+            marquee_start_ = { x - static_cast<int>(vp.left),
+                               y - static_cast<int>(vp.top) + t.scroll_y };
+            marquee_end_ = marquee_start_;
+            marquee_xor_ = ctrl && !picker_single_select();
             marquee_additive_ = ctrl && !picker_single_select();
             marquee_base_ = t.selected;  // captured before clearing so Esc restores it
             if (!marquee_additive_) {
@@ -1653,10 +1704,13 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
     if ((h.kind == Hit::Kind::None || blank_in_row) &&
         pt_in(layout_.content_viewport, x, y) && !pt_in(layout_.details_header, x, y)) {
         TabState& t = tab();
+        const RECT vp = layout_.content_viewport;
         marquee_active_ = true;
         marquee_right_ = false;
-        marquee_start_ = { x, y };
-        marquee_end_ = { x, y };
+        marquee_start_ = { x - static_cast<int>(vp.left),
+                           y - static_cast<int>(vp.top) + t.scroll_y };
+        marquee_end_ = marquee_start_;
+        marquee_xor_ = ctrl && !picker_single_select();
         marquee_additive_ = (ctrl || shift) && !picker_single_select();
         marquee_base_ = t.selected;  // captured before clearing so Esc restores it
         if (!marquee_additive_) {
@@ -1681,18 +1735,25 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         // still move/copy/pin files; ctrl/shift clicks only extend the selection.
         const bool single_open = arm_drag && single_click_ && picker_mode_ == 0 && !ctrl && !shift;
         bool deferred_collapse = false;
+        bool deferred_toggle = false;
         TabState& t = tab();
-        if (arm_drag && !ctrl && !shift &&
-            h.index < static_cast<int>(t.selected.size()) && t.selected[static_cast<size_t>(h.index)] != 0 &&
-            core::selected_count(t.selected) > 1) {
+        const bool was_selected =
+            h.index >= 0 && h.index < static_cast<int>(t.selected.size()) &&
+            t.selected[static_cast<size_t>(h.index)] != 0;
+        if (arm_drag && ctrl && !shift && was_selected) {
+            // Ctrl+press on an already selected item keeps it in the selection so the whole
+            // selection can be dragged; a release without drag toggles it off.
+            deferred_toggle = true;
+        } else if (arm_drag && !ctrl && !shift && was_selected &&
+                   core::selected_count(t.selected) > 1) {
             deferred_collapse = true;
         } else if (arm_drag && single_click_ && picker_mode_ == 0) {
             select_arrangement_item(h.index, ctrl, shift);
         } else {
-            activate_hit(h, ctrl, shift, double_click);
+            activate_hit(h, ctrl, shift, double_click, alt);
         }
         if (arm_drag)
-            arm_item_drag(x, y, h.index, false, single_open, deferred_collapse);
+            arm_item_drag(x, y, h.index, false, single_open, deferred_collapse, deferred_toggle);
         return;
     }
     if (!right && h.kind == Hit::Kind::NavRow && h.index >= 0 &&
@@ -1720,7 +1781,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
     }
 }
 
-void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift)
+void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift, bool alt)
 {
     if (usage_drag_active_) {
         usage_drag_active_ = false;
@@ -1773,6 +1834,7 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift)
         item_drag_over_recycle_ = false;
         item_drag_item_ = -1;
         item_drag_deferred_collapse_ = false;
+    item_drag_deferred_toggle_ = false;
         item_drag_single_open_ = false;
         item_drag_right_ = false;
         item_drag_paths_.clear();
@@ -1789,8 +1851,10 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift)
         if (!was_active && was_right) {
             // Right-click without crossing the drag threshold: standard item context menu.
             hover_ = hit_test(x, y);
-            if (!tabs_.empty())
+            if (!tabs_.empty()) {
+                context_classic_override_ = shift;  // Shift+right-click opens the classic menu.
                 open_menu(MenuKind::Context, POINT{ x, y }, true);
+            }
             invalidate();
             return;
         }
@@ -1804,8 +1868,8 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift)
         const bool over_recycle = over && item_drag_over_recycle_;
         const int dragged_item = item_drag_item_;
         const bool deferred_collapse = item_drag_deferred_collapse_;
+        const bool deferred_toggle = item_drag_deferred_toggle_;
         const bool single_open = item_drag_single_open_;
-        const int drop_slot = item_drop_index_;
         std::vector<std::wstring> paths = item_drag_paths_;
         item_drag_pending_ = false;
         item_drag_active_ = false;
@@ -1813,6 +1877,7 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift)
         item_drag_over_recycle_ = false;
         item_drag_item_ = -1;
         item_drag_deferred_collapse_ = false;
+    item_drag_deferred_toggle_ = false;
         item_drag_single_open_ = false;
         item_drag_right_ = false;
         item_drag_paths_.clear();
@@ -1822,17 +1887,17 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift)
         item_drop_y_ = -1;
         if (was_active && over_recycle && !paths.empty()) {
             recycle_drop_paths(paths);
-        } else if (was_active && over && !paths.empty()) {
-            pin_paths(paths, drop_slot);
         } else if (was_active && !paths.empty()) {
-            // Internal drag released over the content view: drop into the folder under the
-            // cursor or the current folder (Ctrl copies, Shift moves, same-drive default move;
-            // releasing over the same folder is a no-op for move and duplicates for copy).
-            const uint32_t effect = drop_effect_at(x, y, 3u, ctrl, shift, paths);
+            // Internal drag released over content, a nav-pane folder row or a Quick access
+            // insertion edge (Ctrl copies, Shift moves, Alt/Ctrl+Shift link, same-drive default
+            // move; move over the same folder is a no-op).
+            const uint32_t effect = drop_effect_at(x, y, 7u, ctrl, shift, paths, alt);
             if (effect != 0)
                 drop_external_paths_at(paths, x, y, effect);
         } else if (!was_active) {
-            if (deferred_collapse && dragged_item >= 0)
+            if (deferred_toggle && dragged_item >= 0)
+                select_arrangement_item(dragged_item, true, false);
+            else if (deferred_collapse && dragged_item >= 0)
                 select_arrangement_item(dragged_item, false, false);
             if (single_open && dragged_item >= 0) {
                 const Hit up = hit_test(x, y);
@@ -1997,13 +2062,15 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift)
     if (!marquee_active_ || right != marquee_right_)
         return;
     mouse_ = { x, y };
-    marquee_end_ = { x, y };
+    marquee_end_ = { x - static_cast<int>(layout_.content_viewport.left),
+                     y - static_cast<int>(layout_.content_viewport.top) + tab().scroll_y };
     update_marquee_selection();
     const bool was_right = marquee_right_;
     marquee_active_ = false;
     marquee_right_ = false;
     marquee_base_.clear();
     marquee_additive_ = false;
+    marquee_xor_ = false;
     item_drag_paths_.clear();
     item_drag_base_selection_.clear();
     item_drag_item_ = -1;
@@ -2011,20 +2078,47 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift)
         // Right-button release opens the context menu for the current selection: file/folder
         // verbs when the marquee selected items, background verbs when it selected none.
         hover_ = hit_test(x, y);
-        if (!tabs_.empty())
+        if (!tabs_.empty()) {
+            context_classic_override_ = shift;  // Shift+right-click opens the classic menu.
             open_menu(MenuKind::Context, POINT{ x, y }, true);
+        }
         return;
     }
     invalidate();
 }
 
-void ExplorerApp::mouse_wheel(int delta, bool horizontal)
+void ExplorerApp::mouse_wheel(int delta, bool horizontal, bool ctrl)
 {
     if (delta == 0 || settings_active_ || columns_dialog_active_ || folder_options_active_)
         return;
+    // Accumulate high-resolution/sub-120 deltas per axis; reverse direction resets.
+    int& acc = horizontal ? wheel_accum_h_ : wheel_accum_v_;
+    if ((acc > 0 && delta < 0) || (acc < 0 && delta > 0))
+        acc = 0;
+    acc += delta;
+    if (std::abs(acc) < 120)
+        return;
+    delta = (acc / 120) * 120;
+    acc %= 120;
     if (terminal_visible() && pt_in(layout_.terminal_area, mouse_.x, mouse_.y)) {
         active_terminal_session().vt.scroll_lines(delta < 0 ? -3 : 3);
         invalidate();
+        return;
+    }
+    if (ctrl && !horizontal && picker_mode_ == 0 && tabs_.empty() == false) {
+        // Ctrl+wheel zooms the view size (Explorer icon-size/detail zoom sequence).
+        static const core::ViewMode kZoom[] = {
+            core::ViewMode::ExtraLarge, core::ViewMode::Large,    core::ViewMode::Medium,
+            core::ViewMode::Small,      core::ViewMode::List,     core::ViewMode::Details,
+            core::ViewMode::Tiles,      core::ViewMode::Content,
+        };
+        const core::ViewMode cur = tab().view;
+        int idx = 5;
+        for (int i = 0; i < 8; ++i)
+            if (kZoom[i] == cur)
+                idx = i;
+        idx = std::clamp(idx + (delta > 0 ? -1 : 1), 0, 7);
+        set_view(kZoom[idx]);
         return;
     }
     if (horizontal) {
@@ -2063,17 +2157,24 @@ void ExplorerApp::mouse_wheel(int delta, bool horizontal)
     if (tabs_.empty())
         return;
     TabState& t = tab();
-    int step = S(kRowH) * 3;
+    UINT scroll_lines = 3;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &scroll_lines, 0);
+    int row_unit = S(kRowH);
     if (core::is_this_pc(t.path))
-        step = S(kCardH) + S(kCardGap);
+        row_unit = S(kCardH) + S(kCardGap);
     else if (is_grid_view(t.view))
-        step = S(grid_spec(t.view).cell_h) * 2;
+        row_unit = S(grid_spec(t.view).cell_h);
     else if (t.view == core::ViewMode::Tiles)
-        step = (S(kTileH) + S(kTileGap)) * 2;
+        row_unit = S(kTileH) + S(kTileGap);
     else if (t.view == core::ViewMode::List)
-        step = S(kListRowH) * 3;
+        row_unit = S(kListRowH);
     else if (t.view == core::ViewMode::Content)
-        step = S(kTileContentH) * 2;
+        row_unit = S(kTileContentH);
+    const int vp_h = std::max(1, static_cast<int>(layout_.content_viewport.bottom -
+                                                  layout_.content_viewport.top));
+    const int step = scroll_lines == WHEEL_PAGESCROLL
+                         ? vp_h
+                         : row_unit * std::max<int>(1, static_cast<int>(scroll_lines));
     const int before = t.scroll_y;
     t.scroll_y += delta < 0 ? step : -step;
     clamp_scroll(t);
@@ -2240,12 +2341,30 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         return true;
     }
     if (column_resize_active_ || (header_press_active_ && header_drag_active_) || hscroll_drag_active_ ||
-        scroll_drag_active_) {
+        scroll_drag_active_ || pane_resize_active_ || nav_resize_active_ || usage_drag_active_) {
         if (vk == VK_ESCAPE) {
             if (column_resize_active_) {
                 if (core::ColumnPref* pref = column_pref(column_resize_id_))
                     pref->width = column_resize_start_width_;
                 column_resize_active_ = false;
+                relayout();
+            }
+            if (pane_resize_active_) {
+                if (pane_resize_preview_)
+                    preview_width_ = pane_resize_start_w_;
+                else
+                    pane_width_ = pane_resize_start_w_;
+                pane_resize_active_ = false;
+                relayout();
+            }
+            if (nav_resize_active_) {
+                nav_width_ = nav_resize_start_w_;
+                nav_resize_active_ = false;
+                relayout();
+            }
+            if (usage_drag_active_) {
+                usage_height_ = usage_drag_start_h_;
+                usage_drag_active_ = false;
                 relayout();
             }
             if (header_press_active_) {
@@ -2616,6 +2735,7 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
     // Keyboard-invoked context menu (Apps key or Shift+F10): anchored to the selected item
     // (or the content viewport corner), clamped/flipped exactly like a right-click menu.
     if (vk == VK_APPS || (vk == VK_F10 && shift && !ctrl && !alt)) {
+        context_classic_override_ = shift;  // Shift+F10 opens the classic menu.
         open_context_menu_keyboard();
         return true;
     }
@@ -2637,6 +2757,25 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         }
         if (vk == 'C') {
             cmd_copy_path();
+            return true;
+        }
+        if (vk == 'E') {
+            // Expand the navigation tree down to the current folder and keep it visible.
+            if (show_nav_pane_ && !tabs_.empty()) {
+                this_pc_expanded_ = true;
+                const RECT roi = layout_.nav_pane;
+                for (const auto& row : layout_.nav_rows) {
+                    if (!core::iequals(row.path, tab().path))
+                        continue;
+                    if (row.rect.top < roi.top)
+                        nav_scroll_ = std::max(0, nav_scroll_ - static_cast<int>(roi.top - row.rect.top) - S(4));
+                    else if (row.rect.bottom > roi.bottom)
+                        nav_scroll_ += static_cast<int>(row.rect.bottom - roi.bottom) + S(4);
+                    break;
+                }
+                relayout();
+                invalidate();
+            }
             return true;
         }
         if (vk >= '1' && vk <= '8') {
@@ -2693,6 +2832,10 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         case 'C': copy_selection(false); return true;
         case 'X': copy_selection(true); return true;
         case 'V': paste_clipboard(); return true;
+        case 'D':
+            if (picker_mode_ == 0)
+                request_delete(false);
+            return true;
         case 'L': begin_path_edit(); return true;
         case 'N':
             if (picker_mode_ == 0)
@@ -2700,6 +2843,11 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
             return true;
         case 'T': if (picker_mode_ == 0) new_tab(); return true;
         case 'W': if (picker_mode_ == 0) close_tab(active_); return true;
+        case VK_ADD:
+        case VK_OEM_PLUS:
+            if (!tabs_.empty() && tab().view == core::ViewMode::Details)
+                execute_command(Command::ColumnSizeAllToFit, 0);
+            return true;
         default: break;
         }
     }
@@ -2740,7 +2888,14 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
     case VK_ESCAPE:
         if (!tab().search.empty() || search_focus_)
             end_search_focus(true);
-        else if (!notice_.empty())
+        else if (clipboard_cut_ && has_clipboard_) {
+            std::vector<std::wstring> paths;
+            bool cut = false;
+            if (platform_.get_clipboard_files(paths, cut) && cut)
+                platform_.set_clipboard_files(paths, false);
+            clipboard_cut_ = false;
+            set_notice(L"Cut canceled.");
+        } else if (!notice_.empty())
             clear_notice();
         return true;
     case VK_LEFT: move_selection(-1, 0, shift); return true;
@@ -2930,7 +3085,7 @@ void ExplorerApp::char_input(wchar_t ch)
         apply_typeahead(ch);
 }
 
-void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_click)
+void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_click, bool alt)
 {
     // Window chrome never depends on open tabs/overlays.
     if (h.kind == Hit::Kind::CaptionMin) {
@@ -3179,7 +3334,11 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
     case Hit::Kind::Item:
         if (h.index < 0 || static_cast<size_t>(h.index) >= t.arrangement.items.size())
             return;
-        if (double_click || (single_click_ && !ctrl && !shift && picker_mode_ == 0)) {
+        if (double_click && alt) {
+            // Alt+double-click opens Properties for the clicked item (Windows Explorer).
+            select_arrangement_item(h.index, false, false);
+            properties_selected();
+        } else if (double_click || (single_click_ && !ctrl && !shift && picker_mode_ == 0)) {
             // "Find the one I want, double-click, open only that one": collapse the selection
             // to the clicked item (unless Ctrl-additive) and open only it. In single-click mode
             // a plain click opens the item; Ctrl/Shift still extend the selection.
