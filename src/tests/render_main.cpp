@@ -3074,6 +3074,36 @@ void flow_marquee(FlowReport& r)
         }
         r.check("marquee_edge_autoscroll", start_ok && ticking && moved && selected_more && stopped);
     }
+
+    // Marquee anchor lives in content coordinates: wheel-scrolling during a rubber band keeps
+    // items that leave the viewport selected instead of dropping them.
+    {
+        AppFixture f3;
+        boot(f3);
+        for (int i = 0; i < 80; ++i)
+            f3.fake.put_file(L"C:\\Temp\\ms" + std::to_wstring(i) + L".txt", 10 + i, 134116992000000000ull);
+        ExplorerApp& a = *f3.app;
+        a.navigate(L"C:\\Temp");
+        a.key_down('6', true, true, false);  // Details view: row whitespace starts a marquee
+        a.relayout();
+        const RECT v = a.layout().content_viewport;
+        const int sx = static_cast<int>(v.right) - 8;
+        const int sy = static_cast<int>(a.layout().details_header.bottom) + 6;
+        a.mouse_down(sx, sy, false, false, false, false);
+        const bool started = a.marquee_active();
+        a.mouse_move(static_cast<int>(v.left) + 8, static_cast<int>(v.top) + 120);
+        const size_t before = core::selected_count(a.tab().selected);
+        const bool top_selected = before > 0 && a.tab().selected[0] != 0;
+        for (int i = 0; i < 8; ++i)
+            a.mouse_wheel(-120, false);
+        const bool scrolled = a.tab().scroll_y > 0 && a.marquee_active();
+        const size_t after = core::selected_count(a.tab().selected);
+        const bool kept = after >= before && a.tab().selected[0] != 0;
+        a.mouse_up(static_cast<int>(v.left) + 8, static_cast<int>(v.top) + 120);
+        const size_t after_up = core::selected_count(a.tab().selected);
+        r.check("marquee_scroll_keeps_selection",
+                started && top_selected && scrolled && kept && after_up >= before);
+    }
     app.shutdown();
 }
 

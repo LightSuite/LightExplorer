@@ -867,6 +867,8 @@ public:
     // Current rubber-band rectangle in client coordinates (clamped to the content viewport;
     // empty when no marquee is active).
     RECT marquee_rect() const;
+    // Rubber-band rectangle in unclipped content coordinates (independent of scroll offset).
+    RECT marquee_content_rect() const;
     // Ends the rubber band without applying further changes; restores the pre-drag selection
     // when `restore` is true (Esc / capture loss).
     void cancel_marquee();

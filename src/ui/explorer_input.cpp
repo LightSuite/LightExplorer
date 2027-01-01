@@ -371,26 +371,49 @@ Hit ExplorerApp::hit_test(int x, int y) const
     return Hit{};
 }
 
-RECT ExplorerApp::marquee_rect() const
+RECT ExplorerApp::marquee_content_rect() const
 {
     if (!marquee_active_ || tabs_.empty())
         return RECT{};
     const RECT vp = layout_.content_viewport;
-    int x0 = std::min(marquee_start_.x, marquee_end_.x);
-    int x1 = std::max(marquee_start_.x, marquee_end_.x);
-    int y0 = std::min(marquee_start_.y, marquee_end_.y);
-    int y1 = std::max(marquee_start_.y, marquee_end_.y);
+    const TabState& t = tab();
+    // Anchor and current pointer are stored in content space (scroll-independent) so
+    // autoscroll/wheel never deselects items that scrolled out of the viewport.
+    const int ex = static_cast<int>(mouse_.x) - static_cast<int>(vp.left);
+    const int ey = static_cast<int>(mouse_.y) - static_cast<int>(vp.top) + t.scroll_y;
+    const int sx = static_cast<int>(marquee_start_.x);
+    const int sy = static_cast<int>(marquee_start_.y);
+    int x0 = std::min(sx, ex);
+    int x1 = std::max(sx, ex);
+    int y0 = std::min(sy, ey);
+    int y1 = std::max(sy, ey);
+    const int tx = std::max(1, MulDiv(GetSystemMetrics(SM_CXDRAG), dpi_, 96));
+    const int ty = std::max(1, MulDiv(GetSystemMetrics(SM_CYDRAG), dpi_, 96));
+    if (x1 - x0 < tx && y1 - y0 < ty)
+        return RECT{};
+    // Allow one-axis drags (a thin 1 px selection band still has to intersect items).
+    x1 = std::max(x1, x0 + 1);
+    y1 = std::max(y1, y0 + 1);
+    return RECT{ x0, y0, x1, y1 };
+}
+
+RECT ExplorerApp::marquee_rect() const
+{
+    const RECT c = marquee_content_rect();
+    if (c.right <= c.left || c.bottom <= c.top || tabs_.empty())
+        return RECT{};
+    const RECT vp = layout_.content_viewport;
+    const TabState& t = tab();
+    int x0 = static_cast<int>(c.left) + static_cast<int>(vp.left);
+    int x1 = static_cast<int>(c.right) + static_cast<int>(vp.left);
+    int y0 = static_cast<int>(c.top) + static_cast<int>(vp.top) - t.scroll_y;
+    int y1 = static_cast<int>(c.bottom) + static_cast<int>(vp.top) - t.scroll_y;
     x0 = std::clamp(x0, static_cast<int>(vp.left), static_cast<int>(vp.right));
     x1 = std::clamp(x1, static_cast<int>(vp.left), static_cast<int>(vp.right));
     y0 = std::clamp(y0, static_cast<int>(vp.top), static_cast<int>(vp.bottom));
     y1 = std::clamp(y1, static_cast<int>(vp.top), static_cast<int>(vp.bottom));
-    // Ignore click jitter below the drag threshold; allow one-axis drags (horizontal or
-    // vertical marquee still needs to show a thin 1 px selection band).
-    const int min_drag = S(2);
-    if (x1 - x0 < min_drag && y1 - y0 < min_drag)
+    if (x1 <= x0 || y1 <= y0)
         return RECT{};
-    x1 = std::max(x1, x0 + 1);
-    y1 = std::max(y1, y0 + 1);
     return RECT{ x0, y0, x1, y1 };
 }
 
@@ -533,17 +556,13 @@ void ExplorerApp::update_marquee_selection()
     // (marquee_base_ still holds the pre-marquee selection so Esc/capture-loss restores it.)
     std::vector<char> sel = marquee_additive_ ? marquee_base_ : std::vector<char>();
     sel.resize(count, 0);
-    const RECT mr = marquee_rect();
+    const RECT mr = marquee_content_rect();
     if (mr.right > mr.left && mr.bottom > mr.top) {
-        const RECT vp = layout_.content_viewport;
         for (const auto& v : visuals_) {
             if (v.header || v.item < 0 || static_cast<size_t>(v.item) >= count)
                 continue;
-            const RECT abs{ static_cast<int>(vp.left + v.rect.left),
-                            static_cast<int>(vp.top + v.rect.top) - t.scroll_y,
-                            static_cast<int>(vp.left + v.rect.right),
-                            static_cast<int>(vp.top + v.rect.bottom) - t.scroll_y };
-            if (abs.left < mr.right && abs.right > mr.left && abs.top < mr.bottom && abs.bottom > mr.top)
+            const RECT& vr = v.rect;  // content coordinates, same space as the marquee
+            if (vr.left < mr.right && vr.right > mr.left && vr.top < mr.bottom && vr.bottom > mr.top)
                 sel[static_cast<size_t>(v.item)] = 1;
         }
     }
@@ -877,7 +896,8 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
         return;
     }
     if (marquee_active_) {
-        marquee_end_ = { x, y };
+        marquee_end_ = { x - static_cast<int>(layout_.content_viewport.left),
+                         y - static_cast<int>(layout_.content_viewport.top) + tab().scroll_y };
         update_marquee_selection();
         invalidate();
         return;
@@ -1449,10 +1469,12 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             // the resulting selection. A plain right click opens the background menu on
             // release with no drag. Esc cancels without opening any menu.
             TabState& t = tab();
+            const RECT vp = layout_.content_viewport;
             marquee_active_ = true;
             marquee_right_ = true;
-            marquee_start_ = { x, y };
-            marquee_end_ = { x, y };
+            marquee_start_ = { x - static_cast<int>(vp.left),
+                               y - static_cast<int>(vp.top) + t.scroll_y };
+            marquee_end_ = marquee_start_;
             marquee_additive_ = ctrl && !picker_single_select();
             marquee_base_ = t.selected;  // captured before clearing so Esc restores it
             if (!marquee_additive_) {
@@ -1655,10 +1677,12 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
     if ((h.kind == Hit::Kind::None || blank_in_row) &&
         pt_in(layout_.content_viewport, x, y) && !pt_in(layout_.details_header, x, y)) {
         TabState& t = tab();
+        const RECT vp = layout_.content_viewport;
         marquee_active_ = true;
         marquee_right_ = false;
-        marquee_start_ = { x, y };
-        marquee_end_ = { x, y };
+        marquee_start_ = { x - static_cast<int>(vp.left),
+                           y - static_cast<int>(vp.top) + t.scroll_y };
+        marquee_end_ = marquee_start_;
         marquee_additive_ = (ctrl || shift) && !picker_single_select();
         marquee_base_ = t.selected;  // captured before clearing so Esc restores it
         if (!marquee_additive_) {
@@ -2011,7 +2035,8 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift, bool
     if (!marquee_active_ || right != marquee_right_)
         return;
     mouse_ = { x, y };
-    marquee_end_ = { x, y };
+    marquee_end_ = { x - static_cast<int>(layout_.content_viewport.left),
+                     y - static_cast<int>(layout_.content_viewport.top) + tab().scroll_y };
     update_marquee_selection();
     const bool was_right = marquee_right_;
     marquee_active_ = false;
