@@ -1463,7 +1463,8 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         SetFocus(hwnd_);
         if (app_) {
             app_->mouse_down(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), false,
-                             (wparam & MK_CONTROL) != 0, (wparam & MK_SHIFT) != 0, false);
+                             (wparam & MK_CONTROL) != 0, (wparam & MK_SHIFT) != 0, false,
+                             (GetKeyState(VK_MENU) & 0x8000) != 0);
             if (app_->mouse_captured())
                 SetCapture(hwnd_);
             if (app_->take_close_request())
@@ -1476,7 +1477,8 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         SetFocus(hwnd_);
         if (app_) {
             app_->mouse_down(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), false,
-                             (wparam & MK_CONTROL) != 0, (wparam & MK_SHIFT) != 0, true);
+                             (wparam & MK_CONTROL) != 0, (wparam & MK_SHIFT) != 0, true,
+                             (GetKeyState(VK_MENU) & 0x8000) != 0);
             // Same capture contract as WM_LBUTTONDOWN: a double-click may start a marquee,
             // divider drag or header drag and must still receive the release outside.
             if (app_->mouse_captured())

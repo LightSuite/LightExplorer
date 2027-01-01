@@ -1047,7 +1047,8 @@ void ExplorerApp::mouse_leave()
         invalidate_hit_change(old, empty);
 }
 
-void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click)
+void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click,
+                             bool alt)
 {
     user_interacted_ = true;
     mouse_ = { x, y };
@@ -1749,7 +1750,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         } else if (arm_drag && single_click_ && picker_mode_ == 0) {
             select_arrangement_item(h.index, ctrl, shift);
         } else {
-            activate_hit(h, ctrl, shift, double_click);
+            activate_hit(h, ctrl, shift, double_click, alt);
         }
         if (arm_drag)
             arm_item_drag(x, y, h.index, false, single_open, deferred_collapse, deferred_toggle);
@@ -3017,7 +3018,7 @@ void ExplorerApp::char_input(wchar_t ch)
         apply_typeahead(ch);
 }
 
-void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_click)
+void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_click, bool alt)
 {
     // Window chrome never depends on open tabs/overlays.
     if (h.kind == Hit::Kind::CaptionMin) {
@@ -3266,7 +3267,11 @@ void ExplorerApp::activate_hit(const Hit& h, bool ctrl, bool shift, bool double_
     case Hit::Kind::Item:
         if (h.index < 0 || static_cast<size_t>(h.index) >= t.arrangement.items.size())
             return;
-        if (double_click || (single_click_ && !ctrl && !shift && picker_mode_ == 0)) {
+        if (double_click && alt) {
+            // Alt+double-click opens Properties for the clicked item (Windows Explorer).
+            select_arrangement_item(h.index, false, false);
+            properties_selected();
+        } else if (double_click || (single_click_ && !ctrl && !shift && picker_mode_ == 0)) {
             // "Find the one I want, double-click, open only that one": collapse the selection
             // to the clicked item (unless Ctrl-additive) and open only it. In single-click mode
             // a plain click opens the item; Ctrl/Shift still extend the selection.

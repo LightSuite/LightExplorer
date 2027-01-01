@@ -8754,11 +8754,22 @@ void flow_pin_drag(FlowReport& r)
             if (!ex.menus().empty())
                 ex.key_down(VK_ESCAPE, false, false, false);
         }
+        // Alt+double-click opens Properties instead of opening the item.
+        fx.fake.ops_log.clear();
+        ex.mouse_down(ix, iy, false, false, false, true, true);
+        ex.mouse_up(ix, iy);
+        const std::wstring welcome_path = L"C:\\Users\\Alex\\Documents\\Welcome.txt";
+        const bool alt_props =
+            std::find(fx.fake.ops_log.begin(), fx.fake.ops_log.end(),
+                      L"properties:" + welcome_path) != fx.fake.ops_log.end() &&
+            std::find(fx.fake.ops_log.begin(), fx.fake.ops_log.end(),
+                      L"open:" + welcome_path) == fx.fake.ops_log.end();
         ex.shutdown();
         r.check("context_show_in_opposite_explorer_and_toggle",
                 shown && toggled_off && hidden && toggled_on && back && persisted);
         r.check("shift_context_menu_forces_classic",
                 modern_on && shift_classic && plain_modern && shift_f10_classic);
+        r.check("alt_double_click_opens_properties", have && alt_props);
     }
 }
 

@@ -589,7 +589,8 @@ public:
     // arms or executes single-click point-to-select.
     void mouse_move(int x, int y, bool ctrl = false, bool shift = false, bool from_wheel = false);
     void mouse_leave();
-    void mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click);
+    void mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click,
+                    bool alt = false);
     // `right` selects the right-button release path (held right-drag marquee then menu).
     void mouse_up(int x, int y, bool right = false, bool ctrl = false, bool shift = false,
                   bool alt = false);
@@ -1209,7 +1210,7 @@ private:
     void update_folder_size_requests();
     void on_folder_size_done(uint64_t generation, const std::wstring& key, core::FolderSizeResult result);
     static std::wstring folder_size_key(const std::wstring& path);
-    void activate_hit(const Hit& hit, bool ctrl, bool shift, bool double_click);
+    void activate_hit(const Hit& hit, bool ctrl, bool shift, bool double_click, bool alt = false);
     void open_menu(MenuKind kind, POINT anchor, bool from_context);
     void open_anchored_menu(MenuKind kind);
     void open_submenu(MenuKind kind, bool focus_first = false, int parent_row = -1, int parent_level = 0);
