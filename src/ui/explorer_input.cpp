@@ -2087,13 +2087,38 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift, bool
     invalidate();
 }
 
-void ExplorerApp::mouse_wheel(int delta, bool horizontal)
+void ExplorerApp::mouse_wheel(int delta, bool horizontal, bool ctrl)
 {
     if (delta == 0 || settings_active_ || columns_dialog_active_ || folder_options_active_)
         return;
+    // Accumulate high-resolution/sub-120 deltas per axis; reverse direction resets.
+    int& acc = horizontal ? wheel_accum_h_ : wheel_accum_v_;
+    if ((acc > 0 && delta < 0) || (acc < 0 && delta > 0))
+        acc = 0;
+    acc += delta;
+    if (std::abs(acc) < 120)
+        return;
+    delta = (acc / 120) * 120;
+    acc %= 120;
     if (terminal_visible() && pt_in(layout_.terminal_area, mouse_.x, mouse_.y)) {
         active_terminal_session().vt.scroll_lines(delta < 0 ? -3 : 3);
         invalidate();
+        return;
+    }
+    if (ctrl && !horizontal && picker_mode_ == 0 && tabs_.empty() == false) {
+        // Ctrl+wheel zooms the view size (Explorer icon-size/detail zoom sequence).
+        static const core::ViewMode kZoom[] = {
+            core::ViewMode::ExtraLarge, core::ViewMode::Large,    core::ViewMode::Medium,
+            core::ViewMode::Small,      core::ViewMode::List,     core::ViewMode::Details,
+            core::ViewMode::Tiles,      core::ViewMode::Content,
+        };
+        const core::ViewMode cur = tab().view;
+        int idx = 5;
+        for (int i = 0; i < 8; ++i)
+            if (kZoom[i] == cur)
+                idx = i;
+        idx = std::clamp(idx + (delta > 0 ? -1 : 1), 0, 7);
+        set_view(kZoom[idx]);
         return;
     }
     if (horizontal) {
@@ -2132,17 +2157,24 @@ void ExplorerApp::mouse_wheel(int delta, bool horizontal)
     if (tabs_.empty())
         return;
     TabState& t = tab();
-    int step = S(kRowH) * 3;
+    UINT scroll_lines = 3;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &scroll_lines, 0);
+    int row_unit = S(kRowH);
     if (core::is_this_pc(t.path))
-        step = S(kCardH) + S(kCardGap);
+        row_unit = S(kCardH) + S(kCardGap);
     else if (is_grid_view(t.view))
-        step = S(grid_spec(t.view).cell_h) * 2;
+        row_unit = S(grid_spec(t.view).cell_h);
     else if (t.view == core::ViewMode::Tiles)
-        step = (S(kTileH) + S(kTileGap)) * 2;
+        row_unit = S(kTileH) + S(kTileGap);
     else if (t.view == core::ViewMode::List)
-        step = S(kListRowH) * 3;
+        row_unit = S(kListRowH);
     else if (t.view == core::ViewMode::Content)
-        step = S(kTileContentH) * 2;
+        row_unit = S(kTileContentH);
+    const int vp_h = std::max(1, static_cast<int>(layout_.content_viewport.bottom -
+                                                  layout_.content_viewport.top));
+    const int step = scroll_lines == WHEEL_PAGESCROLL
+                         ? vp_h
+                         : row_unit * std::max<int>(1, static_cast<int>(scroll_lines));
     const int before = t.scroll_y;
     t.scroll_y += delta < 0 ? step : -step;
     clamp_scroll(t);

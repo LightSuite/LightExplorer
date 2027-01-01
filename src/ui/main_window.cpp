@@ -1546,7 +1546,21 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
             ScreenToClient(hwnd_, &pt);
             app_->mouse_move(pt.x, pt.y, (GetKeyState(VK_CONTROL) & 0x8000) != 0, false, true);
-            app_->mouse_wheel(GET_WHEEL_DELTA_WPARAM(wparam), (LOWORD(wparam) & MK_SHIFT) != 0);
+            app_->mouse_wheel(GET_WHEEL_DELTA_WPARAM(wparam), (LOWORD(wparam) & MK_SHIFT) != 0,
+                              (GET_KEYSTATE_WPARAM(wparam) & MK_CONTROL) != 0);
+        }
+        sync_accessible();
+        return 0;
+    }
+    case WM_MOUSEHWHEEL: {
+        if (app_) {
+            POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+            ScreenToClient(hwnd_, &pt);
+            app_->mouse_move(pt.x, pt.y, (GetKeyState(VK_CONTROL) & 0x8000) != 0, false, true);
+            // Positive horizontal wheel delta scrolls right; mouse_wheel treats negative as
+            // advancing right/down like a vertical wheel.
+            app_->mouse_wheel(-GET_WHEEL_DELTA_WPARAM(wparam), true,
+                              (GET_KEYSTATE_WPARAM(wparam) & MK_CONTROL) != 0);
         }
         sync_accessible();
         return 0;

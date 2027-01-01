@@ -594,7 +594,7 @@ public:
     // `right` selects the right-button release path (held right-drag marquee then menu).
     void mouse_up(int x, int y, bool right = false, bool ctrl = false, bool shift = false,
                   bool alt = false);
-    void mouse_wheel(int delta, bool horizontal = false);
+    void mouse_wheel(int delta, bool horizontal = false, bool ctrl = false);
     void prewarm_shell_context();
     // Minimized/hidden window: drop warm shell-menu helper processes until the next use.
     void suspend_shell_context();
@@ -1401,6 +1401,8 @@ private:
     POINT marquee_end_{};
     bool marquee_additive_ = false;
     bool marquee_xor_ = false;  // Ctrl marquee: base XOR inside (Shift stays additive).
+    int wheel_accum_v_ = 0;     // Sub-120 high-resolution wheel deltas.
+    int wheel_accum_h_ = 0;
     std::vector<char> marquee_base_;
     bool item_drag_pending_ = false;  // left press on an item, threshold not reached yet
     bool item_drag_active_ = false;   // threshold crossed: floating hint / sidebar drop armed

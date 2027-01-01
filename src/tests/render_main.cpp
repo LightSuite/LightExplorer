@@ -3143,6 +3143,21 @@ void flow_marquee(FlowReport& r)
         const size_t after_up = core::selected_count(a.tab().selected);
         r.check("marquee_scroll_keeps_selection",
                 started && top_selected && scrolled && kept && after_up >= before);
+
+        // Wheel: sub-120 deltas accumulate per axis and Ctrl+wheel zooms the view size.
+        a.mouse_wheel(120, false, false);
+        const int s0 = a.tab().scroll_y;
+        a.mouse_wheel(-60, false, false);
+        const bool partial_hold = a.tab().scroll_y == s0;
+        a.mouse_wheel(-60, false, false);
+        const bool partial_applied = a.tab().scroll_y > s0;
+        const core::ViewMode v0 = a.tab().view;
+        a.mouse_wheel(120, false, true);
+        const bool zoomed = a.tab().view != v0;
+        a.mouse_wheel(-120, false, true);
+        const bool zoom_back = a.tab().view == v0;
+        r.check("wheel_accumulation_and_ctrl_zoom",
+                partial_hold && partial_applied && zoomed && zoom_back);
     }
     app.shutdown();
 }
