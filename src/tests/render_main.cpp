@@ -1522,6 +1522,21 @@ void flow_nav(FlowReport& r)
         app.mouse_down(420, dy, false, false, false, true);
         r.check("nav_divider_double_click_reset", app.nav_width() == 197 && app.layout().nav_pane.right == 197 &&
                                                      !app.nav_resizing() && !app.mouse_captured());
+        // Capture loss ends a nav resize; Esc restores the width the drag started from.
+        app.mouse_down(197, dy, false, false, false, false);
+        app.mouse_move(237, dy);
+        const bool nav_armed = app.nav_resizing() && app.mouse_captured();
+        app.mouse_capture_lost();
+        const bool nav_lost = nav_armed && !app.nav_resizing() && !app.mouse_captured();
+        app.mouse_up(237, dy);
+        app.mouse_down(237, dy, false, false, false, true);
+        const bool nav_reset2 = app.nav_width() == 197 && !app.nav_resizing();
+        app.mouse_down(197, dy, false, false, false, false);
+        app.mouse_move(237, dy);
+        const bool nav_esc_armed = app.nav_width() == 237 && app.nav_resizing();
+        app.key_down(VK_ESCAPE, false, false, false);
+        const bool nav_esc_ok = nav_esc_armed && !app.nav_resizing() && app.nav_width() == 197;
+        r.check("nav_divider_capture_loss_and_esc_exit", nav_lost && nav_reset2 && nav_esc_ok);
         app.mouse_down(197, dy, false, false, false, false);
         app.mouse_move(197 + 58, dy);
         app.mouse_up(197 + 58, dy);

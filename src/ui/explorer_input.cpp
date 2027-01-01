@@ -444,6 +444,14 @@ void ExplorerApp::cancel_marquee()
 
 void ExplorerApp::mouse_capture_lost()
 {
+    if (usage_drag_active_) {
+        usage_drag_active_ = false;
+        persist_settings();
+        hover_ = Hit{};
+        relayout();
+        invalidate();
+        return;
+    }
     if (nav_resize_active_) {
         nav_resize_active_ = false;
         hover_ = Hit{};
@@ -2285,12 +2293,30 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         return true;
     }
     if (column_resize_active_ || (header_press_active_ && header_drag_active_) || hscroll_drag_active_ ||
-        scroll_drag_active_) {
+        scroll_drag_active_ || pane_resize_active_ || nav_resize_active_ || usage_drag_active_) {
         if (vk == VK_ESCAPE) {
             if (column_resize_active_) {
                 if (core::ColumnPref* pref = column_pref(column_resize_id_))
                     pref->width = column_resize_start_width_;
                 column_resize_active_ = false;
+                relayout();
+            }
+            if (pane_resize_active_) {
+                if (pane_resize_preview_)
+                    preview_width_ = pane_resize_start_w_;
+                else
+                    pane_width_ = pane_resize_start_w_;
+                pane_resize_active_ = false;
+                relayout();
+            }
+            if (nav_resize_active_) {
+                nav_width_ = nav_resize_start_w_;
+                nav_resize_active_ = false;
+                relayout();
+            }
+            if (usage_drag_active_) {
+                usage_height_ = usage_drag_start_h_;
+                usage_drag_active_ = false;
                 relayout();
             }
             if (header_press_active_) {

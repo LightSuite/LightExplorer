@@ -857,7 +857,7 @@ public:
     bool mouse_captured() const
     {
         return marquee_active_ || nav_resize_active_ || pane_resize_active_ || column_resize_active_ ||
-               hscroll_drag_active_ || scroll_drag_active_ || header_press_active_ ||
+               usage_drag_active_ || hscroll_drag_active_ || scroll_drag_active_ || header_press_active_ ||
                item_drag_pending_ || item_drag_active_ || nav_drag_pending_ || nav_drag_active_ ||
                columns_dialog_pressed_.kind != Hit::Kind::None || pressed_.kind != Hit::Kind::None;
     }
