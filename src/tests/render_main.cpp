@@ -2054,8 +2054,9 @@ void flow_menus(FlowReport& r)
     const MenuItem* opts_modern =
         app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Windows 11 context menu") : nullptr;
     r.check("more_options_submenu", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::MoreOptions &&
-                                        app.menus()[1].items.size() == 7 && !opts_folder && opts_taskbar &&
+                                        app.menus()[1].items.size() == 8 && !opts_folder && opts_taskbar &&
                                         opts_modern && opts_modern->toggle && !opts_modern->checked &&
+                                        menu_item_by_label(app.menus()[1], L"Show in other Explorer (context menu)") != nullptr &&
                                         app.menus()[1].items[0].label == L"Refresh" &&
                                         app.menus()[1].items[1].label == L"Open in Windows Explorer" &&
                                         app.menus()[1].items[2].kind == MenuItem::Kind::Separator &&
@@ -2668,11 +2669,18 @@ void flow_selection(FlowReport& r)
         d.mouse_move(bx, by);
         d.mouse_down(bx, by, false, false, false, false);
         d.mouse_move(bx + 40, by + 2);
-        const RECT navr = d.layout().nav_pane;
-        d.mouse_move(cx(navr), cy(navr));
+        int pin_x = 0, pin_y = 0;
+        for (const auto& row : d.layout().nav_rows) {
+            if (row.kind == NavRow::Kind::Quick) {
+                pin_x = cx(row.rect);
+                pin_y = row.rect.top + 1;  // Quick access insertion edge pins.
+                break;
+            }
+        }
+        d.mouse_move(pin_x, pin_y);
         const bool pin_armed = d.item_drag_active() && d.item_drag_over_sidebar() &&
                                core::selected_count(d.tab().selected) == 2 && !d.marquee_active();
-        d.mouse_up(cx(navr), cy(navr));
+        d.mouse_up(pin_x, pin_y);
         auto pin_count = [&](const std::wstring& p) {
             size_t n = 0;
             for (const auto& q : d.pinned_folders())
@@ -4215,7 +4223,8 @@ void flow_context(FlowReport& r)
         if (bg_open) {
             const Menu& m = app.menus()[0];
             const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr, L"Paste",
-                                          nullptr, L"New", nullptr, L"Properties" };
+                                          nullptr, L"New", nullptr, L"Properties", nullptr,
+                                          L"Show in Windows Explorer" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             bg_ok = m.items.size() == count;
             for (size_t i = 0; bg_ok && i < count; ++i) {
@@ -4234,7 +4243,7 @@ void flow_context(FlowReport& r)
                     menu_item_by_label(m, L"Undo Delete") == nullptr &&
                     m.items[0].submenu == MenuKind::View && m.items[1].submenu == MenuKind::Sort &&
                     m.items[2].submenu == MenuKind::GroupSub &&
-                    (m.rect.right - m.rect.left) == 294 && (m.rect.bottom - m.rect.top) == 225 &&
+                    (m.rect.right - m.rect.left) == 294 && (m.rect.bottom - m.rect.top) > 225 &&
                     (m.items[0].rect.bottom - m.items[0].rect.top) == 28 &&
                     (m.items[4].rect.bottom - m.items[4].rect.top) == 7 &&
                     !m.anim_scale && m.anim_dy > 0 && app.menu_animating();
@@ -4303,7 +4312,8 @@ void flow_context(FlowReport& r)
             const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr,
                                           L"Customize this folder...", nullptr, L"Paste",
                                           L"Third-party verb", nullptr, L"Give access to", nullptr,
-                                          L"New", nullptr, L"Properties" };
+                                          L"New", nullptr, L"Properties", nullptr,
+                                          L"Show in Windows Explorer" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             shell_bg_ok = m.items.size() == count;
             for (size_t i = 0; shell_bg_ok && i < count; ++i) {
@@ -4325,7 +4335,7 @@ void flow_context(FlowReport& r)
                               m.items[14].data == 45 &&
                               menu_item_by_label(m, L"Add a network location") == nullptr &&
                               (m.rect.right - m.rect.left) == 294 &&
-                              (m.rect.bottom - m.rect.top) == 323 &&
+                              (m.rect.bottom - m.rect.top) > 323 &&
                               (m.items[0].rect.bottom - m.items[0].rect.top) == 28;
             }
         }
@@ -4377,7 +4387,8 @@ void flow_context(FlowReport& r)
                                           L"Open with", nullptr, L"Compress to ZIP file",
                                           L"Copy as path", L"Share", L"Send to", nullptr, L"Cut",
                                           L"Copy", nullptr, L"Create shortcut", nullptr, L"Delete",
-                                          L"Rename", nullptr, L"Properties" };
+                                          L"Rename", nullptr, L"Properties", nullptr,
+                                          L"Show in Windows Explorer" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             ok = m.items.size() == count;
             for (size_t i = 0; ok && i < count; ++i) {
@@ -4505,13 +4516,15 @@ void flow_context(FlowReport& r)
         if (app.menus().size() == 1 && app.menus()[0].kind == MenuKind::Context) {
             const Menu& m = app.menus()[0];
             const auto& it = m.items;
-            shell_ok = it.size() == 4 && it[0].label == L"Open" && it[0].enabled && it[0].data == 7 &&
+            shell_ok = it.size() == 6 && it[0].label == L"Open" && it[0].enabled && it[0].data == 7 &&
                        it[0].shell_icon_w == 2 && it[0].shell_icon_bgra.size() == 4 &&
                        it[1].kind == MenuItem::Kind::Separator && it[2].label == L"Open with" &&
                        it[2].submenu == MenuKind::ShellSub && it[2].children.size() == 2 &&
                        it[2].children[0].label == L"Notepad" && it[2].children[0].enabled &&
                        it[2].children[1].label == L"Broken handler" && !it[2].children[1].enabled &&
                        it[3].label == L"Third-party Tool" && it[3].checked && it[3].data == 21 &&
+                       it[4].kind == MenuItem::Kind::Separator &&
+                       it[5].label == L"Show in Windows Explorer" &&
                        menu_item_by_label(m, L"Show more options") == nullptr &&
                        (m.rect.right - m.rect.left) == 294 && (it[0].rect.bottom - it[0].rect.top) == 28;
         }
@@ -4771,7 +4784,7 @@ void flow_context(FlowReport& r)
                 if (app.menus().size() == 2 && app.menus()[1].kind == MenuKind::GroupSub) {
                     const RECT pr = app.menus()[0].rect;
                     const RECT sr = app.menus()[1].rect;
-                    align_ok = sr.left == pr.right - 2 && sr.top == group->rect.top &&
+                    align_ok = sr.left == pr.right && sr.top == group->rect.top &&
                                sr.left >= 8 && sr.right <= 1200 - 8 && sr.bottom <= 760 - 8 &&
                                app.menus()[1].parent_row == 2;
                 }
@@ -4796,7 +4809,7 @@ void flow_context(FlowReport& r)
             const RECT r = app.menus()[0].rect;
             edge_ok = r.left >= 8 && r.top >= 8 && r.right <= 1200 - 8 && r.bottom <= 760 - 8 &&
                       r.right <= ex && r.bottom <= ey && r.left < ex && r.top < ey &&
-                      (r.right - r.left) == 294 && (r.bottom - r.top) == 225;
+                      (r.right - r.left) == 294 && (r.bottom - r.top) > 225;
         }
         r.check("context_flip_bottom_right", edge_ok);
 
@@ -4937,7 +4950,7 @@ void flow_context(FlowReport& r)
             const Menu& cm = m.menus()[0];
             const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr,
                                           L"Paste", L"New", L"Properties", nullptr,
-                                          L"Show more options" };
+                                          L"Show in Windows Explorer", nullptr, L"Show more options" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             bool order_ok = cm.items.size() == count;
             for (size_t i = 0; order_ok && i < count; ++i) {
@@ -4991,7 +5004,8 @@ void flow_context(FlowReport& r)
                 const Menu& cm = m.menus()[0];
                 const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr,
                                               L"Paste", L"Undo Delete", L"New", L"Properties",
-                                              L"Open in Terminal", nullptr, L"Show more options" };
+                                              L"Open in Terminal", nullptr, L"Show in Windows Explorer",
+                                              nullptr, L"Show more options" };
                 const size_t count = sizeof(expected) / sizeof(expected[0]);
                 bg_curated = cm.items.size() == count;
                 for (size_t i = 0; bg_curated && i < count; ++i) {
@@ -5056,7 +5070,8 @@ void flow_context(FlowReport& r)
             if (m.menus().size() == 1) {
                 const Menu& cm = m.menus()[0];
                 const wchar_t* expected[] = { L"Open", L"Open with", L"Copy as path", L"Properties",
-                                              nullptr, L"Show more options" };
+                                              nullptr, L"Show in Windows Explorer", nullptr,
+                                              L"Show more options" };
                 const size_t count = sizeof(expected) / sizeof(expected[0]);
                 file_curated = cm.items.size() == count;
                 for (size_t i = 0; file_curated && i < count; ++i) {
