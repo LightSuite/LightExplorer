@@ -2727,6 +2727,25 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
             cmd_copy_path();
             return true;
         }
+        if (vk == 'E') {
+            // Expand the navigation tree down to the current folder and keep it visible.
+            if (show_nav_pane_ && !tabs_.empty()) {
+                this_pc_expanded_ = true;
+                const RECT roi = layout_.nav_pane;
+                for (const auto& row : layout_.nav_rows) {
+                    if (!core::iequals(row.path, tab().path))
+                        continue;
+                    if (row.rect.top < roi.top)
+                        nav_scroll_ = std::max(0, nav_scroll_ - static_cast<int>(roi.top - row.rect.top) - S(4));
+                    else if (row.rect.bottom > roi.bottom)
+                        nav_scroll_ += static_cast<int>(row.rect.bottom - roi.bottom) + S(4);
+                    break;
+                }
+                relayout();
+                invalidate();
+            }
+            return true;
+        }
         if (vk >= '1' && vk <= '8') {
             static const core::ViewMode kViewByKey[] = {
                 core::ViewMode::ExtraLarge, core::ViewMode::Large, core::ViewMode::Medium,

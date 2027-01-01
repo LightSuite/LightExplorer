@@ -8807,8 +8807,33 @@ void flow_pin_drag(FlowReport& r)
         ex.key_down('D', true, false, false);
         bool ctrl_d_ok = fx.fake.recycle_items.size() == rec_before + 1 &&
                          find_arr_index(ex, L"CtrlD.txt") < 0;
+        // Ctrl+Shift+E expands the navigation tree (This PC) back to the current folder.
+        const size_t expanded_rows = ex.layout().nav_rows.size();
+        bool collapsed = false, reexpanded = false;
+        for (const auto& row : ex.layout().nav_rows) {
+            if (row.kind == NavRow::Kind::ThisPc && row.has_chevron) {
+                ex.mouse_move(cx(ex.layout().nav_pane), cy(row.rect));
+                ex.relayout();
+                for (const auto& row2 : ex.layout().nav_rows) {
+                    if (row2.kind == NavRow::Kind::ThisPc && row2.has_chevron) {
+                        const int chx = (row2.chevron.left + row2.chevron.right) / 2;
+                        const int chy = (row2.chevron.top + row2.chevron.bottom) / 2;
+                        ex.mouse_down(chx, chy, false, false, false, false);
+                        ex.mouse_up(chx, chy);
+                        collapsed = ex.layout().nav_rows.size() < expanded_rows;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        if (collapsed) {
+            ex.key_down('E', true, true, false);
+            reexpanded = ex.layout().nav_rows.size() == expanded_rows;
+        }
         ex.shutdown();
         r.check("ctrl_d_deletes_to_recycle_bin", ctrl_d_ok);
+        r.check("ctrl_shift_e_expands_tree_to_current", collapsed && reexpanded);
         r.check("no_drop_effect_with_overlay_open",
                 pcenter && overlay_open && eff_open_ok == 2u && eff_overlay == 0u && eff_closed == 2u);
         r.check("context_show_in_opposite_explorer_and_toggle",
