@@ -2781,6 +2781,10 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         case 'C': copy_selection(false); return true;
         case 'X': copy_selection(true); return true;
         case 'V': paste_clipboard(); return true;
+        case 'D':
+            if (picker_mode_ == 0)
+                request_delete(false);
+            return true;
         case 'L': begin_path_edit(); return true;
         case 'N':
             if (picker_mode_ == 0)

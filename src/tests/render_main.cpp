@@ -8798,7 +8798,17 @@ void flow_pin_drag(FlowReport& r)
             ex.key_down(VK_ESCAPE, false, false, false);
         const uint32_t eff_closed =
             pcenter ? ex.drop_effect_at(px, py, 3u, false, false, { L"C:\\Users\\Alex\\Documents\\Budget.xlsx" }) : 0;
+        // Ctrl+D sends the selection to the Recycle Bin.
+        fx.fake.put_file(L"C:\\Users\\Alex\\Documents\\CtrlD.txt", 128, 134116992000000000ull);
+        ex.navigate(L"C:\\Users\\Alex\\Documents");
+        ex.relayout();
+        click_item_by_name(ex, L"CtrlD.txt");
+        const size_t rec_before = fx.fake.recycle_items.size();
+        ex.key_down('D', true, false, false);
+        bool ctrl_d_ok = fx.fake.recycle_items.size() == rec_before + 1 &&
+                         find_arr_index(ex, L"CtrlD.txt") < 0;
         ex.shutdown();
+        r.check("ctrl_d_deletes_to_recycle_bin", ctrl_d_ok);
         r.check("no_drop_effect_with_overlay_open",
                 pcenter && overlay_open && eff_open_ok == 2u && eff_overlay == 0u && eff_closed == 2u);
         r.check("context_show_in_opposite_explorer_and_toggle",
