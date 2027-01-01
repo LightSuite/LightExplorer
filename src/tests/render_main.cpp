@@ -8300,6 +8300,25 @@ void flow_pin_drag(FlowReport& r)
         r.check("ctrl_drag_keeps_selection_and_right_click_keeps_sel",
                 positioned && kept_on_down && kept_on_drag && toggled_on_up && right_kept);
     }
+    // Item drag uses the system drag threshold (SM_CXDRAG/SM_CYDRAG) scaled by DPI.
+    {
+        a->navigate(docs);
+        a->relayout();
+        click_item_by_name(*a, L"Welcome.txt");
+        int wx = 0, wy = 0;
+        const int wi = find_arr_index(*a, L"Welcome.txt");
+        const int tx = std::max(1, MulDiv(GetSystemMetrics(SM_CXDRAG), 96, 96));
+        bool small_stays = false, starts_at_threshold = false;
+        if (wi >= 0 && item_center(*a, wi, wx, wy)) {
+            a->mouse_down(wx, wy, false, false, false, false);
+            a->mouse_move(wx + tx - 1, wy);
+            small_stays = !a->item_drag_active() && a->item_drag_pending();
+            a->mouse_move(wx + tx, wy);
+            starts_at_threshold = a->item_drag_active();
+            a->mouse_up(wx + tx, wy);
+        }
+        r.check("item_drag_uses_system_threshold", small_stays && starts_at_threshold);
+    }
 
     // External drop onto a content folder: cursor effect and move/copy result.
     a->navigate(home);

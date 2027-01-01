@@ -755,9 +755,12 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
             invalidate();
         return;
     }
+    const int drag_tx = std::max(1, MulDiv(GetSystemMetrics(SM_CXDRAG), dpi_, 96));
+    const int drag_ty = std::max(1, MulDiv(GetSystemMetrics(SM_CYDRAG), dpi_, 96));
     if (nav_drag_pending_ || nav_drag_active_) {
         if (nav_drag_pending_ && !from_wheel) {
-            if (std::abs(x - nav_drag_start_.x) >= S(4) || std::abs(y - nav_drag_start_.y) >= S(4)) {
+            if (std::abs(x - nav_drag_start_.x) >= drag_tx ||
+                std::abs(y - nav_drag_start_.y) >= drag_ty) {
                 nav_drag_pending_ = false;
                 nav_drag_active_ = true;
                 pressed_ = Hit{};
@@ -779,7 +782,8 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
             return;
         }
         if (item_drag_pending_ && !from_wheel) {
-            if (std::abs(x - item_drag_start_.x) >= S(4) || std::abs(y - item_drag_start_.y) >= S(4)) {
+            if (std::abs(x - item_drag_start_.x) >= drag_tx ||
+                std::abs(y - item_drag_start_.y) >= drag_ty) {
                 // Press-and-hold drag that started on an item is always a file drag (drag to
                 // sidebar to pin, drag inside content to move/copy, drag out starts OLE), never
                 // a marquee selection.
