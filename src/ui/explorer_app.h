@@ -1017,6 +1017,14 @@ private:
     const Visual* visual_for(int arrangement_item) const;
     RECT rename_edit_rect() const;
     int item_at(int x, int y) const;
+    // Painted Details content boxes (icon/text/checkbox) per arrangement item, so a press on
+    // empty white space inside a row starts marquee while real content keeps item drag.
+    mutable std::vector<std::pair<int, RECT>> detail_hot_;
+    void add_detail_hot(int item, const RECT& r) const { detail_hot_.push_back({ item, r }); }
+    void add_detail_hot_text(int item, const UiFont& font, const std::wstring& s, const RECT& cell,
+                             UINT fmt) const;
+    void add_detail_content_rects(int item, const RECT& row, const core::FileEntry& entry) const;
+    bool on_detail_content(int item, int x, int y) const;
     bool item_checkbox_contains(const RECT& abs_item, int x, int y) const;
     void cmd_toggle_select_all();
     bool draw_shell_folder_icon(Canvas& c, const std::wstring& path, const std::wstring& name, int x, int y,

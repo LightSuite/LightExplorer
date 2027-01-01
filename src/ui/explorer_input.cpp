@@ -384,10 +384,13 @@ RECT ExplorerApp::marquee_rect() const
     x1 = std::clamp(x1, static_cast<int>(vp.left), static_cast<int>(vp.right));
     y0 = std::clamp(y0, static_cast<int>(vp.top), static_cast<int>(vp.bottom));
     y1 = std::clamp(y1, static_cast<int>(vp.top), static_cast<int>(vp.bottom));
-    // Ignore click jitter below the drag threshold (2 logical px on both axes).
+    // Ignore click jitter below the drag threshold; allow one-axis drags (horizontal or
+    // vertical marquee still needs to show a thin 1 px selection band).
     const int min_drag = S(2);
-    if (x1 - x0 < min_drag || y1 - y0 < min_drag)
+    if (x1 - x0 < min_drag && y1 - y0 < min_drag)
         return RECT{};
+    x1 = std::max(x1, x0 + 1);
+    y1 = std::max(y1, y0 + 1);
     return RECT{ x0, y0, x1, y1 };
 }
 
@@ -1644,8 +1647,11 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         }
     }
 
-    if (h.kind == Hit::Kind::None && pt_in(layout_.content_viewport, x, y) &&
-        !pt_in(layout_.details_header, x, y)) {
+    const bool blank_in_row = !right && h.kind == Hit::Kind::Item &&
+                              tab().view == core::ViewMode::Details &&
+                              !on_detail_content(h.index, x, y);
+    if ((h.kind == Hit::Kind::None || blank_in_row) &&
+        pt_in(layout_.content_viewport, x, y) && !pt_in(layout_.details_header, x, y)) {
         TabState& t = tab();
         marquee_active_ = true;
         marquee_right_ = false;

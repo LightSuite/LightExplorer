@@ -269,6 +269,8 @@ bool item_center(const ExplorerApp& app, int arr_index, int& x, int& y)
         return false;
     const RECT vp = app.layout().content_viewport;
     x = static_cast<int>(vp.left + (found->rect.left + found->rect.right) / 2);
+    if (app.tab().view == core::ViewMode::Details)
+        x = static_cast<int>(vp.left + found->rect.left) + 44;  // real name text, not blank row space
     y = static_cast<int>(vp.top + (found->rect.top + found->rect.bottom) / 2) - app.tab().scroll_y;
     return true;
 }
@@ -2578,7 +2580,10 @@ void flow_selection(FlowReport& r)
         click(app, bcx, bcy);
         const bool off = core::selected_count(dt.selected) == 0;
         click(app, bcx, bcy);
-        click(app, box0.right + 1, bcy);
+        const RECT name_hdr = app.layout().detail_cols.empty() ? RECT{} : app.layout().detail_cols[0].rect;
+        const int name_text_x = static_cast<int>(name_hdr.left) + ui::metrics::kColNameTextOffset +
+                                ui::metrics::kItemCheckboxShift + 8;
+        click(app, name_text_x, bcy);
         const bool outside_keeps = core::selected_count(dt.selected) == 1 && dt.selected[0];
         r.check("checkbox_paint_hit_match", one && off && outside_keeps);
         // Header select-all: partial -> select all; all -> clear (14px same rect/hit logic).
@@ -2702,6 +2707,34 @@ void flow_selection(FlowReport& r)
                 av && has_blank_right && hb.kind == Hit::Kind::None && blank_marquee && row_sel &&
                     row_drag && !d.item_drag_active() && !d.marquee_active());
 
+        // White space inside a row (past the file name text, still within the Name column)
+        // also starts the marquee even though the click hit-tests as that row.
+        const DetailCol* name_col = nullptr;
+        for (const auto& col : d.layout().detail_cols) {
+            if (col.id == core::ColumnId::Name) {
+                name_col = &col;
+                break;
+            }
+        }
+        const int name_text_end =
+            name_col ? static_cast<int>(name_col->rect.left) + ui::metrics::kColNameTextOffset +
+                           static_cast<int>(text_measure(d.fonts().item, L"Welcome.txt").cx)
+                     : 0;
+        const int inner_blank_x = name_text_end + 16;
+        const bool has_inner_blank =
+            name_col &&
+            inner_blank_x < static_cast<int>(name_col->rect.right) - ui::metrics::kColPadRight - 2;
+        const Hit hin = has_inner_blank ? d.hit_test(inner_blank_x, row_y) : Hit{};
+        d.mouse_move(inner_blank_x, row_y);
+        d.mouse_down(inner_blank_x, row_y, false, false, false, false);
+        const bool inner_marquee = has_inner_blank && d.marquee_active() &&
+                                   !d.item_drag_pending() && !d.item_drag_active();
+        d.mouse_move(inner_blank_x + 24, row_y + 12);
+        d.mouse_up(inner_blank_x + 24, row_y + 12);
+        r.check("details_row_inner_whitespace_marquee",
+                has_inner_blank && hin.kind == Hit::Kind::Item && inner_marquee &&
+                    !d.marquee_active());
+
         // Marquee also works below the last row; updates live, keeps on release;
         // right-hold marquee opens the context menu on release; Esc cancels and restores.
         int lowest = static_cast<int>(dvp.top);
@@ -2760,6 +2793,8 @@ void flow_selection(FlowReport& r)
                 all_views_ok = false;
                 return;
             }
+            if (d.tab().view == core::ViewMode::Details)
+                vx = static_cast<int>(cv.left) + 44;  // actual name text (row center can be blank)
             click_item_by_name(d, L"Welcome.txt");
             click_item_by_name(d, L"Notes.txt", true, false);
             const bool m2 = core::selected_count(d.tab().selected) == 2;

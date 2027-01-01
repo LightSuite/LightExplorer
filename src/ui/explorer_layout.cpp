@@ -202,6 +202,7 @@ void ExplorerApp::relayout()
     layout_.dpi = dpi_;
     layout_.width = client_w_;
     layout_.height = client_h_;
+    detail_hot_.clear();  // painted content boxes are recomputed on the next paint/query
     if (tabs_.empty())
         return;
     relayout_tabs();

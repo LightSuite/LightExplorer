@@ -1744,6 +1744,108 @@ int ExplorerApp::item_at(int x, int y) const
     return -1;
 }
 
+void ExplorerApp::add_detail_hot_text(int item, const UiFont& font, const std::wstring& s,
+                                      const RECT& cell, UINT fmt) const
+{
+    if (s.empty())
+        return;
+    const SIZE sz = text_measure(font, s);
+    const LONG avail = cell.right - cell.left;
+    if (sz.cx <= 0 || avail <= 0)
+        return;
+    const LONG w = std::min<LONG>(sz.cx, avail);
+    RECT r = cell;
+    if (fmt & DT_RIGHT) {
+        r.left = r.right - w;
+    } else if (fmt & DT_CENTER) {
+        r.left += (avail - w) / 2;
+        r.right = r.left + w;
+    } else {
+        r.right = r.left + w;
+    }
+    add_detail_hot(item, r);
+}
+
+void ExplorerApp::add_detail_content_rects(int item, const RECT& row, const core::FileEntry& entry) const
+{
+    const int isz = S(16);
+    const int shift = item_check_boxes_ ? S(kItemCheckboxShift) : 0;
+    if (item_check_boxes_)
+        add_detail_hot(item, item_checkbox_rect(row, true));
+    for (const DetailCol& col : layout_.detail_cols) {
+        const int col_x = col.body_rect.left;
+        const int col_w = col.body_rect.right - col.body_rect.left;
+        if (col_x >= row.right || col_x + col_w <= row.left)
+            continue;
+        if (col.id == core::ColumnId::Name) {
+            const int ix = col_x + S(kColNameIconX) + shift;
+            const int iy = row.top + ((row.bottom - row.top) - isz) / 2;
+            add_detail_hot(item, RECT{ ix, iy, ix + isz, iy + isz });
+            const int text_l = col_x + S(kColNameTextOffset) + shift;
+            const int text_r = col_x + col_w - S(kColPadRight);
+            if (text_r > text_l) {
+                add_detail_hot_text(
+                    item, fonts_.item, core::display_name(entry.name, entry.is_dir, show_extensions_),
+                    RECT{ text_l, row.top, text_r, row.bottom }, DT_LEFT | DT_END_ELLIPSIS);
+            }
+            continue;
+        }
+        const std::wstring value = column_value(entry, col.id);
+        if (value.empty())
+            continue;
+        const int pad_r = col.right_align ? S(kColPadRightAlign) : S(kColPadRight);
+        const int cell_l = col_x + S(kColPadLeft);
+        const int cell_r = col_x + col_w - pad_r;
+        if (cell_r <= cell_l)
+            continue;
+        const RECT cell{ cell_l, row.top, cell_r, row.bottom };
+        add_detail_hot_text(item, fonts_.sub, value, cell,
+                            (col.right_align ? DT_RIGHT : DT_LEFT) | DT_END_ELLIPSIS);
+    }
+}
+
+bool ExplorerApp::on_detail_content(int item, int x, int y) const
+{
+    bool measured = false;
+    auto scan = [&]() {
+        for (const auto& entry : detail_hot_) {
+            if (entry.first != item)
+                continue;
+            measured = true;
+            if (PtInRect(&entry.second, POINT{ x, y }))
+                return true;
+        }
+        return false;
+    };
+    if (scan())
+        return true;
+    if (measured)
+        return false;
+    // Not painted yet (first interaction or harness): compute the same content boxes now.
+    if (tabs_.empty())
+        return true;
+    const TabState& t = tab();
+    if (item < 0 || static_cast<size_t>(item) >= t.arrangement.items.size())
+        return true;
+    const int entry_index = t.arrangement.items[static_cast<size_t>(item)].index;
+    if (entry_index < 0 || static_cast<size_t>(entry_index) >= t.entries.size())
+        return true;
+    const Visual* vis = nullptr;
+    for (const auto& v : visuals_) {
+        if (!v.header && v.item == item) {
+            vis = &v;
+            break;
+        }
+    }
+    const RECT vp = layout_.content_viewport;
+    const RECT row{ static_cast<int>(vp.left + (vis ? vis->rect.left : 0)),
+                    static_cast<int>(vp.top + (vis ? vis->rect.top : 0)) - t.scroll_y,
+                    static_cast<int>(vp.left + (vis ? vis->rect.right : 0)),
+                    static_cast<int>(vp.top + (vis ? vis->rect.bottom : 0)) - t.scroll_y };
+    add_detail_content_rects(item, row, t.entries[static_cast<size_t>(entry_index)]);
+    return scan() ? true : !measured;
+}
+
 void ExplorerApp::ensure_visible(int arrangement_item)
 {
     if (tabs_.empty())

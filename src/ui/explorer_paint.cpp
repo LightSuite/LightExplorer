@@ -1755,6 +1755,7 @@ void ExplorerApp::paint_row_item(Canvas& c, const TabState& t, const Visual& v, 
                         theme_.item_text, title_underline);
         return;
     }
+    add_detail_content_rects(v.item, r, entry);
 
     // Rows and header read the same DetailCol x/width rects computed once in relayout and
     // shift together with the horizontal scroll offset. Cells keep their column-anchored
@@ -2005,6 +2006,7 @@ void ExplorerApp::paint_content(Canvas& c)
     const bool this_pc = core::is_this_pc(t.path);
     const bool details = t.view == core::ViewMode::Details;
     const bool list = t.view == core::ViewMode::List;
+    detail_hot_.clear();
     const bool grid = is_grid_view(t.view);
     const bool tiles = t.view == core::ViewMode::Tiles;
     const bool content_mode = t.view == core::ViewMode::Content;

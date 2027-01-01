@@ -1170,7 +1170,6 @@ int do_uninstall_core(const Options& o, std::wstring& status, bool& error)
     delete_file_or_schedule(join(dir, L"LightExplorer.ico"));
     if (!RemoveDirectoryW(dir.c_str()) && dir_exists(dir))
         schedule_uninstall_leftover_cleanup(dir, installed_exe);
-    const bool ok = GetFileAttributesW(installed_exe.c_str()) == INVALID_FILE_ATTRIBUTES;
     console_line(L"SETUP_OK uninstalled=1");
     status = L"LightExplorer was removed. Your settings were kept.";
     error = false;
