@@ -8831,7 +8831,14 @@ void flow_pin_drag(FlowReport& r)
             ex.key_down('E', true, true, false);
             reexpanded = ex.layout().nav_rows.size() == expanded_rows;
         }
+        // Esc after Ctrl+X cancels the pending cut (clipboard becomes a copy).
+        click_item_by_name(ex, L"Notes.txt");
+        ex.key_down('X', true, false, false);
+        const bool cut_armed = ex.clipboard_cut();
+        ex.key_down(VK_ESCAPE, false, false, false);
+        const bool cut_cancelled = cut_armed && !ex.clipboard_cut() && !fx.fake.clipboard_cut;
         ex.shutdown();
+        r.check("esc_cancels_cut", cut_cancelled);
         r.check("ctrl_d_deletes_to_recycle_bin", ctrl_d_ok);
         r.check("ctrl_shift_e_expands_tree_to_current", collapsed && reexpanded);
         r.check("no_drop_effect_with_overlay_open",

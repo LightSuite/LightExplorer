@@ -2856,7 +2856,14 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
     case VK_ESCAPE:
         if (!tab().search.empty() || search_focus_)
             end_search_focus(true);
-        else if (!notice_.empty())
+        else if (clipboard_cut_ && has_clipboard_) {
+            std::vector<std::wstring> paths;
+            bool cut = false;
+            if (platform_.get_clipboard_files(paths, cut) && cut)
+                platform_.set_clipboard_files(paths, false);
+            clipboard_cut_ = false;
+            set_notice(L"Cut canceled.");
+        } else if (!notice_.empty())
             clear_notice();
         return true;
     case VK_LEFT: move_selection(-1, 0, shift); return true;
