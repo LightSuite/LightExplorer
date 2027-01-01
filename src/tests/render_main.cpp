@@ -8208,6 +8208,40 @@ void flow_pin_drag(FlowReport& r)
                 center_ok && eff_default == 2 && eff_ctrl == 1 && eff_side == 1 && moved);
     }
 
+    // LINK drop (Ctrl+Shift or Alt, internal or external) creates a shortcut instead of copying,
+    // and left drag-out advertises LINK to other OLE drop targets.
+    {
+        const std::wstring link_folder = docs + L"\\LinkDest";
+        const std::wstring link_src = docs + L"\\LinkSource.txt";
+        fake.put_dir(link_folder, 134116992000000000ull);
+        fake.put_file(link_src, 2048, 134116992000000000ull);
+        a->navigate(docs);
+        a->relayout();
+        int lx = 0, ly = 0;
+        const int li = find_arr_index(*a, L"LinkDest");
+        const int si = find_arr_index(*a, L"LinkSource.txt");
+        const bool ok = li >= 0 && si >= 0 && item_center(*a, li, lx, ly);
+        const uint32_t eff_alt = ok ? a->drop_effect_at(lx, ly, 7u, false, false, { link_src }, true) : 0;
+        const uint32_t eff_cs = ok ? a->drop_effect_at(lx, ly, 7u, true, true, { link_src }, false) : 0;
+        const bool dropped = ok && a->drop_external_paths_at({ link_src }, lx, ly, 4u);
+        const auto* rows = fake.table(link_folder);
+        const bool has_lnk = rows && std::any_of(rows->begin(), rows->end(), [](const core::FileEntry& e) {
+            return core::extension_lower(e.name) == L".lnk";
+        });
+        int dx = 0, dy = 0;
+        const int before_drag = fake.drag_out_calls;
+        const bool dragged = si >= 0 && item_center(*a, si, dx, dy);
+        if (dragged) {
+            a->mouse_down(dx, dy, false, false, false, false);
+            a->mouse_move(-12, dy);
+        }
+        const bool offered_link = dragged && fake.drag_out_calls == before_drag + 1 &&
+                                   (fake.drag_out_allowed_effects & 4u) != 0;
+        a->mouse_up(dx, dy);
+        r.check("link_drop_creates_shortcut_and_drag_out_offers_link",
+                ok && eff_alt == 4u && eff_cs == 4u && dropped && has_lnk && offered_link);
+    }
+
     // Internal drag from a content item onto a content folder moves it there (same-drive
     // default), without marquee or OLE until leaving the window.
     {

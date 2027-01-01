@@ -590,7 +590,8 @@ public:
     void mouse_leave();
     void mouse_down(int x, int y, bool right, bool ctrl, bool shift, bool double_click);
     // `right` selects the right-button release path (held right-drag marquee then menu).
-    void mouse_up(int x, int y, bool right = false, bool ctrl = false, bool shift = false);
+    void mouse_up(int x, int y, bool right = false, bool ctrl = false, bool shift = false,
+                  bool alt = false);
     void mouse_wheel(int delta, bool horizontal = false);
     void prewarm_shell_context();
     // Minimized/hidden window: drop warm shell-menu helper processes until the next use.
@@ -846,7 +847,7 @@ public:
                                 uint32_t effect = 1);
     // Effect to display while dragging external files over the window (0 = none).
     uint32_t drop_effect_at(int x, int y, uint32_t allowed_effects, bool ctrl, bool shift,
-                            const std::vector<std::wstring>& sources = {}) const;
+                            const std::vector<std::wstring>& sources = {}, bool alt = false) const;
     // Right-button drag-drop menu (Copy/Move/Create shortcut/Cancel for content targets, Pin
     // here/Cancel for sidebar, Move here/Cancel for Recycle Bin targets).
     void show_right_drag_drop_menu(const std::vector<std::wstring>& paths, int x, int y);

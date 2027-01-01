@@ -1720,7 +1720,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
     }
 }
 
-void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift)
+void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift, bool alt)
 {
     if (usage_drag_active_) {
         usage_drag_active_ = false;
@@ -1826,9 +1826,9 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift)
             pin_paths(paths, drop_slot);
         } else if (was_active && !paths.empty()) {
             // Internal drag released over the content view: drop into the folder under the
-            // cursor or the current folder (Ctrl copies, Shift moves, same-drive default move;
-            // releasing over the same folder is a no-op for move and duplicates for copy).
-            const uint32_t effect = drop_effect_at(x, y, 3u, ctrl, shift, paths);
+            // cursor or the current folder (Ctrl copies, Shift moves, Alt/Ctrl+Shift link,
+            // same-drive default move; move over the same folder is a no-op).
+            const uint32_t effect = drop_effect_at(x, y, 7u, ctrl, shift, paths, alt);
             if (effect != 0)
                 drop_external_paths_at(paths, x, y, effect);
         } else if (!was_active) {

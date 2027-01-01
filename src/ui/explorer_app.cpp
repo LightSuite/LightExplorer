@@ -4168,7 +4168,8 @@ bool ExplorerApp::drop_destination_at(int x, int y, std::wstring* dest) const
 }
 
 uint32_t ExplorerApp::drop_effect_at(int x, int y, uint32_t allowed_effects, bool ctrl,
-                                     bool shift, const std::vector<std::wstring>& sources) const
+                                     bool shift, const std::vector<std::wstring>& sources,
+                                     bool alt) const
 {
     constexpr uint32_t kCopy = 1;
     constexpr uint32_t kMove = 2;
@@ -4190,7 +4191,7 @@ uint32_t ExplorerApp::drop_effect_at(int x, int y, uint32_t allowed_effects, boo
     const bool can_link = (allowed_effects & kLink) != 0;
     if (!can_copy && !can_move && !can_link)
         return 0;
-    if (ctrl && shift && can_link)
+    if ((alt || (ctrl && shift)) && can_link)
         return kLink;
     if (ctrl && can_copy)
         return kCopy;
@@ -4261,7 +4262,9 @@ bool ExplorerApp::start_file_drag(int x, int y)
     update_preview_text();
     relayout();
     invalidate();
-    const uint32_t allowed = right_drag ? (1u | 2u | 4u) : (1u | 2u);
+    // Left and right drags both offer copy/move/link so Ctrl+Shift or Alt creates shortcuts
+    // in other apps (Shell IDList Array advertises LINK).
+    const uint32_t allowed = 1u | 2u | 4u;
     const uint32_t effect = platform_.drag_files_out_ext(paths, allowed, right_drag);
     mouse_ = { x, y };
     hover_ = hit_test(x, y);
@@ -4445,6 +4448,8 @@ bool ExplorerApp::drop_external_paths_at(const std::vector<std::wstring>& paths,
     std::wstring dest;
     if (!drop_destination_at(x, y, &dest))
         return false;
+    if (effect == 4u)
+        return create_shortcuts_in_folder(paths, dest);
     return apply_drop_to_folder(paths, dest, effect);
 }
 

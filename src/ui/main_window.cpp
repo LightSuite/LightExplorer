@@ -1486,7 +1486,8 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (app_)
             app_->mouse_up(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), false,
                            (GetKeyState(VK_CONTROL) & 0x8000) != 0,
-                           (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                           (GetKeyState(VK_SHIFT) & 0x8000) != 0,
+                           (GetKeyState(VK_MENU) & 0x8000) != 0);
         if (GetCapture() == hwnd_)
             ReleaseCapture();
         sync_accessible();
@@ -1524,7 +1525,8 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         if (app_)
             app_->mouse_up(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), true,
                            (GetKeyState(VK_CONTROL) & 0x8000) != 0,
-                           (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                           (GetKeyState(VK_SHIFT) & 0x8000) != 0,
+                           (GetKeyState(VK_MENU) & 0x8000) != 0);
         if (GetCapture() == hwnd_)
             ReleaseCapture();
         sync_accessible();
