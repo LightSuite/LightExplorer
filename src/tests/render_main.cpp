@@ -8733,9 +8733,32 @@ void flow_pin_drag(FlowReport& r)
         s.show_in_explorer_entry = false;
         const core::Settings round = core::settings_parse(core::settings_serialize(s));
         const bool persisted = !round.show_in_explorer_entry;
+        // Shift+right-click and Shift+F10 request the classic menu even in modern mode.
+        const bool modern_on =
+            menu_choose(ex, ex.layout().btn_more, { L"Options", L"Windows 11 context menu" }) &&
+            ex.context_menu_modern();
+        bool shift_classic = false, plain_modern = false, shift_f10_classic = false;
+        if (modern_on && have) {
+            ex.mouse_down(ix, iy, true, false, true, false);
+            ex.mouse_up(ix, iy, true, false, true);
+            shift_classic = ex.menus().size() == 1 && ex.menus()[0].classic_style;
+            if (!ex.menus().empty())
+                ex.key_down(VK_ESCAPE, false, false, false);
+            ex.mouse_down(ix, iy, true, false, false, false);
+            ex.mouse_up(ix, iy, true, false, false);
+            plain_modern = ex.menus().size() == 1 && !ex.menus()[0].classic_style;
+            if (!ex.menus().empty())
+                ex.key_down(VK_ESCAPE, false, false, false);
+            ex.key_down(VK_F10, false, true, false);
+            shift_f10_classic = ex.menus().size() == 1 && ex.menus()[0].classic_style;
+            if (!ex.menus().empty())
+                ex.key_down(VK_ESCAPE, false, false, false);
+        }
         ex.shutdown();
         r.check("context_show_in_opposite_explorer_and_toggle",
                 shown && toggled_off && hidden && toggled_on && back && persisted);
+        r.check("shift_context_menu_forces_classic",
+                modern_on && shift_classic && plain_modern && shift_f10_classic);
     }
 }
 

@@ -1850,8 +1850,10 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift, bool
         if (!was_active && was_right) {
             // Right-click without crossing the drag threshold: standard item context menu.
             hover_ = hit_test(x, y);
-            if (!tabs_.empty())
+            if (!tabs_.empty()) {
+                context_classic_override_ = shift;  // Shift+right-click opens the classic menu.
                 open_menu(MenuKind::Context, POINT{ x, y }, true);
+            }
             invalidate();
             return;
         }
@@ -2075,8 +2077,10 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift, bool
         // Right-button release opens the context menu for the current selection: file/folder
         // verbs when the marquee selected items, background verbs when it selected none.
         hover_ = hit_test(x, y);
-        if (!tabs_.empty())
+        if (!tabs_.empty()) {
+            context_classic_override_ = shift;  // Shift+right-click opens the classic menu.
             open_menu(MenuKind::Context, POINT{ x, y }, true);
+        }
         return;
     }
     invalidate();
@@ -2698,6 +2702,7 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
     // Keyboard-invoked context menu (Apps key or Shift+F10): anchored to the selected item
     // (or the content viewport corner), clamped/flipped exactly like a right-click menu.
     if (vk == VK_APPS || (vk == VK_F10 && shift && !ctrl && !alt)) {
+        context_classic_override_ = shift;  // Shift+F10 opens the classic menu.
         open_context_menu_keyboard();
         return true;
     }
