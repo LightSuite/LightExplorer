@@ -939,6 +939,41 @@ struct DeskMenuItem {
     std::vector<DeskMenuItem> children;
 };
 
+// Locale-independent This PC / My Computer view detection (compares the active shell folder
+// PIDL against CSIDL_DRIVES instead of relying on localized titles or location URLs).
+bool shell_view_is_this_pc(IShellView* view)
+{
+    if (!view)
+        return false;
+    IFolderView* fv = nullptr;
+    if (FAILED(view->QueryInterface(IID_IFolderView, reinterpret_cast<void**>(&fv))) || !fv)
+        return false;
+    IShellFolder* folder = nullptr;
+    const HRESULT fhr = fv->GetFolder(IID_IShellFolder, reinterpret_cast<void**>(&folder));
+    fv->Release();
+    if (FAILED(fhr) || !folder)
+        return false;
+    IPersistFolder2* pf = nullptr;
+    const HRESULT phr =
+        folder->QueryInterface(IID_IPersistFolder2, reinterpret_cast<void**>(&pf));
+    folder->Release();
+    if (FAILED(phr) || !pf)
+        return false;
+    PIDLIST_ABSOLUTE cur = nullptr;
+    const HRESULT ghr = pf->GetCurFolder(&cur);
+    pf->Release();
+    if (FAILED(ghr) || !cur)
+        return false;
+    PIDLIST_ABSOLUTE drives = nullptr;
+    const bool have_drives =
+        SUCCEEDED(SHGetSpecialFolderLocation(nullptr, CSIDL_DRIVES, &drives)) && drives != nullptr;
+    const bool same = have_drives && ILIsEqual(cur, drives);
+    if (drives)
+        CoTaskMemFree(drives);
+    CoTaskMemFree(cur);
+    return same;
+}
+
 struct DeskShellMenu {
     IContextMenu* cm = nullptr;
     IContextMenu3* cm3 = nullptr;
@@ -1062,7 +1097,8 @@ struct DeskShellMenu {
                                                        reinterpret_cast<void**>(&sb))) && sb) {
                             IShellView* view = nullptr;
                             if (SUCCEEDED(sb->QueryActiveShellView(&view)) && view) {
-                                // Best-effort folder identity for the opposite "Show in LightExplorer".
+                                // Locale-independent This PC detection + best-effort folder path.
+                                const bool this_pc_view = shell_view_is_this_pc(view);
                                 std::wstring path;
                                 std::wstring folder_title;
                                 IDispatch* doc = nullptr;
@@ -1090,7 +1126,7 @@ struct DeskShellMenu {
                                         SysFreeString(url);
                                     }
                                 }
-                                if (core::is_this_pc_folder_path(path) ||
+                                if (this_pc_view || core::is_this_pc_folder_path(path) ||
                                     core::is_this_pc_folder_path(folder_title)) {
                                     path = L"shell:MyComputerFolder";
                                 } else if (!folder_title.empty()) {
@@ -1278,7 +1314,7 @@ int icon_kind_for_label(const std::wstring& label)
     if (label.find(L"background") != std::wstring::npos) return 9;
     if (label_starts(label, L"Properties")) return 10;
     if (label_starts(label, L"Show more")) return 11;
-    if (core::classify_explorer_entry_label(label) == core::ExplorerEntryKind::ShowInLightExplorer)
+    if (core::is_cross_explorer_entry_label(label))
         return 12;
     if (label_starts(label, L"Paste")) return 13;
     if (label_starts(label, L"AMD Software") || label_starts(label, L"Radeon")) return 14;
@@ -1798,7 +1834,7 @@ int flyout_icon_asset_id(const std::wstring& label, bool dark, int size_idx)
 
 int root_icon_asset_id(const std::wstring& label, bool dark, int size_idx)
 {
-    if (core::classify_explorer_entry_label(label) == core::ExplorerEntryKind::ShowInLightExplorer)
+    if (core::is_cross_explorer_entry_label(label))
         return 2000 + size_idx;  // new/folder asset
     int slot = -1;
     if (label_is(label, L"View")) slot = VA_SMALL;
@@ -2994,8 +3030,8 @@ void curate_desktop_root(std::vector<DeskMenuItem>& raw, std::vector<DeskMenuIte
     }
     // Always synthetic: shell verb invocation for our own folder handler was unreliable
     // (some shell builds return success without launching); launch LightExplorer directly.
-    // Opposite entry by menu origin: LightExplorer-owned desktop menu offers Windows Explorer,
-    // Windows Explorer/stock menus offer LightExplorer; never both.
+    // Opposite entry by menu origin: LightExplorer-owned desktop menu offers "Open in Windows
+    // Explorer"; Windows Explorer/stock menus offer "Open in LightExplorer"; never both.
     if (show_in_explorer_entry_enabled()) {
         DeskMenuItem it;
         it.label = core::opposite_explorer_entry_label(origin);
@@ -3020,8 +3056,8 @@ void curate_desktop_root(std::vector<DeskMenuItem>& raw, std::vector<DeskMenuIte
     trim_sep();
 }
 
-// Generic Explorer window background menu (My PC / This PC): keep real shell items, strip both
-// cross-Explorer entries, add exactly one opposite "Show in LightExplorer" when enabled.
+// Generic Explorer window background menu (My PC / This PC): keep real shell items, strip all
+// cross-Explorer entries, add exactly one canonical "Open in LightExplorer" when enabled.
 void curate_window_root(const std::vector<DeskMenuItem>& raw, std::vector<DeskMenuItem>& out,
                         core::MenuOrigin origin = core::MenuOrigin::WindowsExplorer)
 {
@@ -3090,8 +3126,8 @@ bool ensure_cached_shell(bool force)
     }
     std::vector<DeskMenuItem> raw;
     parse_hmnu(g_cached_shell.root, raw);
-    // Never keep either cross-Explorer entry from the raw shell menu (old registry verbs,
-    // duplicates); the owner appends exactly one "Show in LightExplorer" when enabled.
+    // Never keep cross-Explorer entries from the raw shell menu (legacy registry verbs,
+    // duplicates); the owner appends exactly one canonical "Open in ..." entry when enabled.
     filter_cross_explorer_entries(raw);
     g_cached_raw_root = raw;  // copy BEFORE curation (curation moves labels out of raw)
     std::vector<DeskMenuItem> curated;
@@ -3519,7 +3555,7 @@ void install_desktop_hook()
             PostMessageW(host, WM_APP + 0x53, 0, 0);
     }
     // Also subclass Explorer window DefViews so the My PC / This PC modern menu gets the
-    // opposite "Show in LightExplorer" entry (non-My-PC views fall through to stock).
+    // canonical "Open in LightExplorer" entry (non-My-PC views fall through to stock).
     struct EnumCtx { int unused; } ctx;
     EnumWindows([](HWND top, LPARAM lp) -> BOOL {
         wchar_t cls[64]{};

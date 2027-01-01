@@ -5847,9 +5847,9 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
         add(L"Windows 11 context menu", Command::ToggleContextMenuModern,
             IconId::None, context_menu_modern_, false, true);
         items.back().toggle = true;
-        // Single unified Explorer-context toggle: registers the LightExplorer shell verb for
-        // Windows Explorer and shows the opposite "Show in Windows Explorer" entry in-app.
-        add(L"Show in other Explorer (context menu)", Command::MoreShowInExplorerEntry,
+        // Single unified Explorer-context toggle: registers the canonical "Open in LightExplorer"
+        // shell verb for Windows Explorer and shows the opposite "Open in Windows Explorer" in-app.
+        add(L"Open in other Explorer (context menu)", Command::MoreShowInExplorerEntry,
             IconId::None, show_in_explorer_entry_, false, walls_ok);
         items.back().toggle = true;
         break;
@@ -5895,7 +5895,7 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
             }
             if (show_in_explorer_entry_) {
                 add_sep();
-                add(core::kShowInWindowsExplorerLabel, Command::CtxShowInExplorer,
+                add(core::kOpenInWindowsExplorerLabel, Command::CtxShowInExplorer,
                     modern_context ? IconId::CtxOpen : IconId::None);
             }
             break;
@@ -5964,14 +5964,14 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                 add_sep();
             add(L"Show more options", Command::CtxShowMoreOptions, IconId::CtxShowMore);
         };
-        // LightExplorer opens this menu: the opposite Explorer entry is "Show in Windows
-        // Explorer" only; any "Show in LightExplorer" shell verb is stripped so both never show.
+        // LightExplorer opens this menu: the opposite Explorer entry is "Open in Windows
+        // Explorer" only; every cross-Explorer shell verb is stripped so duplicates never show.
         auto append_show_windows_explorer = [&]() {
             if (!show_in_explorer_entry_)
                 return;
             if (!items.empty())
                 add_sep();
-            add(core::kShowInWindowsExplorerLabel, Command::CtxShowInExplorer,
+            add(core::kOpenInWindowsExplorerLabel, Command::CtxShowInExplorer,
                 modern_context ? IconId::CtxOpen : IconId::None);
         };
         auto strip_opposite_explorer_entry = [](std::vector<MenuItem>& list) {
@@ -6655,8 +6655,8 @@ void ExplorerApp::execute_command(Command command, int data)
         }
         show_in_explorer_entry_ = want;
         persist_settings();
-        set_notice(want ? L"Show in other Explorer context entries enabled."
-                        : L"Show in other Explorer context entries disabled.");
+        set_notice(want ? L"Explorer context entries enabled."
+                        : L"Explorer context entries disabled.");
         break;
     }
     case Command::MoreShowInTaskbar:

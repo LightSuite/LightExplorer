@@ -34,6 +34,55 @@ constexpr UINT kMsgRun = WM_APP + 0x52;
 constexpr UINT kMsgWarm = WM_APP + 0x53;
 constexpr UINT_PTR kTimerRestore = 42;
 constexpr UINT_PTR kTimerWarm = 43;
+constexpr UINT_PTR kTimerForeground = 44;
+DWORD g_last_le_foreground_tick = 0;
+
+bool is_light_explorer_hwnd(HWND hwnd)
+{
+    if (!hwnd)
+        return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid)
+        return false;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc)
+        return false;
+    wchar_t path[32768]{};
+    DWORD size = static_cast<DWORD>(std::size(path));
+    const bool ok = QueryFullProcessImageNameW(proc, 0, path, &size) != 0;
+    CloseHandle(proc);
+    if (!ok || size == 0)
+        return false;
+    const wchar_t* slash = wcsrchr(path, L'\\');
+    const wchar_t* base = slash ? slash + 1 : path;
+    if (_wcsnicmp(base, L"LightExplorerHookHost", 21) == 0 ||
+        _wcsnicmp(base, L"LightExplorerSetup", 18) == 0)
+        return false;
+    return _wcsnicmp(base, L"LightExplorer", 13) == 0 ||
+           _wcsnicmp(base, L"LightExplorer-DEV", 17) == 0;
+}
+
+bool is_desktop_defview(HWND h)
+{
+    if (!h)
+        return true;
+    wchar_t cls[64]{};
+    HWND cur = h;
+    for (int depth = 0; depth < 8 && cur; ++depth) {
+        if (GetClassNameW(cur, cls, 63) &&
+            (_wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0))
+            return true;
+        cur = GetParent(cur);
+    }
+    return false;
+}
+
+void track_light_explorer_foreground()
+{
+    if (is_light_explorer_hwnd(GetForegroundWindow()))
+        g_last_le_foreground_tick = GetTickCount();
+}
 
 void set_desktop_menu_enabled(DWORD value)
 {
@@ -82,10 +131,17 @@ void restore_desktop_menu_after_fallback()
 LRESULT CALLBACK host_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == kMsgShow) {
+        track_light_explorer_foreground();
         g_pending_x = GET_X_LPARAM(lp);
         g_pending_y = GET_Y_LPARAM(lp);
         g_pending_origin = (lp >> 32) != 0 ? 1 : 0;
         g_defview = reinterpret_cast<HWND>(wp);
+        // Right-clicking the desktop can activate the desktop before WM_CONTEXTMENU, losing
+        // the previous foreground app. If LightExplorer was foreground just before this
+        // desktop menu, treat the origin as LightExplorer (offer "Open in Windows Explorer").
+        if (!g_pending_origin && is_desktop_defview(g_defview) && g_last_le_foreground_tick != 0 &&
+            GetTickCount() - g_last_le_foreground_tick <= 1500)
+            g_pending_origin = 1;
         // Wake the main loop so the menu is handled outside WindowProc dispatch (needed for
         // out-of-process shell COM / IShellWindows desktop lookup).
         g_pending_menu = true;
@@ -101,6 +157,10 @@ LRESULT CALLBACK host_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         // Desktop DefView is ready: warm the cached shell menu from the main loop.
         g_pending_warm = true;
         PostMessageW(h, kMsgRun, 1, 0);
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == kTimerForeground) {
+        track_light_explorer_foreground();
         return 0;
     }
     if (msg == WM_TIMER && wp == kTimerWarm) {
@@ -183,6 +243,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     if (!host_wnd)
         return 1;
     g_host_wnd = host_wnd;
+    track_light_explorer_foreground();
+    SetTimer(host_wnd, kTimerForeground, 30, nullptr);
 
     HHOOK hook = SetWindowsHookExW(WH_GETMESSAGE, proc, dll, 0);
     if (!hook)

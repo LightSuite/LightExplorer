@@ -10,8 +10,8 @@
 
 namespace core {
 
-inline constexpr const wchar_t* kShowInWindowsExplorerLabel = L"Show in Windows Explorer";
-inline constexpr const wchar_t* kShowInLightExplorerLabel = L"Show in LightExplorer";
+inline constexpr const wchar_t* kOpenInWindowsExplorerLabel = L"Open in Windows Explorer";
+inline constexpr const wchar_t* kOpenInLightExplorerLabel = L"Open in LightExplorer";
 
 enum class MenuOrigin {
     LightExplorer,    // menu built/owned by LightExplorer (in-app modern/classic)
@@ -74,8 +74,8 @@ inline bool is_cross_explorer_entry_label(const std::wstring& raw)
 // Windows Explorer menus offer LightExplorer. Never the same target twice.
 inline const wchar_t* opposite_explorer_entry_label(MenuOrigin origin)
 {
-    return origin == MenuOrigin::LightExplorer ? kShowInWindowsExplorerLabel
-                                               : kShowInLightExplorerLabel;
+    return origin == MenuOrigin::LightExplorer ? kOpenInWindowsExplorerLabel
+                                               : kOpenInLightExplorerLabel;
 }
 
 inline ExplorerEntryKind opposite_explorer_entry_kind(MenuOrigin origin)
@@ -133,12 +133,12 @@ inline std::wstring quoted_command_arg(const std::wstring& path)
     return L"\"" + path + L"\"";
 }
 
-// Launch args for the hook's synthetic "Show in LightExplorer" action. My PC opens the My PC
+// Launch args for the hook's synthetic "Open in LightExplorer" action. My PC opens the My PC
 // shell root; a normal folder opens that folder; desktop opens the Desktop folder.
 inline std::wstring light_explorer_launch_args_for_target(const std::wstring& target_folder)
 {
-    if (target_folder.empty())
-        return L"\"shell:MyComputerFolder\"";
+    if (target_folder.empty() || is_this_pc_folder_path(target_folder))
+        return L"\"::thispc\"";
     return quoted_command_arg(target_folder);
 }
 

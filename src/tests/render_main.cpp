@@ -888,7 +888,7 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
         click_rect(app, opts_item->rect);
         if (app.menus().size() != 2 || app.menus()[1].kind != MenuKind::MoreOptions)
             return false;
-        const MenuItem* verb = menu_item_by_label(app.menus()[1], L"Show in other Explorer (context menu)");
+        const MenuItem* verb = menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)");
         app.mouse_move(cx(verb ? verb->rect : app.menus()[1].items[3].rect),
                        cy(verb ? verb->rect : app.menus()[1].items[3].rect));
         return true;
@@ -2055,7 +2055,7 @@ void flow_menus(FlowReport& r)
     const MenuItem* opts_modern =
         app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Windows 11 context menu") : nullptr;
     const MenuItem* opts_unified =
-        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Show in other Explorer (context menu)") : nullptr;
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)") : nullptr;
     r.check("more_options_submenu", app.menus().size() == 2 && app.menus()[1].kind == MenuKind::MoreOptions &&
                                         app.menus()[1].items.size() == 7 && !opts_folder && opts_taskbar &&
                                         opts_modern && opts_modern->toggle && !opts_modern->checked &&
@@ -2078,7 +2078,7 @@ void flow_menus(FlowReport& r)
     clock_ms += 501;
     app.animation_tick();
     const MenuItem* verb = app.menus().size() == 2
-                               ? menu_item_by_label(app.menus()[1], L"Show in other Explorer (context menu)")
+                               ? menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)")
                                : nullptr;
     const MenuItem* def = app.menus().size() == 2
                               ? menu_item_by_label(app.menus()[1], L"Use LightExplorer as default file manager")
@@ -2114,35 +2114,35 @@ void flow_menus(FlowReport& r)
     };
     const bool opts0 = open_options();
     const MenuItem* overb =
-        opts0 ? menu_item_by_label(app.menus()[1], L"Show in other Explorer (context menu)") : nullptr;
+        opts0 ? menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)") : nullptr;
     const MenuItem* odef =
         opts0 ? menu_item_by_label(app.menus()[1], L"Use LightExplorer as default file manager") : nullptr;
     r.check("options_unchecked_real_state",
             opts0 && overb && odef && overb->toggle && odef->toggle && overb->checked && !odef->checked &&
-                overb->label == L"Show in other Explorer (context menu)" &&
+                overb->label == L"Open in other Explorer (context menu)" &&
                 odef->label == L"Use LightExplorer as default file manager" &&
                 menu_item_by_label(app.menus()[1], L"Add 'Open in LightExplorer' to folder menu") == nullptr);
     f.fake.default_manager = true;  // external/partial state appears on the next open
     open_options();
     const MenuItem* overb2 =
-        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Show in other Explorer (context menu)") : nullptr;
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)") : nullptr;
     const MenuItem* odef2 =
         app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Use LightExplorer as default file manager") : nullptr;
     r.check("options_read_each_open", overb2 && odef2 && overb2->checked && odef2->checked);
     open_options();
     const MenuItem* overb_hover =
-        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Show in other Explorer (context menu)") : nullptr;
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)") : nullptr;
     if (overb_hover)
         app.mouse_move(cx(overb_hover->rect), cy(overb_hover->rect));
     const ExplorerApp::AccessibleItem acc = app.accessible_item();
     r.check("options_accessible_checked",
-            overb_hover && acc.active && acc.name == L"Show in other Explorer (context menu)" &&
+            overb_hover && acc.active && acc.name == L"Open in other Explorer (context menu)" &&
                 acc.checkable && acc.checked);
-    options_toggle(L"Show in other Explorer (context menu)");  // checked -> disable
+    options_toggle(L"Open in other Explorer (context menu)");  // checked -> disable
     r.check("options_checked_click_disables", !f.fake.folder_verb && f.fake.default_manager);
     open_options();
     const MenuItem* overb3 =
-        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Show in other Explorer (context menu)") : nullptr;
+        app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)") : nullptr;
     const MenuItem* odef3 =
         app.menus().size() == 2 ? menu_item_by_label(app.menus()[1], L"Use LightExplorer as default file manager") : nullptr;
     r.check("options_disabled_state_read", overb3 && odef3 && !overb3->checked && odef3->checked);
@@ -3959,10 +3959,10 @@ void flow_fileops(FlowReport& r)
                     !fake.default_manager);
     }
     r.check("integration_entry_toggle_off", menu_choose(app, app.layout().btn_more,
-                                                         { L"Options", L"Show in other Explorer (context menu)" }) &&
+                                                         { L"Options", L"Open in other Explorer (context menu)" }) &&
                                                !fake.folder_verb && !fake.settings.show_in_explorer_entry);
     r.check("integration_entry_toggle_on", menu_choose(app, app.layout().btn_more,
-                                                        { L"Options", L"Show in other Explorer (context menu)" }) &&
+                                                        { L"Options", L"Open in other Explorer (context menu)" }) &&
                                               fake.folder_verb && fake.settings.show_in_explorer_entry);
 
     {
@@ -4031,7 +4031,7 @@ void flow_fileops(FlowReport& r)
             click(app, cx(opt->rect), cy(opt->rect));
     }
     const MenuItem* verb = app.menus().size() == 2
-                               ? menu_item_by_label(app.menus()[1], L"Show in other Explorer (context menu)")
+                               ? menu_item_by_label(app.menus()[1], L"Open in other Explorer (context menu)")
                                : nullptr;
     r.check("integration_dev_disabled", verb && !verb->enabled);
     app.key_down(VK_ESCAPE, false, false, false);
@@ -4230,7 +4230,7 @@ void flow_context(FlowReport& r)
             const Menu& m = app.menus()[0];
             const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr, L"Paste",
                                           nullptr, L"New", nullptr, L"Properties", nullptr,
-                                          L"Show in Windows Explorer" };
+                                          L"Open in Windows Explorer" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             bg_ok = m.items.size() == count;
             for (size_t i = 0; bg_ok && i < count; ++i) {
@@ -4319,7 +4319,7 @@ void flow_context(FlowReport& r)
                                           L"Customize this folder...", nullptr, L"Paste",
                                           L"Third-party verb", nullptr, L"Give access to", nullptr,
                                           L"New", nullptr, L"Properties", nullptr,
-                                          L"Show in Windows Explorer" };
+                                          L"Open in Windows Explorer" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             shell_bg_ok = m.items.size() == count;
             for (size_t i = 0; shell_bg_ok && i < count; ++i) {
@@ -4394,7 +4394,7 @@ void flow_context(FlowReport& r)
                                           L"Copy as path", L"Share", L"Send to", nullptr, L"Cut",
                                           L"Copy", nullptr, L"Create shortcut", nullptr, L"Delete",
                                           L"Rename", nullptr, L"Properties", nullptr,
-                                          L"Show in Windows Explorer" };
+                                          L"Open in Windows Explorer" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             ok = m.items.size() == count;
             for (size_t i = 0; ok && i < count; ++i) {
@@ -4530,7 +4530,7 @@ void flow_context(FlowReport& r)
                        it[2].children[1].label == L"Broken handler" && !it[2].children[1].enabled &&
                        it[3].label == L"Third-party Tool" && it[3].checked && it[3].data == 21 &&
                        it[4].kind == MenuItem::Kind::Separator &&
-                       it[5].label == L"Show in Windows Explorer" &&
+                       it[5].label == L"Open in Windows Explorer" &&
                        menu_item_by_label(m, L"Show more options") == nullptr &&
                        (m.rect.right - m.rect.left) == 294 && (it[0].rect.bottom - it[0].rect.top) == 28;
         }
@@ -4956,7 +4956,7 @@ void flow_context(FlowReport& r)
             const Menu& cm = m.menus()[0];
             const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr,
                                           L"Paste", L"New", L"Properties", nullptr,
-                                          L"Show in Windows Explorer", nullptr, L"Show more options" };
+                                          L"Open in Windows Explorer", nullptr, L"Show more options" };
             const size_t count = sizeof(expected) / sizeof(expected[0]);
             bool order_ok = cm.items.size() == count;
             for (size_t i = 0; order_ok && i < count; ++i) {
@@ -5010,7 +5010,7 @@ void flow_context(FlowReport& r)
                 const Menu& cm = m.menus()[0];
                 const wchar_t* expected[] = { L"View", L"Sort by", L"Group by", L"Refresh", nullptr,
                                               L"Paste", L"Undo Delete", L"New", L"Properties",
-                                              L"Open in Terminal", nullptr, L"Show in Windows Explorer",
+                                              L"Open in Terminal", nullptr, L"Open in Windows Explorer",
                                               nullptr, L"Show more options" };
                 const size_t count = sizeof(expected) / sizeof(expected[0]);
                 bg_curated = cm.items.size() == count;
@@ -5076,7 +5076,7 @@ void flow_context(FlowReport& r)
             if (m.menus().size() == 1) {
                 const Menu& cm = m.menus()[0];
                 const wchar_t* expected[] = { L"Open", L"Open with", L"Copy as path", L"Properties",
-                                              nullptr, L"Show in Windows Explorer", nullptr,
+                                              nullptr, L"Open in Windows Explorer", nullptr,
                                               L"Show more options" };
                 const size_t count = sizeof(expected) / sizeof(expected[0]);
                 file_curated = cm.items.size() == count;
@@ -8742,27 +8742,27 @@ void flow_pin_drag(FlowReport& r)
         };
         open_item_menu();
         const bool shown = have && ex.menus().size() == 1 &&
-                           menu_item_by_label(ex.menus()[0], L"Show in Windows Explorer") != nullptr &&
-                           menu_item_by_label(ex.menus()[0], L"Show in LightExplorer") == nullptr;
+                           menu_item_by_label(ex.menus()[0], L"Open in Windows Explorer") != nullptr &&
+                           menu_item_by_label(ex.menus()[0], L"Open in LightExplorer") == nullptr;
         if (!ex.menus().empty())
             ex.key_down(VK_ESCAPE, false, false, false);
         const bool toggled_off =
             menu_choose(ex, ex.layout().btn_more,
-                        { L"Options", L"Show in other Explorer (context menu)" }) &&
+                        { L"Options", L"Open in other Explorer (context menu)" }) &&
             !fx.fake.settings.show_in_explorer_entry;
         open_item_menu();
         const bool hidden = toggled_off && ex.menus().size() == 1 &&
-                            menu_item_by_label(ex.menus()[0], L"Show in Windows Explorer") == nullptr &&
-                            menu_item_by_label(ex.menus()[0], L"Show in LightExplorer") == nullptr;
+                            menu_item_by_label(ex.menus()[0], L"Open in Windows Explorer") == nullptr &&
+                            menu_item_by_label(ex.menus()[0], L"Open in LightExplorer") == nullptr;
         if (!ex.menus().empty())
             ex.key_down(VK_ESCAPE, false, false, false);
         const bool toggled_on =
             menu_choose(ex, ex.layout().btn_more,
-                        { L"Options", L"Show in other Explorer (context menu)" }) &&
+                        { L"Options", L"Open in other Explorer (context menu)" }) &&
             fx.fake.settings.show_in_explorer_entry;
         open_item_menu();
         const bool back = toggled_on && ex.menus().size() == 1 &&
-                          menu_item_by_label(ex.menus()[0], L"Show in Windows Explorer") != nullptr;
+                          menu_item_by_label(ex.menus()[0], L"Open in Windows Explorer") != nullptr;
         if (!ex.menus().empty())
             ex.key_down(VK_ESCAPE, false, false, false);
         core::Settings s;
@@ -10195,7 +10195,7 @@ void flow_context_origin(FlowReport& r)
     auto set_entry = [&](bool want) {
         if (fake.settings.show_in_explorer_entry != want) {
             menu_choose(app, app.layout().btn_more,
-                        { L"Options", L"Show in other Explorer (context menu)" });
+                        { L"Options", L"Open in other Explorer (context menu)" });
         }
         return fake.settings.show_in_explorer_entry == want;
     };
@@ -10216,7 +10216,7 @@ void flow_context_origin(FlowReport& r)
             const ExplorerEntryKind kind = core::classify_explorer_entry_label(it.label);
             if (kind == ExplorerEntryKind::ShowInWindowsExplorer) ++s.win;
             if (kind == ExplorerEntryKind::ShowInLightExplorer) ++s.light;
-            if (it.label == core::kShowInWindowsExplorerLabel) ++s.exact_win_label;
+            if (it.label == core::kOpenInWindowsExplorerLabel) ++s.exact_win_label;
         }
         return s;
     };
@@ -10259,7 +10259,7 @@ void flow_context_origin(FlowReport& r)
                         fake.ops_log.clear();
                         const bool clicked =
                             st.win == 1 && st.light == 0 && st.exact_win_label == 1 &&
-                            click_menu_label(app, core::kShowInWindowsExplorerLabel);
+                            click_menu_label(app, core::kOpenInWindowsExplorerLabel);
                         const bool dispatched =
                             std::find(fake.ops_log.begin(), fake.ops_log.end(),
                                       L"explorer:" + expected_target) != fake.ops_log.end();
@@ -10310,13 +10310,13 @@ void flow_context_origin(FlowReport& r)
             const auto we = core::resolve_explorer_menu_labels(MenuOrigin::WindowsExplorer, enabled,
                                                                shell_labels);
             const bool le_ok = enabled
-                                   ? label_count(le, core::kShowInWindowsExplorerLabel) == 1 &&
+                                   ? label_count(le, core::kOpenInWindowsExplorerLabel) == 1 &&
                                          cross_count(le, ExplorerEntryKind::ShowInWindowsExplorer) == 1 &&
                                          cross_count(le, ExplorerEntryKind::ShowInLightExplorer) == 0
                                    : cross_count(le, ExplorerEntryKind::ShowInWindowsExplorer) == 0 &&
                                          cross_count(le, ExplorerEntryKind::ShowInLightExplorer) == 0;
             const bool we_ok = enabled
-                                   ? label_count(we, core::kShowInLightExplorerLabel) == 1 &&
+                                   ? label_count(we, core::kOpenInLightExplorerLabel) == 1 &&
                                          cross_count(we, ExplorerEntryKind::ShowInLightExplorer) == 1 &&
                                          cross_count(we, ExplorerEntryKind::ShowInWindowsExplorer) == 0
                                    : cross_count(we, ExplorerEntryKind::ShowInLightExplorer) == 0 &&
@@ -10326,14 +10326,14 @@ void flow_context_origin(FlowReport& r)
             r.check(le_name.c_str(), le_ok);
             r.check(we_name.c_str(), we_ok);
         }
-        // Action targets: hook "Show in LightExplorer" opens Desktop folder or My PC root;
-        // opposite "Show in Windows Explorer" opens Desktop folder / My PC in Explorer.
+        // Action targets: hook "Open in LightExplorer" opens Desktop folder or This PC;
+        // opposite "Open in Windows Explorer" opens Desktop folder / This PC in Explorer.
         const bool targets_ok =
             core::light_explorer_launch_args_for_target(desktop) ==
                 L"\"" + desktop + L"\"" &&
             core::is_this_pc_folder_path(L"shell:MyComputerFolder") &&
             core::light_explorer_launch_args_for_target(L"shell:MyComputerFolder") ==
-                L"\"shell:MyComputerFolder\"" &&
+                L"\"::thispc\"" &&
             core::windows_explorer_args_for_target(desktop) == L"\"" + desktop + L"\"" &&
             core::windows_explorer_args_for_target(L"shell:MyComputerFolder") ==
                 L"shell:MyComputerFolder" &&
@@ -10351,7 +10351,7 @@ void flow_context_origin(FlowReport& r)
                         MenuOrigin::WindowsExplorer, enabled, shell_labels);
                     const bool ok =
                         enabled
-                            ? label_count(labels, core::kShowInLightExplorerLabel) == 1 &&
+                            ? label_count(labels, core::kOpenInLightExplorerLabel) == 1 &&
                                   cross_count(labels, ExplorerEntryKind::ShowInLightExplorer) == 1 &&
                                   cross_count(labels, ExplorerEntryKind::ShowInWindowsExplorer) == 0
                             : cross_count(labels, ExplorerEntryKind::ShowInLightExplorer) == 0 &&
@@ -10364,7 +10364,7 @@ void flow_context_origin(FlowReport& r)
                     MenuOrigin::LightExplorer, enabled, shell_labels);
                 const bool le_hook_ok =
                     enabled
-                        ? label_count(le_hook, core::kShowInWindowsExplorerLabel) == 1 &&
+                        ? label_count(le_hook, core::kOpenInWindowsExplorerLabel) == 1 &&
                               cross_count(le_hook, ExplorerEntryKind::ShowInWindowsExplorer) == 1 &&
                               cross_count(le_hook, ExplorerEntryKind::ShowInLightExplorer) == 0
                         : cross_count(le_hook, ExplorerEntryKind::ShowInWindowsExplorer) == 0 &&
@@ -10375,6 +10375,10 @@ void flow_context_origin(FlowReport& r)
             }
         }
         // Modern/classic label aliases are classified by normalized label, not raw text case.
+        const bool canonical_labels =
+            std::wstring(core::kOpenInWindowsExplorerLabel) == L"Open in Windows Explorer" &&
+            std::wstring(core::kOpenInLightExplorerLabel) == L"Open in LightExplorer";
+        r.check("origin_canonical_open_labels", canonical_labels);
         const bool aliases_ok =
             core::classify_explorer_entry_label(L"&Show in LightExplorer") ==
                 ExplorerEntryKind::ShowInLightExplorer &&
