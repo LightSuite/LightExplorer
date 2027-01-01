@@ -99,7 +99,6 @@ enum class Command {
     MoreProperties,
     MoreRefresh,
     MoreOpenInExplorer,
-    MoreFolderVerb,
     MoreDefaultManager,
     MoreShowInTaskbar,
     MoreShowInExplorerEntry,

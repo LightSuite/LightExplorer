@@ -786,6 +786,7 @@ void clean_stale_integration_keys()
         L"Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\\shell\\opennewwindow",
         L"Software\\Classes\\CLSID\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\shell\\open",
         L"Software\\Classes\\CLSID\\{59031a47-3f72-44a7-89c5-5595fe6b30ee}\\shell\\open",
+        L"Software\\Classes\\CLSID\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\shell\\LightExplorer",
     };
     for (const wchar_t* verb : kVerbs) {
         const std::wstring cmd = reg_get_sz(HKEY_CURRENT_USER, (std::wstring(verb) + L"\\command").c_str(), nullptr);
@@ -1149,6 +1150,8 @@ int do_uninstall_core(const Options& o, std::wstring& status, bool& error)
     clean_stale_integration_keys();
     // Belt-and-braces OFF even if the installed exe was missing/corrupt.
     reg_delete_value(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"HooksEnabled");
+    reg_delete_value(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"DesktopMenuEnabled");
+    reg_delete_value(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"ShowInExplorerEntry");
     reg_delete_value(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                      L"LightExplorerHookHost");
 
@@ -1156,6 +1159,8 @@ int do_uninstall_core(const Options& o, std::wstring& status, bool& error)
     RegDeleteTreeW(HKEY_CURRENT_USER, kVerbDir);
     RegDeleteTreeW(HKEY_CURRENT_USER, kVerbBg);
     RegDeleteTreeW(HKEY_CURRENT_USER, kVerbDrive);
+    RegDeleteTreeW(HKEY_CURRENT_USER,
+                   L"Software\\Classes\\CLSID\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\shell\\LightExplorer");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\LightExplorer.Open");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Drive\\shell\\LightExplorer.Open");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\CLSID\\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}");

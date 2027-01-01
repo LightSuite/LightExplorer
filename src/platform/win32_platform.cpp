@@ -38,6 +38,7 @@
 
 #include "app_version.h"
 #include "core/diag_log.h"
+#include "core/explorer_context.h"
 #include "disk_scan.h"
 #include "lightlink.h"
 #include "preview_decode.h"
@@ -3444,12 +3445,16 @@ bool Win32Platform::shell_folder_verb_registered() const
         { kFolderVerbKey, L" \"%1\"" },
         { kFolderVerbBgKey, L" \"%V\"" },
         { kDriveVerbKey, L" \"%1\"" },
+        { L"Software\\Classes\\CLSID\\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\shell\\LightExplorer",
+          L" \"shell:MyComputerFolder\"" },
     };
     for (const auto& target : targets) {
         const std::wstring key(target.key);
         if (!reg_key_exists(HKEY_CURRENT_USER, target.key))
             return false;
-        if (reg_get_string(HKEY_CURRENT_USER, target.key, nullptr) != L"Open in LightExplorer")
+        const std::wstring label = reg_get_string(HKEY_CURRENT_USER, target.key, nullptr);
+        // Accept the legacy label during migration; setup/set_shell_integration rewrite it.
+        if (label != core::kShowInLightExplorerLabel && label != L"Open in LightExplorer")
             return false;
         if (reg_get_string(HKEY_CURRENT_USER, key.c_str(), L"Icon") != icon)
             return false;
@@ -3705,33 +3710,41 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
         ok = ok && backup_save();
 
     const wchar_t* const verb_keys[] = { kFolderVerbKey, kFolderVerbBgKey, kDriveVerbKey };
+    const std::wstring thispc_menu_verb = thispc + L"\\shell\\LightExplorer";
     if (folder_verb) {
         for (int i = 0; i < 3; ++i) {
             const std::wstring key = verb_keys[i];
-            ok = ok && reg_set_string(HKEY_CURRENT_USER, key.c_str(), nullptr, L"Open in LightExplorer");
+            ok = ok && reg_set_string(HKEY_CURRENT_USER, key.c_str(), nullptr, core::kShowInLightExplorerLabel);
             ok = ok && reg_set_string(HKEY_CURRENT_USER, key.c_str(), L"Icon", (quoted + L",0").c_str());
             const std::wstring cmd_key = key + L"\\command";
             const wchar_t* arg = (i == 1) ? L" \"%V\"" : L" \"%1\"";
             ok = ok && reg_set_string(HKEY_CURRENT_USER, cmd_key.c_str(), nullptr, (quoted + arg).c_str());
         }
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, thispc_menu_verb.c_str(), nullptr,
+                                  core::kShowInLightExplorerLabel);
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, thispc_menu_verb.c_str(), L"Icon",
+                                  (quoted + L",0").c_str());
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, (thispc_menu_verb + L"\\command").c_str(), nullptr,
+                                  (quoted + L" \"shell:MyComputerFolder\"").c_str());
     } else {
         for (int i = 0; i < 3; ++i) {
             if (RegDeleteTreeW(HKEY_CURRENT_USER, verb_keys[i]) != ERROR_SUCCESS &&
                 reg_key_exists(HKEY_CURRENT_USER, verb_keys[i]))
                 ok = false;
         }
+        if (RegDeleteTreeW(HKEY_CURRENT_USER, thispc_menu_verb.c_str()) != ERROR_SUCCESS &&
+            reg_key_exists(HKEY_CURRENT_USER, thispc_menu_verb.c_str()))
+            ok = false;
     }
 
     if (default_manager) {
         ok = ok && reg_set_string(HKEY_CURRENT_USER, kClassesDirShellKey, nullptr, kDefaultManagerVerb);
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_def_verb.c_str(), nullptr,
-                                  L"Open in LightExplorer");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_def_verb.c_str(), nullptr, L"Open");
         ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_def_verb.c_str(), L"Icon",
                                   (quoted + L",0").c_str());
         ok = ok && reg_set_string(HKEY_CURRENT_USER, dir_def_cmd.c_str(), nullptr, open_cmd.c_str());
         ok = ok && reg_set_string(HKEY_CURRENT_USER, kClassesDriveShellKey, nullptr, kDefaultManagerVerb);
-        ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_def_verb.c_str(), nullptr,
-                                  L"Open in LightExplorer");
+        ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_def_verb.c_str(), nullptr, L"Open");
         ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_def_verb.c_str(), L"Icon",
                                   (quoted + L",0").c_str());
         ok = ok && reg_set_string(HKEY_CURRENT_USER, drive_def_cmd.c_str(), nullptr, open_cmd.c_str());
@@ -3775,22 +3788,6 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
                 reg_set_string(HKEY_CURRENT_USER, ip.c_str(), nullptr, fdlg_dll.c_str());
                 reg_set_string(HKEY_CURRENT_USER, ip.c_str(), L"ThreadingModel", L"Apartment");
             }
-            // User-level global hook (legacy comdlg32 + desktop context menu): registry flag
-            // read by the injected DLL, HKCU Run autostart, and the hidden hook host process.
-            ok = ok && reg_set_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"HooksEnabled", 1);
-            const std::wstring host_exe =
-                newest_hook_file(exe_dir, L"LightExplorerHookHost*.exe", L"LightExplorerHookHost.exe");
-            const std::wstring host_cmd = L"\"" + host_exe + L"\"";
-            if (GetFileAttributesW(host_exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                ok = ok && reg_set_string(HKEY_CURRENT_USER,
-                                          L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                                          L"LightExplorerHookHost", host_cmd.c_str());
-                stop_hook_host();
-                // Started after explorer restarts below so the warmed shell cache points at
-                // the fresh explorer instance and the first right-click is immediately fast.
-                pending_host_exe = host_exe;
-                pending_host_cmd = host_cmd;
-            }
         }
     } else {
         ok = ok && backup_restore();
@@ -3801,12 +3798,42 @@ core::OpResult Win32Platform::set_shell_integration(bool folder_verb, bool defau
             L"Software\\Classes\\CLSID\\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}");
         RegDeleteTreeW(HKEY_CURRENT_USER,
             L"Software\\Classes\\CLSID\\{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}");
-        // Real OFF: disable the injected DLLs, remove autostart and stop the hidden host so
-        // Windows Explorer and comdlg32 behave as stock again.
+        // Default manager OFF: disable file-dialog/comdlg hooks; the desktop/Explorer menu
+        // hook may still be needed when the unified context entry toggle is ON.
         delete_value(L"Software\\LightExplorer", L"HooksEnabled");
-        delete_value(L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"LightExplorerHookHost");
-        stop_hook_host();
     }
+
+    // Unified Explorer-context entry toggle (folder verbs + registry mirror for the hook DLL).
+    ok = ok && reg_set_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"ShowInExplorerEntry",
+                             folder_verb ? 1 : 0);
+    // The hidden hook host is needed for the desktop/Explorer modern menu when the context
+    // entry toggle is ON, or for the default file manager hooks when default_manager is ON.
+    const bool hook_needed = default_manager || folder_verb;
+    if (hook_needed)
+        ok = ok && reg_set_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"DesktopMenuEnabled", 1);
+    else
+        delete_value(L"Software\\LightExplorer", L"DesktopMenuEnabled");
+    if (hook_needed && !exe_dir.empty()) {
+        const std::wstring host_exe =
+            newest_hook_file(exe_dir, L"LightExplorerHookHost*.exe", L"LightExplorerHookHost.exe");
+        const std::wstring host_cmd = L"\"" + host_exe + L"\"";
+        if (GetFileAttributesW(host_exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            ok = ok && reg_set_string(HKEY_CURRENT_USER,
+                                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                                      L"LightExplorerHookHost", host_cmd.c_str());
+            stop_hook_host();
+            // Started after explorer restarts below so the warmed shell cache points at
+            // the fresh explorer instance and the first right-click is immediately fast.
+            pending_host_exe = host_exe;
+            pending_host_cmd = host_cmd;
+        }
+    } else {
+        delete_value(L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"LightExplorerHookHost");
+        if (!default_manager)
+            stop_hook_host();
+    }
+    if (default_manager)
+        ok = ok && reg_set_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"HooksEnabled", 1);
     cleanup_old_layout();
     if (ok && default_manager && !shell_default_manager())
         ok = false;
@@ -3878,13 +3905,32 @@ core::Settings Win32Platform::read_settings_disk() const
         hide_ext = 1;
     core::Settings s;
     s.show_extensions = hide_ext == 0;
+    auto migrate_context_toggle = [&](bool has_ini_key, bool ini_value) {
+        core::ShowInExplorerMigration m;
+        m.has_ini_key = has_ini_key;
+        m.ini_value = ini_value;
+        DWORD mirror = 0;
+        if (reg_get_dword(HKEY_CURRENT_USER, L"Software\\LightExplorer", L"ShowInExplorerEntry", mirror)) {
+            m.has_registry_value = true;
+            m.registry_value = mirror != 0;
+        }
+        m.legacy_folder_verbs_registered = reg_key_exists(HKEY_CURRENT_USER, kFolderVerbKey) ||
+                                           reg_key_exists(HKEY_CURRENT_USER, kFolderVerbBgKey) ||
+                                           reg_key_exists(HKEY_CURRENT_USER, kDriveVerbKey);
+        return core::resolve_show_in_explorer_entry(m);
+    };
     const std::wstring text = read_utf8_file(settings_path(), 256 * 1024);
-    if (text.empty())
+    if (text.empty()) {
+        s.show_in_explorer_entry = migrate_context_toggle(false, s.show_in_explorer_entry);
         return s;
+    }
     const bool has_ext_key = text.find(L"show_extensions=") != std::wstring::npos;
+    const bool has_ctx_key = text.find(L"show_in_explorer_entry=") != std::wstring::npos;
     s = core::settings_parse(text);
     if (!has_ext_key)
         s.show_extensions = hide_ext == 0;
+    if (!has_ctx_key)
+        s.show_in_explorer_entry = migrate_context_toggle(false, s.show_in_explorer_entry);
     return s;
 }
 

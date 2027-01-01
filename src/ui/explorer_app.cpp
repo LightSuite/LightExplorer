@@ -1,4 +1,5 @@
 #include "explorer_app.h"
+#include "core/explorer_context.h"
 
 #include <algorithm>
 #include <cmath>
@@ -5837,9 +5838,6 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
         add(L"Refresh", Command::MoreRefresh);
         add(L"Open in Windows Explorer", Command::MoreOpenInExplorer);
         add_sep();
-        add(L"Add 'Open in LightExplorer' to folder menu", Command::MoreFolderVerb,
-            IconId::None, platform_.shell_folder_verb_registered(), false, walls_ok);
-        items.back().toggle = true;
         add(L"Use LightExplorer as default file manager", Command::MoreDefaultManager,
             IconId::None, platform_.shell_default_manager(), false, walls_ok);
         items.back().toggle = true;
@@ -5849,8 +5847,10 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
         add(L"Windows 11 context menu", Command::ToggleContextMenuModern,
             IconId::None, context_menu_modern_, false, true);
         items.back().toggle = true;
+        // Single unified Explorer-context toggle: registers the LightExplorer shell verb for
+        // Windows Explorer and shows the opposite "Show in Windows Explorer" entry in-app.
         add(L"Show in other Explorer (context menu)", Command::MoreShowInExplorerEntry,
-            IconId::None, show_in_explorer_entry_, false, true);
+            IconId::None, show_in_explorer_entry_, false, walls_ok);
         items.back().toggle = true;
         break;
     }
@@ -5892,6 +5892,11 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                 add_sep();
                 add(L"Delete permanently", Command::CtxDeleteRecycle,
                     modern_context ? IconId::CmdDelete : IconId::None);
+            }
+            if (show_in_explorer_entry_) {
+                add_sep();
+                add(core::kShowInWindowsExplorerLabel, Command::CtxShowInExplorer,
+                    modern_context ? IconId::CtxOpen : IconId::None);
             }
             break;
         }
@@ -5966,14 +5971,16 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                 return;
             if (!items.empty())
                 add_sep();
-            add(L"Show in Windows Explorer", Command::CtxShowInExplorer,
+            add(core::kShowInWindowsExplorerLabel, Command::CtxShowInExplorer,
                 modern_context ? IconId::CtxOpen : IconId::None);
         };
         auto strip_opposite_explorer_entry = [](std::vector<MenuItem>& list) {
+            // Remove EVERY cross-Explorer entry (legacy and current aliases from shell verbs)
+            // so the owner appends exactly one opposite entry when enabled.
             list.erase(std::remove_if(list.begin(), list.end(),
                                       [](const MenuItem& it) {
                                           return it.kind == MenuItem::Kind::Item &&
-                                                 core::iequals(it.label, L"Show in LightExplorer");
+                                                 core::is_cross_explorer_entry_label(it.label);
                                       }),
                        list.end());
         };
@@ -6605,20 +6612,9 @@ void ExplorerApp::execute_command(Command command, int data)
     case Command::MoreInvert: cmd_invert_selection(); break;
     case Command::MoreRefresh: refresh(); break;
     case Command::MoreOpenInExplorer: show_in_explorer_selected(); break;
-    case Command::MoreFolderVerb: {
-        const bool want = !platform_.shell_folder_verb_registered();
-        const core::OpResult r = platform_.set_shell_integration(want, platform_.shell_default_manager());
-        if (r.ok)
-            set_notice(want ? L"Added 'Open in LightExplorer' to the folder context menu."
-                            : L"Removed 'Open in LightExplorer' from the folder context menu.");
-        else
-            report_operation_error(L"Explorer integration failed",
-                                   r.error.empty() ? L"Could not update the folder context menu." : r.error);
-        break;
-    }
     case Command::MoreDefaultManager: {
         const bool want = !platform_.shell_default_manager();
-        core::OpResult r = platform_.set_shell_integration(platform_.shell_folder_verb_registered(), want);
+        core::OpResult r = platform_.set_shell_integration(show_in_explorer_entry_, want);
         if (r.ok && platform_.shell_default_manager() != want) {
             r.ok = false;
             r.error = L"Windows did not keep the default file manager change.";
@@ -6644,12 +6640,25 @@ void ExplorerApp::execute_command(Command command, int data)
         }
         break;
     }
-    case Command::MoreShowInExplorerEntry:
-        show_in_explorer_entry_ = !show_in_explorer_entry_;
+    case Command::MoreShowInExplorerEntry: {
+        const bool want = !show_in_explorer_entry_;
+        const core::OpResult r = platform_.set_shell_integration(want, platform_.shell_default_manager());
+        if (r.ok && want != platform_.shell_folder_verb_registered()) {
+            report_operation_error(L"Explorer integration failed",
+                                   L"Windows did not keep the Explorer context entry change.");
+            break;
+        }
+        if (!r.ok) {
+            report_operation_error(L"Explorer integration failed",
+                                   r.error.empty() ? L"Could not update the Explorer context entry." : r.error);
+            break;
+        }
+        show_in_explorer_entry_ = want;
         persist_settings();
-        set_notice(show_in_explorer_entry_ ? L"Explorer context entry enabled."
-                                           : L"Explorer context entry disabled.");
+        set_notice(want ? L"Show in other Explorer context entries enabled."
+                        : L"Show in other Explorer context entries disabled.");
         break;
+    }
     case Command::MoreShowInTaskbar:
         show_in_taskbar_ = !show_in_taskbar_;
         platform_.save_settings(current_settings());

@@ -15,8 +15,13 @@
 
 namespace {
 using ShowMenuFn = int(WINAPI*)(HWND, int, int);
+using ShowMenuExFn = int(WINAPI*)(HWND, HWND, int, int, int);
 using WarmMenuFn = int(WINAPI*)(int);
 ShowMenuFn g_show_menu = nullptr;
+ShowMenuExFn g_show_menu_ex = nullptr;
+int g_pending_origin = 0;
+bool g_desktop_menu_reg_existed = false;
+DWORD g_desktop_menu_reg_prev = 0;
 WarmMenuFn g_warm_menu = nullptr;
 int g_pending_x = 0;
 int g_pending_y = 0;
@@ -30,15 +35,48 @@ constexpr UINT kMsgWarm = WM_APP + 0x53;
 constexpr UINT_PTR kTimerRestore = 42;
 constexpr UINT_PTR kTimerWarm = 43;
 
-void set_hooks_enabled(DWORD value)
+void set_desktop_menu_enabled(DWORD value)
 {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\LightExplorer", 0, nullptr, 0,
                         KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS) {
-        RegSetValueExW(key, L"HooksEnabled", 0, REG_DWORD,
+        RegSetValueExW(key, L"DesktopMenuEnabled", 0, REG_DWORD,
                        reinterpret_cast<const BYTE*>(&value), sizeof(value));
         RegCloseKey(key);
     }
+}
+
+void suppress_desktop_menu_for_fallback()
+{
+    g_desktop_menu_reg_existed = false;
+    g_desktop_menu_reg_prev = 0;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\LightExplorer", 0, KEY_READ | KEY_SET_VALUE, &key) !=
+        ERROR_SUCCESS)
+        return;
+    DWORD type = 0, bytes = sizeof(g_desktop_menu_reg_prev);
+    if (RegQueryValueExW(key, L"DesktopMenuEnabled", nullptr, &type,
+                         reinterpret_cast<BYTE*>(&g_desktop_menu_reg_prev), &bytes) == ERROR_SUCCESS &&
+        type == REG_DWORD)
+        g_desktop_menu_reg_existed = true;
+    const DWORD zero = 0;
+    RegSetValueExW(key, L"DesktopMenuEnabled", 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+    RegCloseKey(key);
+}
+
+void restore_desktop_menu_after_fallback()
+{
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\LightExplorer", 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
+        return;
+    if (g_desktop_menu_reg_existed)
+        RegSetValueExW(key, L"DesktopMenuEnabled", 0, REG_DWORD,
+                       reinterpret_cast<const BYTE*>(&g_desktop_menu_reg_prev),
+                       sizeof(g_desktop_menu_reg_prev));
+    else
+        RegDeleteValueW(key, L"DesktopMenuEnabled");
+    RegCloseKey(key);
 }
 
 LRESULT CALLBACK host_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -46,6 +84,7 @@ LRESULT CALLBACK host_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == kMsgShow) {
         g_pending_x = GET_X_LPARAM(lp);
         g_pending_y = GET_Y_LPARAM(lp);
+        g_pending_origin = (lp >> 32) != 0 ? 1 : 0;
         g_defview = reinterpret_cast<HWND>(wp);
         // Wake the main loop so the menu is handled outside WindowProc dispatch (needed for
         // out-of-process shell COM / IShellWindows desktop lookup).
@@ -55,7 +94,7 @@ LRESULT CALLBACK host_wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (msg == WM_TIMER && wp == kTimerRestore) {
         KillTimer(h, kTimerRestore);
-        set_hooks_enabled(1);
+        restore_desktop_menu_after_fallback();
         return 0;
     }
     if (msg == kMsgWarm) {
@@ -126,8 +165,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     using ProcFn = LRESULT(CALLBACK*)(int, WPARAM, LPARAM);
     auto proc = reinterpret_cast<ProcFn>(GetProcAddress(dll, "LightExplorerHookProc"));
     g_show_menu = reinterpret_cast<ShowMenuFn>(GetProcAddress(dll, "LightExplorerShowDesktopMenu"));
+    g_show_menu_ex =
+        reinterpret_cast<ShowMenuExFn>(GetProcAddress(dll, "LightExplorerShowContextMenu"));
     g_warm_menu = reinterpret_cast<WarmMenuFn>(GetProcAddress(dll, "LightExplorerWarmDesktopMenu"));
-    if (!proc || !g_show_menu)
+    if (!proc || (!g_show_menu && !g_show_menu_ex))
         return 1;
 
     WNDCLASSEXW wc{};
@@ -160,16 +201,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
         }
         if (g_pending_menu) {
             g_pending_menu = false;
-            const int out = g_show_menu(host_wnd, g_pending_x, g_pending_y);
+            const int out = g_show_menu_ex
+                                ? g_show_menu_ex(host_wnd, g_defview, g_pending_x, g_pending_y,
+                                                 g_pending_origin)
+                                : g_show_menu(host_wnd, g_pending_x, g_pending_y);
             SetCursor(LoadCursorW(nullptr, IDC_ARROW));
             // Refresh the cached shell menu shortly after each use (dynamic Paste/Undo/New
             // state changes) without delaying the next open.
             if (g_warm_menu)
                 SetTimer(host_wnd, kTimerWarm, 180, nullptr);
             if (out == 0 && g_defview && IsWindow(g_defview)) {
-                // Show more options / menu setup failure: briefly disable our hook so the
-                // desktop DefView draws its stock Windows menu, then re-enable.
-                set_hooks_enabled(0);
+                // Show more options / menu setup failure / non-My-PC window: briefly disable our
+                // desktop menu hook so DefView draws its stock Windows menu, then restore.
+                suppress_desktop_menu_for_fallback();
                 PostMessageW(g_defview, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(g_defview),
                              MAKELPARAM(g_pending_x, g_pending_y));
                 SetTimer(host_wnd, kTimerRestore, 150, nullptr);
