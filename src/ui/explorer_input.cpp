@@ -633,8 +633,15 @@ void ExplorerApp::update_nav_drag_drop(int x, int y)
 
 void ExplorerApp::update_item_drag_drop(int x, int y)
 {
-    (void)x;
     if (!item_drag_active_ || !item_drag_over_sidebar_ || item_drag_over_recycle_) {
+        item_drop_index_ = -1;
+        item_drop_y_ = -1;
+        return;
+    }
+    // Only the Quick access insertion edges pin; hovering a row center highlights the folder
+    // as a drop destination instead of drawing an insertion line.
+    std::wstring folder;
+    if (nav_drop_target_at(x, y, &folder) != NavDropMode::Pin) {
         item_drop_index_ = -1;
         item_drop_y_ = -1;
         return;
@@ -1840,7 +1847,6 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift, bool
         const bool deferred_collapse = item_drag_deferred_collapse_;
         const bool deferred_toggle = item_drag_deferred_toggle_;
         const bool single_open = item_drag_single_open_;
-        const int drop_slot = item_drop_index_;
         std::vector<std::wstring> paths = item_drag_paths_;
         item_drag_pending_ = false;
         item_drag_active_ = false;
@@ -1858,12 +1864,10 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift, bool
         item_drop_y_ = -1;
         if (was_active && over_recycle && !paths.empty()) {
             recycle_drop_paths(paths);
-        } else if (was_active && over && !paths.empty()) {
-            pin_paths(paths, drop_slot);
         } else if (was_active && !paths.empty()) {
-            // Internal drag released over the content view: drop into the folder under the
-            // cursor or the current folder (Ctrl copies, Shift moves, Alt/Ctrl+Shift link,
-            // same-drive default move; move over the same folder is a no-op).
+            // Internal drag released over content, a nav-pane folder row or a Quick access
+            // insertion edge (Ctrl copies, Shift moves, Alt/Ctrl+Shift link, same-drive default
+            // move; move over the same folder is a no-op).
             const uint32_t effect = drop_effect_at(x, y, 7u, ctrl, shift, paths, alt);
             if (effect != 0)
                 drop_external_paths_at(paths, x, y, effect);

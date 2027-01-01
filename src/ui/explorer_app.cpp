@@ -4137,6 +4137,45 @@ bool ExplorerApp::drop_target_is_recycle_at(int x, int y) const
     return true;
 }
 
+ExplorerApp::NavDropMode ExplorerApp::nav_drop_target_at(int x, int y,
+                                                        std::wstring* folder) const
+{
+    if (tabs_.empty() || !show_nav_pane_ || picker_mode_ != 0)
+        return NavDropMode::None;
+    const RECT nav = layout_.nav_pane;
+    if (x < nav.left || x >= nav.right || y < nav.top || y >= nav.bottom)
+        return NavDropMode::None;
+    if (nav_recycle_row_at(x, y))
+        return NavDropMode::None;  // Recycle Bin is handled before this helper.
+    const NavRow* hit = nullptr;
+    for (const auto& row : layout_.nav_rows) {
+        if (x >= row.rect.left && x < row.rect.right && y >= row.rect.top && y < row.rect.bottom) {
+            hit = &row;
+            break;
+        }
+    }
+    if (hit) {
+        const bool quick = hit->kind == NavRow::Kind::Quick;
+        const int edge = std::max(S(3), S(5));
+        const int top_dist = y - static_cast<int>(hit->rect.top);
+        const int bottom_dist = static_cast<int>(hit->rect.bottom) - 1 - y;
+        if (quick && (top_dist <= edge || bottom_dist <= edge))
+            return NavDropMode::Pin;
+        const bool virtual_path = hit->path.size() >= 2 && hit->path[0] == L':' && hit->path[1] == L':';
+        const bool folder_row = !hit->path.empty() && !core::is_this_pc(hit->path) && !virtual_path &&
+                                !core::is_recycle_bin_path(hit->path) && !(quick && hit->is_file);
+        if (folder_row) {
+            if (folder)
+                *folder = hit->path;
+            return NavDropMode::Folder;
+        }
+        if (quick)
+            return NavDropMode::Pin;  // Pinned file row: keep pin/drop-edge behavior.
+        return NavDropMode::None;
+    }
+    return NavDropMode::Pin;  // Gap between rows/empty pane area: insertion slot.
+}
+
 bool ExplorerApp::drop_destination_at(int x, int y, std::wstring* dest) const
 {
     auto in_rect = [](const RECT& r, int px, int py) {
@@ -4180,14 +4219,21 @@ uint32_t ExplorerApp::drop_effect_at(int x, int y, uint32_t allowed_effects, boo
         return 0;
     if (drop_target_is_recycle_at(x, y))
         return (allowed_effects & kMove) ? kMove : 0;
-    const RECT nav = layout_.nav_pane;
-    if (show_nav_pane_ && x >= nav.left && x < nav.right && y >= nav.top && y < nav.bottom) {
-        // Dropping over the navigation pane pins to Quick access: show the copy/link cursor.
+    std::wstring dest;
+    const NavDropMode nav_mode = nav_drop_target_at(x, y, &dest);
+    if (nav_mode == NavDropMode::Pin) {
+        // Dropping on a Quick access insertion edge pins to Quick access: copy/link cursor.
         return (allowed_effects & kCopy) ? kCopy : 0;
     }
-    std::wstring dest;
-    if (!drop_destination_at(x, y, &dest))
-        return 0;
+    if (nav_mode == NavDropMode::None) {
+        // Content targets (and drop_destination_at rejections). A pointer inside the nav pane
+        // without a target must not fall through to the content viewport behind it.
+        const RECT nav = layout_.nav_pane;
+        if (show_nav_pane_ && x >= nav.left && x < nav.right && y >= nav.top && y < nav.bottom)
+            return 0;
+        if (!drop_destination_at(x, y, &dest))
+            return 0;
+    }
     const bool can_copy = (allowed_effects & kCopy) != 0;
     const bool can_move = (allowed_effects & kMove) != 0;
     const bool can_link = (allowed_effects & kLink) != 0;
@@ -4418,9 +4464,18 @@ void ExplorerApp::show_right_drag_drop_menu(const std::vector<std::wstring>& pat
         right_drag_drop_recycle_ = true;
     } else if (show_nav_pane_ && x >= layout_.nav_pane.left && x < layout_.nav_pane.right &&
                y >= layout_.nav_pane.top && y < layout_.nav_pane.bottom) {
-        int line_y = -1;
-        right_drag_drop_index_ = quick_drop_index_for_y(y, std::wstring(), &line_y);
-        right_drag_drop_sidebar_ = true;
+        std::wstring nav_dest;
+        const NavDropMode nav_mode = nav_drop_target_at(x, y, &nav_dest);
+        if (nav_mode == NavDropMode::Folder) {
+            right_drag_drop_dest_ = nav_dest;
+        } else if (nav_mode == NavDropMode::Pin) {
+            int line_y = -1;
+            right_drag_drop_index_ = quick_drop_index_for_y(y, std::wstring(), &line_y);
+            right_drag_drop_sidebar_ = true;
+        } else {
+            right_drag_drop_paths_.clear();
+            return;
+        }
     } else {
         std::wstring dest;
         if (!drop_destination_at(x, y, &dest)) {
@@ -4442,11 +4497,21 @@ bool ExplorerApp::drop_external_paths_at(const std::vector<std::wstring>& paths,
             return false;
         return recycle_drop_paths(paths);
     }
-    const RECT nav = layout_.nav_pane;
-    if (show_nav_pane_ && x >= nav.left && x < nav.right && y >= nav.top && y < nav.bottom) {
-        int line_y = -1;
-        const int slot = quick_drop_index_for_y(y, std::wstring(), &line_y);
-        return pin_paths(paths, slot) > 0;
+    if (show_nav_pane_ && x >= layout_.nav_pane.left && x < layout_.nav_pane.right &&
+        y >= layout_.nav_pane.top && y < layout_.nav_pane.bottom) {
+        std::wstring nav_dest;
+        const NavDropMode nav_mode = nav_drop_target_at(x, y, &nav_dest);
+        if (nav_mode == NavDropMode::Folder) {
+            if (effect == 4u)
+                return create_shortcuts_in_folder(paths, nav_dest);
+            return apply_drop_to_folder(paths, nav_dest, effect);
+        }
+        if (nav_mode == NavDropMode::Pin) {
+            int line_y = -1;
+            const int slot = quick_drop_index_for_y(y, std::wstring(), &line_y);
+            return pin_paths(paths, slot) > 0;
+        }
+        return false;
     }
     std::wstring dest;
     if (!drop_destination_at(x, y, &dest))

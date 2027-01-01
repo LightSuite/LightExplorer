@@ -8018,9 +8018,17 @@ void flow_pin_drag(FlowReport& r)
         a->mouse_down(x, y, false, false, false, false);
         a->mouse_move(x + 24, y + 16);
         const RECT nav = a->layout().nav_pane;
-        a->mouse_move(cx(nav), cy(nav));
-        out_x = cx(nav);
-        out_y = cy(nav);
+        int tx = cx(nav), ty = cy(nav);
+        for (const auto& row : a->layout().nav_rows) {
+            if (row.kind == NavRow::Kind::Quick) {
+                tx = cx(row.rect);
+                ty = row.rect.top + 1;  // Quick access insertion edge pins.
+                break;
+            }
+        }
+        a->mouse_move(tx, ty);
+        out_x = tx;
+        out_y = ty;
         return a->item_drag_active() && a->item_drag_over_sidebar();
     };
     auto drag_to_sidebar = [&](int idx) {
@@ -8118,8 +8126,17 @@ void flow_pin_drag(FlowReport& r)
     r.check("external_drop_outside_ignored",
             !a->drop_external_paths_at({ budget }, 5, 5) && count_pin(*a, budget) == 0);
     const RECT nav = a->layout().nav_pane;
+    (void)nav;
+    int side_edge_x = 0, side_edge_y = 0;
+    for (const auto& row : a->layout().nav_rows) {
+        if (row.kind == NavRow::Kind::Quick) {
+            side_edge_x = cx(row.rect);
+            side_edge_y = row.rect.top;
+            break;
+        }
+    }
     r.check("external_drop_sidebar_pins",
-            a->drop_external_paths_at({ budget }, cx(nav), cy(nav)) &&
+            a->drop_external_paths_at({ budget }, side_edge_x, side_edge_y) &&
                 count_pin(*a, budget) == 1 && nav_has(*a, budget, L"Budget.xlsx") &&
                 settings_has(budget));
 
@@ -8263,9 +8280,16 @@ void flow_pin_drag(FlowReport& r)
         const uint32_t eff_default =
             a->drop_effect_at(px, py, 3, false, false, { budget });
         const uint32_t eff_ctrl = a->drop_effect_at(px, py, 3, true, false, { budget });
-        const RECT navr = a->layout().nav_pane;
+        int side_x = 0, side_y = 0;
+        for (const auto& row : a->layout().nav_rows) {
+            if (row.kind == NavRow::Kind::Quick) {
+                side_x = cx(row.rect);
+                side_y = row.rect.top;
+                break;
+            }
+        }
         const uint32_t eff_side =
-            a->drop_effect_at(cx(navr), cy(navr), 3, false, false, { budget });
+            a->drop_effect_at(side_x, side_y, 3, false, false, { budget });
         const bool dropped =
             a->drop_external_paths_at({ budget }, px, py, 2);
         auto table_has = [&](const std::wstring& dir, const std::wstring& name) {
@@ -8314,6 +8338,49 @@ void flow_pin_drag(FlowReport& r)
         a->mouse_up(dx, dy);
         r.check("link_drop_creates_shortcut_and_drag_out_offers_link",
                 ok && eff_alt == 4u && eff_cs == 4u && dropped && has_lnk && offered_link);
+    }
+
+    // Dropping on a Quick access row center moves/copies into that folder (same Ctrl/Shift
+    // rules); only the row edge pins with an insertion line.
+    {
+        const std::wstring nav_file = home + L"\\NavDrop.txt";
+        fake.put_file(nav_file, 2048, 134116992000000000ull);
+        a->navigate(home);
+        a->relayout();
+        int nx = 0, ny = 0;
+        bool found = false;
+        for (const auto& row : a->layout().nav_rows) {
+            if (row.kind == NavRow::Kind::Quick && core::iequals(row.path, docs)) {
+                nx = cx(row.rect);
+                ny = cy(row.rect);
+                found = true;
+                break;
+            }
+        }
+        const uint32_t eff_move = found ? a->drop_effect_at(nx, ny, 3u, false, false, { nav_file }) : 0;
+        const uint32_t eff_copy = found ? a->drop_effect_at(nx, ny, 3u, true, false, { nav_file }) : 0;
+        uint32_t edge_effect = 0;
+        if (found) {
+            for (const auto& row : a->layout().nav_rows) {
+                if (row.kind == NavRow::Kind::Quick && core::iequals(row.path, docs)) {
+                    edge_effect = a->drop_effect_at(cx(row.rect), row.rect.top, 3u, false, false, { nav_file });
+                    break;
+                }
+            }
+        }
+        auto docs_has = [&](const std::wstring& name) {
+            const auto* rows = fake.table(docs);
+            return rows && std::any_of(rows->begin(), rows->end(), [&](const core::FileEntry& e) {
+                return core::iequals(e.name, name);
+            });
+        };
+        const bool dropped = found && a->drop_external_paths_at({ nav_file }, nx, ny, 2u);
+        const auto* home_rows = fake.table(home);
+        const bool gone_from_home = home_rows && std::none_of(home_rows->begin(), home_rows->end(),
+            [&](const core::FileEntry& e) { return core::iequals(e.name, L"NavDrop.txt"); });
+        r.check("nav_row_center_drops_into_folder_edge_pins",
+                found && eff_move == 2u && eff_copy == 1u && edge_effect == 1u && dropped &&
+                    docs_has(L"NavDrop.txt") && gone_from_home);
     }
 
     // Internal drag from a content item onto a content folder moves it there (same-drive
@@ -8390,7 +8457,8 @@ void flow_pin_drag(FlowReport& r)
             for (const auto& row : ra.layout().nav_rows) {
                 if (row.kind == kind) {
                     ox = cx(row.rect);
-                    oy = cy(row.rect);
+                    // Quick access row center now drops into the folder; its top edge pins.
+                    oy = kind == NavRow::Kind::Quick ? row.rect.top + 1 : cy(row.rect);
                     return true;
                 }
             }

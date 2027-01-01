@@ -1180,6 +1180,10 @@ private:
     bool start_file_drag(int x, int y);
     bool drop_destination_at(int x, int y, std::wstring* dest) const;
     bool nav_recycle_row_at(int x, int y) const;
+    // Navigation-pane drop target: Quick access row edges pin (insertion line); row center
+    // drops into that folder; gaps inside the pane act as a pin slot.
+    enum class NavDropMode { None, Pin, Folder };
+    NavDropMode nav_drop_target_at(int x, int y, std::wstring* folder) const;
     bool drop_target_is_recycle_at(int x, int y) const;
     bool apply_drop_to_folder(const std::vector<std::wstring>& paths, const std::wstring& dest,
                               uint32_t effect);
