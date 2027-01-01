@@ -2811,6 +2811,11 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
             return true;
         case 'T': if (picker_mode_ == 0) new_tab(); return true;
         case 'W': if (picker_mode_ == 0) close_tab(active_); return true;
+        case VK_ADD:
+        case VK_OEM_PLUS:
+            if (!tabs_.empty() && tab().view == core::ViewMode::Details)
+                execute_command(Command::ColumnSizeAllToFit, 0);
+            return true;
         default: break;
         }
     }
