@@ -4261,6 +4261,14 @@ uint32_t ExplorerApp::drop_effect_at(int x, int y, uint32_t allowed_effects, boo
         auto drive_key = [](const std::wstring& path) {
             if (path.size() >= 2 && path[1] == L':')
                 return core::to_lower(path.substr(0, 2));
+            if (path.rfind(L"\\\\", 0) == 0) {
+                // UNC: same-drive means same \\server\share root, not the whole path.
+                const size_t s1 = path.find(L'\\', 2);
+                if (s1 != std::wstring::npos && s1 + 1 < path.size()) {
+                    const size_t s2 = path.find(L'\\', s1 + 1);
+                    return core::to_lower(path.substr(0, s2 == std::wstring::npos ? path.size() : s2));
+                }
+            }
             return core::to_lower(path);
         };
         // Same-drive moves, cross-drive copies (Windows default); fall back to the current folder

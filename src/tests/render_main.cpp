@@ -8764,12 +8764,31 @@ void flow_pin_drag(FlowReport& r)
                       L"properties:" + welcome_path) != fx.fake.ops_log.end() &&
             std::find(fx.fake.ops_log.begin(), fx.fake.ops_log.end(),
                       L"open:" + welcome_path) == fx.fake.ops_log.end();
+        // UNC same-share drop defaults to move; a different share copies.
+        fx.fake.put_dir(L"\\\\srv\\share\\Dest", 134116992000000000ull);
+        fx.fake.put_dir(L"\\\\srv\\share\\Other", 134116992000000000ull);
+        fx.fake.put_file(L"\\\\srv\\share\\Other\\a.txt", 10, 134116992000000000ull);
+        fx.fake.put_dir(L"\\\\srv\\other\\Dest", 134116992000000000ull);
+        ex.navigate(L"\\\\srv\\share\\Dest");
+        ex.relayout();
+        RECT uvp = ex.layout().content_viewport;
+        const int ux = (uvp.left + uvp.right) / 2;
+        const int uy = (uvp.top + uvp.bottom) / 2;
+        const uint32_t unc_same = ex.drop_effect_at(
+            ux, uy, 3u, false, false, { L"\\\\srv\\share\\Other\\a.txt" });
+        ex.navigate(L"\\\\srv\\other\\Dest");
+        ex.relayout();
+        uvp = ex.layout().content_viewport;
+        const uint32_t unc_cross = ex.drop_effect_at(
+            (uvp.left + uvp.right) / 2, (uvp.top + uvp.bottom) / 2, 3u, false, false,
+            { L"\\\\srv\\share\\Other\\a.txt" });
         ex.shutdown();
         r.check("context_show_in_opposite_explorer_and_toggle",
                 shown && toggled_off && hidden && toggled_on && back && persisted);
         r.check("shift_context_menu_forces_classic",
                 modern_on && shift_classic && plain_modern && shift_f10_classic);
         r.check("alt_double_click_opens_properties", have && alt_props);
+        r.check("unc_share_default_move_vs_cross_share_copy", unc_same == 2u && unc_cross == 1u);
     }
 }
 
