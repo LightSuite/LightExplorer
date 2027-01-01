@@ -1185,7 +1185,7 @@ private:
     bool create_shortcuts_in_folder(const std::vector<std::wstring>& paths,
                                     const std::wstring& dest);
     void arm_item_drag(int x, int y, int hit_index, bool right, bool single_open,
-                       bool deferred_collapse);
+                       bool deferred_collapse, bool deferred_toggle = false);
     void begin_item_drag(int x, int y);
     void cancel_nav_drag();
     void update_nav_drag_drop(int x, int y);
@@ -1399,6 +1399,7 @@ private:
     POINT item_drag_pos_{};
     int item_drag_item_ = -1;
     bool item_drag_deferred_collapse_ = false;
+    bool item_drag_deferred_toggle_ = false;  // Ctrl press on a selected item: toggle only if no drag.
     bool item_drag_single_open_ = false;  // single-click mode opens on release unless dragged
     bool item_drag_right_ = false;        // right-button drag (OLE right drag / right-drop menu)
     bool item_drag_over_recycle_ = false; // pointer over the sidebar Recycle Bin row

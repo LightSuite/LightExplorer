@@ -8179,6 +8179,50 @@ void flow_pin_drag(FlowReport& r)
         a->mouse_up(wx, wy);
         r.check("drag_out_multi_drags_selection", started);
     }
+    // Ctrl+press on an already selected item keeps the whole selection for dragging; releasing
+    // without crossing the drag threshold toggles that item off. Ctrl+right-click keeps it too.
+    {
+        a->navigate(docs);
+        a->relayout();
+        click_item_by_name(*a, L"Notes.txt");
+        click_item_by_name(*a, L"Welcome.txt", true, false);
+        int wx = 0, wy = 0;
+        const int wi = find_arr_index(*a, L"Welcome.txt");
+        const bool positioned = wi >= 0 && item_center(*a, wi, wx, wy);
+        bool kept_on_down = false, kept_on_drag = false, toggled_on_up = false;
+        if (positioned) {
+            a->mouse_down(wx, wy, false, true, false, false);
+            kept_on_down = core::selected_count(a->tab().selected) == 2 && !a->item_drag_active();
+            a->mouse_up(wx, wy, false, true, false);
+            toggled_on_up = core::selected_count(a->tab().selected) == 1 &&
+                            a->tab().selected[static_cast<size_t>(wi)] == 0;
+        }
+        click_item_by_name(*a, L"Welcome.txt", true, false);
+        const int before_calls = fake.drag_out_calls;
+        if (positioned) {
+            a->mouse_down(wx, wy, false, true, false, false);
+            a->mouse_move(-12, wy);
+            kept_on_drag = fake.drag_out_calls == before_calls + 1 &&
+                           fake.drag_out_paths.size() == 2 && core::selected_count(a->tab().selected) == 2;
+            a->mouse_up(wx, wy, false, true, false);
+        }
+        click_item_by_name(*a, L"Notes.txt");
+        bool right_kept = false;
+        if (positioned) {
+            const int ni = find_arr_index(*a, L"Notes.txt");
+            int nx = 0, ny = 0;
+            if (ni >= 0 && item_center(*a, ni, nx, ny)) {
+                const int count = core::selected_count(a->tab().selected);
+                a->mouse_down(nx, ny, true, true, false, false);
+                right_kept = core::selected_count(a->tab().selected) == count;
+                a->mouse_up(nx, ny, true, true, false);
+                if (!a->menus().empty())
+                    a->key_down(VK_ESCAPE, false, false, false);
+            }
+        }
+        r.check("ctrl_drag_keeps_selection_and_right_click_keeps_sel",
+                positioned && kept_on_down && kept_on_drag && toggled_on_up && right_kept);
+    }
 
     // External drop onto a content folder: cursor effect and move/copy result.
     a->navigate(home);

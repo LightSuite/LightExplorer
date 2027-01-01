@@ -626,7 +626,7 @@ void ExplorerApp::update_item_drag_drop(int x, int y)
 }
 
 void ExplorerApp::arm_item_drag(int x, int y, int hit_index, bool right, bool single_open,
-                                bool deferred_collapse)
+                                bool deferred_collapse, bool deferred_toggle)
 {
     if (tabs_.empty())
         return;
@@ -639,6 +639,7 @@ void ExplorerApp::arm_item_drag(int x, int y, int hit_index, bool right, bool si
     item_drag_pos_ = { x, y };
     item_drag_item_ = hit_index;
     item_drag_deferred_collapse_ = deferred_collapse;
+    item_drag_deferred_toggle_ = deferred_toggle;
     item_drag_single_open_ = single_open;
     item_drag_right_ = right;
     item_drag_base_selection_ = t.selected;
@@ -1016,6 +1017,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         item_drag_over_recycle_ = false;
         item_drag_item_ = -1;
         item_drag_deferred_collapse_ = false;
+    item_drag_deferred_toggle_ = false;
         item_drag_single_open_ = false;
         item_drag_right_ = false;
         item_drag_paths_.clear();
@@ -1431,7 +1433,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         if (h.kind == Hit::Kind::Item && h.index >= 0) {
             TabState& t = tab();
             if (h.index >= static_cast<int>(t.selected.size()) ||
-                t.selected[static_cast<size_t>(h.index)] == 0 || ctrl)
+                t.selected[static_cast<size_t>(h.index)] == 0)
                 select_arrangement_item(h.index, ctrl, false);
             // Right press on an item arms a right-drag / right-click gesture: the context menu
             // opens on release without threshold, or a right-drag starts after ~4 px.
@@ -1681,10 +1683,17 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
         // still move/copy/pin files; ctrl/shift clicks only extend the selection.
         const bool single_open = arm_drag && single_click_ && picker_mode_ == 0 && !ctrl && !shift;
         bool deferred_collapse = false;
+        bool deferred_toggle = false;
         TabState& t = tab();
-        if (arm_drag && !ctrl && !shift &&
-            h.index < static_cast<int>(t.selected.size()) && t.selected[static_cast<size_t>(h.index)] != 0 &&
-            core::selected_count(t.selected) > 1) {
+        const bool was_selected =
+            h.index >= 0 && h.index < static_cast<int>(t.selected.size()) &&
+            t.selected[static_cast<size_t>(h.index)] != 0;
+        if (arm_drag && ctrl && !shift && was_selected) {
+            // Ctrl+press on an already selected item keeps it in the selection so the whole
+            // selection can be dragged; a release without drag toggles it off.
+            deferred_toggle = true;
+        } else if (arm_drag && !ctrl && !shift && was_selected &&
+                   core::selected_count(t.selected) > 1) {
             deferred_collapse = true;
         } else if (arm_drag && single_click_ && picker_mode_ == 0) {
             select_arrangement_item(h.index, ctrl, shift);
@@ -1692,7 +1701,7 @@ void ExplorerApp::mouse_down(int x, int y, bool right, bool ctrl, bool shift, bo
             activate_hit(h, ctrl, shift, double_click);
         }
         if (arm_drag)
-            arm_item_drag(x, y, h.index, false, single_open, deferred_collapse);
+            arm_item_drag(x, y, h.index, false, single_open, deferred_collapse, deferred_toggle);
         return;
     }
     if (!right && h.kind == Hit::Kind::NavRow && h.index >= 0 &&
@@ -1773,6 +1782,7 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift, bool
         item_drag_over_recycle_ = false;
         item_drag_item_ = -1;
         item_drag_deferred_collapse_ = false;
+    item_drag_deferred_toggle_ = false;
         item_drag_single_open_ = false;
         item_drag_right_ = false;
         item_drag_paths_.clear();
@@ -1804,6 +1814,7 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift, bool
         const bool over_recycle = over && item_drag_over_recycle_;
         const int dragged_item = item_drag_item_;
         const bool deferred_collapse = item_drag_deferred_collapse_;
+        const bool deferred_toggle = item_drag_deferred_toggle_;
         const bool single_open = item_drag_single_open_;
         const int drop_slot = item_drop_index_;
         std::vector<std::wstring> paths = item_drag_paths_;
@@ -1813,6 +1824,7 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift, bool
         item_drag_over_recycle_ = false;
         item_drag_item_ = -1;
         item_drag_deferred_collapse_ = false;
+    item_drag_deferred_toggle_ = false;
         item_drag_single_open_ = false;
         item_drag_right_ = false;
         item_drag_paths_.clear();
@@ -1832,7 +1844,9 @@ void ExplorerApp::mouse_up(int x, int y, bool right, bool ctrl, bool shift, bool
             if (effect != 0)
                 drop_external_paths_at(paths, x, y, effect);
         } else if (!was_active) {
-            if (deferred_collapse && dragged_item >= 0)
+            if (deferred_toggle && dragged_item >= 0)
+                select_arrangement_item(dragged_item, true, false);
+            else if (deferred_collapse && dragged_item >= 0)
                 select_arrangement_item(dragged_item, false, false);
             if (single_open && dragged_item >= 0) {
                 const Hit up = hit_test(x, y);

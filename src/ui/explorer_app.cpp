@@ -584,6 +584,7 @@ void ExplorerApp::reset_pointer_state()
     item_drag_over_recycle_ = false;
     item_drag_item_ = -1;
     item_drag_deferred_collapse_ = false;
+    item_drag_deferred_toggle_ = false;
     item_drag_single_open_ = false;
     item_drag_right_ = false;
     item_drag_paths_.clear();
@@ -613,6 +614,7 @@ void ExplorerApp::cancel_item_drag()
     item_drag_over_recycle_ = false;
     item_drag_item_ = -1;
     item_drag_deferred_collapse_ = false;
+    item_drag_deferred_toggle_ = false;
     item_drag_single_open_ = false;
     item_drag_right_ = false;
     item_drag_paths_.clear();
@@ -4244,6 +4246,7 @@ bool ExplorerApp::start_file_drag(int x, int y)
     item_drag_over_recycle_ = false;
     item_drag_item_ = -1;
     item_drag_deferred_collapse_ = false;
+    item_drag_deferred_toggle_ = false;
     item_drag_single_open_ = false;
     item_drag_right_ = false;
     marquee_active_ = false;
