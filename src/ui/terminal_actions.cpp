@@ -265,6 +265,7 @@ bool ExplorerApp::terminal_poll()
         std::string out;
         if (active.backend->drain(out) > 0) {
             active.vt.feed(out);
+            terminal_last_output_ms_ = GetTickCount64();
             changed = true;
         }
     }

@@ -440,6 +440,8 @@ public:
         (void)done;
         return false;
     }
+    // True while async shell icon lookups are still in flight (used to defer idle trimming).
+    virtual bool has_pending_icons() const { return false; }
 };
 
 }  // namespace core

@@ -11,6 +11,8 @@
 #include <objbase.h>
 #include <wincodec.h>
 
+#include "core/diag_log.h"
+
 namespace {
 
 bool dwm_set(HWND hwnd, DWORD attribute, DWORD value)
@@ -161,38 +163,74 @@ void sample_colorization_fallback(TitleTint& out)
     }
 }
 
+// Shared in-process cache. The full wallpaper sample is expensive (WIC decodes the full
+// wallpaper on cold disk, tens of ms) and runs off the UI thread; the quick path never
+// touches the wallpaper file so window creation stays unblocked.
+struct TitleTintCache {
+    std::mutex mutex;
+    TitleTint cached;
+    bool sampled = false;
+};
+
+TitleTintCache& title_tint_cache()
+{
+    static TitleTintCache cache;
+    return cache;
+}
+
 }  // namespace
 
 TitleTint system_title_tint(bool refresh)
 {
-    static std::mutex mutex;
-    static TitleTint cached;
-    static bool sampled = false;
-    std::lock_guard<std::mutex> lock(mutex);
-    if (sampled && !refresh)
-        return cached;
-    cached = TitleTint{};
+    TitleTintCache& cache = title_tint_cache();
+    {
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        if (cache.sampled && !refresh)
+            return cache.cached;
+    }
+    const uint64_t tint_t0 = GetTickCount64();
+    TitleTint sampled;
     bool got = false;
     // Current desktop picture (SPI), then the shell's transcoded copy as a fallback for
     // slideshows/dynamic themes that do not expose a plain file path.
     wchar_t path[2048]{};
     if (SystemParametersInfoW(SPI_GETDESKWALLPAPER, 2048, path, 0) && path[0] &&
         GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
-        got = sample_wallpaper_columns(path, cached);
+        got = sample_wallpaper_columns(path, sampled);
     if (!got) {
         wchar_t appdata[MAX_PATH]{};
         if (GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH)) {
             const std::wstring transcoded =
                 std::wstring(appdata) + L"\\Microsoft\\Windows\\Themes\\TranscodedWallpaper";
             if (GetFileAttributesW(transcoded.c_str()) != INVALID_FILE_ATTRIBUTES)
-                got = sample_wallpaper_columns(transcoded.c_str(), cached);
+                got = sample_wallpaper_columns(transcoded.c_str(), sampled);
         }
     }
     // Solid-color desktops / unreadable wallpaper: use the live DWM colorization color.
     if (!got)
-        sample_colorization_fallback(cached);
-    sampled = true;
-    return cached;
+        sample_colorization_fallback(sampled);
+    if (core::diag::enabled())
+        DIAG_INFO("theme", "tint_sample", L"ms=%llu got=%d",
+                  static_cast<unsigned long long>(GetTickCount64() - tint_t0), got ? 1 : 0);
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.cached = sampled;
+    cache.sampled = true;
+    return sampled;
+}
+
+TitleTint system_title_tint_quick()
+{
+    TitleTintCache& cache = title_tint_cache();
+    {
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        if (cache.sampled)
+            return cache.cached;
+    }
+    // First frame before the async wallpaper sample completes: cheap live DWM colorization
+    // (no wallpaper file decode) so startup never blocks on WIC/disk.
+    TitleTint fallback;
+    sample_colorization_fallback(fallback);
+    return fallback;
 }
 
 COLORREF system_accent_color()
@@ -592,6 +630,12 @@ Theme load_theme(int theme_mode, bool refresh_system)
 {
     const bool dark = theme_mode == 2 ? true : theme_mode == 1 ? false : !system_uses_light_theme();
     return make_theme(dark, system_accent_color(), system_title_tint(refresh_system));
+}
+
+Theme load_theme_quick(int theme_mode)
+{
+    const bool dark = theme_mode == 2 ? true : theme_mode == 1 ? false : !system_uses_light_theme();
+    return make_theme(dark, system_accent_color(), system_title_tint_quick());
 }
 
 void apply_window_theme(HWND hwnd, const Theme& theme)

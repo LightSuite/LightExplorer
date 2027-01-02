@@ -33,7 +33,9 @@ public:
 
     // Updates the registered folder path (revoking and re-registering via RegisterPending +
     // Register when changed). Empty or virtual paths revoke the current registration.
-    void set_folder(const std::wstring& folder_path);
+    // Returns true when the folder is now registered/revoked; false when COM/registration
+    // failed and the caller should retry later.
+    bool set_folder(const std::wstring& folder_path);
 
     // Unregisters from IShellWindows immediately (safe to call multiple times).
     void shutdown();

@@ -1,6 +1,7 @@
 #include "main_window.h"
 
 #include <algorithm>
+#include <malloc.h>
 
 #include <oleacc.h>
 #include <shellapi.h>
@@ -11,6 +12,7 @@
 #include "app_version.h"
 #include "core/diag_log.h"
 #include "core/file_change.h"
+#include "core/memory_trim.h"
 #include "core/model.h"
 #include "core/ui_scale.h"
 #include "explorer_app.h"
@@ -21,6 +23,7 @@
 #include "platform/shell_icons.h"
 #include "platform/shell_windows_host.h"
 #include "platform/win32_platform.h"
+#include "platform/work_pool.h"
 #include "theme.h"
 
 namespace {
@@ -42,8 +45,16 @@ constexpr UINT kWmShellChange = WM_APP + 2;  // SHChangeNotifyRegister notificat
 constexpr UINT kWmFolderWatch = WM_APP + 3;  // ReadDirectoryChanges-style active folder watcher
 constexpr UINT_PTR kShellRefreshTimerId = 8;
 constexpr UINT_PTR kDiagHealthTimerId = 9;  // DEV diag periodic health snapshot (opt-in)
+constexpr UINT_PTR kIdleTrimTimerId = 10;   // throttled idle heap/working-set compaction
+constexpr UINT_PTR kDeferredInitTimerId = 11;  // post-first-paint shell watch/watcher/theme warmup
+constexpr UINT_PTR kShellWindowSyncTimerId = 12;  // deferred IShellWindows registration
 constexpr UINT kShellRefreshDebounceMs = 60; // coalesce shell event bursts
 constexpr UINT kShellRefreshDuringRenameMs = 200;  // defer while inline rename owns keys
+constexpr UINT kIdleTrimTickMs = 5000;
+constexpr UINT kDeferredInitDelayMs = 200;   // after the 150 ms open fade settles
+constexpr UINT kShellWindowSyncDelayMs = 150;
+constexpr UINT kShellWindowSyncRetryMs = 3000;  // retry failed IShellWindows registration
+constexpr ULONGLONG kTitleTintRefreshStaleMs = 5000;
 
 bool system_animations_enabled()
 {
@@ -63,6 +74,15 @@ void force_foreground_window(HWND hwnd)
         ShowWindow(hwnd, SW_RESTORE);
     else
         ShowWindow(hwnd, SW_SHOW);
+    // Fast path: normal activation succeeds when the launcher already holds the foreground
+    // lock. Avoid AttachThreadInput/topmost toggles unless they are actually needed, since
+    // those visibly flicker/stutter cold opens.
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    if (GetForegroundWindow() == hwnd) {
+        SetFocus(hwnd);
+        return;
+    }
     const DWORD target_thread = GetWindowThreadProcessId(hwnd, nullptr);
     const DWORD fg = GetForegroundWindow() ? GetWindowThreadProcessId(GetForegroundWindow(), nullptr) : 0;
     const DWORD self = GetCurrentThreadId();
@@ -508,6 +528,7 @@ bool MainWindow::create()
         return hwnd_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
     });
     app_->set_show_window_callback([this]() {
+        note_user_activity();
         force_foreground_window(hwnd_);
     });
 
@@ -516,7 +537,7 @@ bool MainWindow::create()
     // Fresh launch restores the persisted session (when enabled); explicit new windows,
     // pickers and path launches stay single-tab (This PC / requested path).
     const bool fresh_window = picker_mode_ != 0 || explicit_new_window_ || !start_path_.empty();
-    app_->initialize(fresh_window);
+    app_->initialize(fresh_window, &saved);
     if (picker_mode_ != 0) {
         if (picker_request_.mode != 0)
             app_->set_picker_request(picker_request_);
@@ -542,7 +563,6 @@ bool MainWindow::create()
                         else
                             app_->reveal_items(folder, {}, deselect_others);
                         sync_folder_watch_path();
-                        sync_shell_window_path();
                         force_foreground_window(hwnd_);
                     });
                 const HWND target = sw_channel ? sw_channel->load() : nullptr;
@@ -550,11 +570,8 @@ bool MainWindow::create()
                     delete task;
             });
     }
-    if (!picker && !start_path_.empty()) {
+    if (!picker && !start_path_.empty())
         app_->navigate(start_path_, start_select_path_);
-        sync_folder_watch_path();
-    }
-    sync_shell_window_path();
     // Shell-menu helper pre-warm is lazy (first user interaction in ExplorerApp); launching an
     // idle window no longer spawns a helper process that loads every shell extension.
     if (picker) {
@@ -678,14 +695,84 @@ bool MainWindow::create()
                 SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
         }
     }
-    if (!picker) {
-        app_->lightlink_tick();
+    if (!picker)
         SetTimer(hwnd_, kLightLinkTimerId, kLightLinkIntervalMs, nullptr);
+    // Non-essential startup work (shell watch, folder watcher, IShellWindows registration,
+    // legacy-verb cleanup, LightLink publish, wallpaper tint sample) is deferred until the
+    // open fade has settled so cold shell/registry/disk calls never chop the animation.
+    last_activity_tick_ = GetTickCount64();
+    SetTimer(hwnd_, kIdleTrimTimerId, kIdleTrimTickMs, nullptr);
+    if (!SetTimer(hwnd_, kDeferredInitTimerId, kDeferredInitDelayMs, nullptr))
+        run_deferred_init();
+    return true;
+}
+
+void MainWindow::run_deferred_init()
+{
+    if (!hwnd_ || closing_ || destroyed_ || !app_)
+        return;
+    if (!dev_) {
+        // Registry-only maintenance: keep the 54 legacy-verb deletes off the UI thread.
+        platform::shared_work_pool().post([]() { platform::Win32Platform::cleanup_legacy_shell_entries(); });
     }
     register_shell_watch();
     start_folder_watcher();
     sync_folder_watch_path();
-    return true;
+    startup_deferred_done_ = true;
+    bool has_watched_folder = false;
+    {
+        std::lock_guard<std::mutex> lk(folder_watch_mu_);
+        has_watched_folder = !folder_watch_path_.empty();
+    }
+    if (has_watched_folder)
+        schedule_shell_window_sync();
+    refresh_title_tint_async();
+    if (picker_mode_ == 0)
+        app_->lightlink_tick();
+}
+
+void MainWindow::refresh_title_tint_async()
+{
+    if (!app_ || closing_ || destroyed_)
+        return;
+    const ULONGLONG now = GetTickCount64();
+    if (title_tint_refresh_pending_) {
+        title_tint_refresh_again_ = true;
+        // A lost/failed completion must not suppress all future refreshes forever.
+        if (now >= title_tint_refresh_started_tick_ &&
+            now - title_tint_refresh_started_tick_ < kTitleTintRefreshStaleMs)
+            return;
+    }
+    title_tint_refresh_pending_ = true;
+    title_tint_refresh_again_ = false;
+    title_tint_refresh_started_tick_ = now;
+    const uint64_t seq = ++title_tint_request_seq_;
+    auto channel = channel_;
+    auto done = [this, seq](TitleTint tint) {
+        const bool current = seq == title_tint_request_seq_;
+        if (current)
+            title_tint_refresh_pending_ = false;
+        // Skip a stale sample when a newer theme notification already queued a resample.
+        if (current && !title_tint_refresh_again_ && !closing_ && !destroyed_ && app_ &&
+            tint.valid && app_->set_title_tint(tint)) {
+            apply_theme();
+            invalidate_client(nullptr);
+        }
+        if (title_tint_refresh_again_) {
+            title_tint_refresh_again_ = false;
+            refresh_title_tint_async();
+        }
+    };
+    platform::shared_work_pool().post([channel, done = std::move(done)]() mutable {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        const TitleTint tint = system_title_tint(true);
+        if (SUCCEEDED(com))
+            CoUninitialize();
+        auto* task = new std::function<void()>([done = std::move(done), tint]() { done(tint); });
+        const HWND target = channel ? channel->load() : nullptr;
+        if (!target || !PostMessageW(target, kWmTask, 0, reinterpret_cast<LPARAM>(task)))
+            delete task;
+    });
 }
 
 void MainWindow::register_shell_watch()
@@ -773,24 +860,76 @@ void MainWindow::sync_shell_window_path()
 {
     if (!shell_windows_ || !app_ || app_->tab_count() == 0 || closing_ || destroyed_)
         return;
-    shell_windows_->set_folder(app_->tab().path);
+    std::wstring path = app_->tab().path;
+    if (path.empty() || core::is_this_pc(path) ||
+        (path.size() >= 2 && path[0] == L':' && path[1] == L':'))
+        path.clear();
+    // ShellWindowsHost already early-outs when the same folder is registered; do not cache
+    // success here so a failed COM/registration attempt is retried instead of sticking.
+    if (!shell_windows_->set_folder(path) && hwnd_ && !closing_ && !destroyed_)
+        SetTimer(hwnd_, kShellWindowSyncTimerId, kShellWindowSyncRetryMs, nullptr);
+}
+
+void MainWindow::schedule_shell_window_sync()
+{
+    // IShellWindows registration activates a local COM server and parses PIDLs; never run it
+    // on the startup/navigation frame or during the open fade. Coalesce via a short timer.
+    if (!hwnd_ || !shell_windows_ || closing_ || destroyed_ || !startup_deferred_done_)
+        return;
+    SetTimer(hwnd_, kShellWindowSyncTimerId, kShellWindowSyncDelayMs, nullptr);
 }
 
 void MainWindow::sync_folder_watch_path()
 {
-    sync_shell_window_path();
     if (!app_ || app_->tab_count() == 0)
         return;
     std::wstring path = app_->tab().path;
     if (path.empty() || core::is_this_pc(path) ||
         (path.size() >= 2 && path[0] == L':' && path[1] == L':'))
         path.clear();
-    std::lock_guard<std::mutex> lk(folder_watch_mu_);
-    if (folder_watch_path_ == path)
-        return;
-    folder_watch_path_ = std::move(path);
-    if (folder_watch_wake_)
-        SetEvent(folder_watch_wake_);
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(folder_watch_mu_);
+        if (folder_watch_path_ == path)
+            return;
+        folder_watch_path_ = std::move(path);
+        changed = true;
+        if (folder_watch_wake_)
+            SetEvent(folder_watch_wake_);
+    }
+    if (changed)
+        schedule_shell_window_sync();
+}
+
+void MainWindow::note_user_activity()
+{
+    last_activity_tick_ = GetTickCount64();
+}
+
+bool MainWindow::idle_trim_busy(uint64_t now) const
+{
+    if (!hwnd_ || closing_ || destroyed_ || !app_)
+        return true;
+    // Never interrupt open/close fades, menu/tab animations, coalesced async paints,
+    // pending shell refreshes or preview re-renders.
+    if (open_timer_ || close_timer_ || animation_timer_ || coalesce_timer_ ||
+        shell_refresh_timer_ || preview_timer_)
+        return true;
+    if (last_async_paint_ms_ != 0 && now >= last_async_paint_ms_ &&
+        now - last_async_paint_ms_ < 1000)
+        return true;
+    return app_->background_busy();
+}
+
+void MainWindow::trim_idle_memory()
+{
+    // Working-set/heap compaction only: icon/thumbnail/preview/search caches and all app state
+    // stay intact (pages fault back in on demand), so returning to the window is unchanged.
+    _heapmin();
+    HeapCompact(GetProcessHeap(), 0);
+    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+    last_trim_tick_ = GetTickCount64();
+    DIAG_INFO("ui", "idle_trim", L"ws_trim=1");
 }
 
 void MainWindow::start_folder_watcher()
@@ -1142,6 +1281,39 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
 LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
 {
     switch (msg) {
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_RBUTTONDBLCLK:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_MBUTTONDBLCLK:
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP:
+    case WM_XBUTTONDBLCLK:
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+    case WM_KEYUP:
+    case WM_SYSKEYUP:
+    case WM_CHAR:
+    case WM_SYSCHAR:
+    case WM_COPYDATA:
+    case WM_DROPFILES:
+        note_user_activity();
+        break;
+    case WM_ACTIVATE:
+        if (LOWORD(wparam) != WA_INACTIVE)
+            note_user_activity();
+        break;
+    default:
+        break;
+    }
+    switch (msg) {
     case WM_NCCREATE:
         return DefWindowProcW(hwnd_, msg, wparam, lparam);
     case WM_NCCALCSIZE:
@@ -1316,6 +1488,26 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             DIAG_HEALTH(core::diag::Level::Info, "periodic", L"");
             return 0;
         }
+        if (wparam == kIdleTrimTimerId) {
+            if (!hwnd_ || closing_ || destroyed_ || !app_)
+                return 0;
+            const uint64_t now = GetTickCount64();
+            const bool hidden = !IsWindowVisible(hwnd_) || IsIconic(hwnd_);
+            if (core::should_trim_idle(now, last_activity_tick_, last_trim_tick_, hidden,
+                                       idle_trim_busy(now)))
+                trim_idle_memory();
+            return 0;
+        }
+        if (wparam == kDeferredInitTimerId) {
+            KillTimer(hwnd_, kDeferredInitTimerId);
+            run_deferred_init();
+            return 0;
+        }
+        if (wparam == kShellWindowSyncTimerId) {
+            KillTimer(hwnd_, kShellWindowSyncTimerId);
+            sync_shell_window_path();
+            return 0;
+        }
         if (wparam == kShellRefreshTimerId) {
             if (shell_refresh_timer_) {
                 KillTimer(hwnd_, kShellRefreshTimerId);
@@ -1432,6 +1624,7 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
             app_->system_theme_changed();
             apply_theme();
             InvalidateRect(hwnd_, nullptr, FALSE);
+            refresh_title_tint_async();
         }
         return 0;
     case WM_MOUSEMOVE: {
@@ -1603,7 +1796,6 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
                         return;
                     app_->reveal_items(path_clean, {}, true);
                     sync_folder_watch_path();
-                    sync_shell_window_path();
                     ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
                     force_foreground_window(hwnd_);
                 });
@@ -1637,7 +1829,6 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
                         else
                             app_->reveal_items(folder, {}, true);
                         sync_folder_watch_path();
-                        sync_shell_window_path();
                         force_foreground_window(hwnd_);
                     });
                     if (!PostMessageW(hwnd_, kWmTask, 0, reinterpret_cast<LPARAM>(task)))
@@ -1765,6 +1956,9 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         }
         KillTimer(hwnd_, kLightLinkTimerId);
         KillTimer(hwnd_, kDiagHealthTimerId);
+        KillTimer(hwnd_, kIdleTrimTimerId);
+        KillTimer(hwnd_, kDeferredInitTimerId);
+        KillTimer(hwnd_, kShellWindowSyncTimerId);
         if (channel_)
             channel_->store(nullptr);
         hwnd_ = nullptr;

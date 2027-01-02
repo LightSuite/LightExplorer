@@ -61,7 +61,13 @@ private:
     void stop_folder_watcher();
     void sync_folder_watch_path();
     void sync_shell_window_path();
+    void schedule_shell_window_sync();
     void schedule_shell_refresh();
+    void note_user_activity();
+    bool idle_trim_busy(uint64_t now) const;
+    void trim_idle_memory();
+    void run_deferred_init();
+    void refresh_title_tint_async();
 
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -105,6 +111,13 @@ private:
     HANDLE folder_watch_wake_ = nullptr;
     std::atomic<bool> folder_watch_stop_{ false };
     uint64_t last_async_paint_ms_ = 0;
+    ULONGLONG last_activity_tick_ = 0;
+    ULONGLONG last_trim_tick_ = 0;
+    bool startup_deferred_done_ = false;
+    bool title_tint_refresh_pending_ = false;
+    bool title_tint_refresh_again_ = false;
+    uint64_t title_tint_request_seq_ = 0;
+    ULONGLONG title_tint_refresh_started_tick_ = 0;
     uint64_t close_fade_start_ = 0;
     bool closing_ = false;
     bool mouse_tracking_ = false;

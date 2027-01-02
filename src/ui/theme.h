@@ -198,8 +198,14 @@ COLORREF system_accent_color();
 // TranscodedWallpaper -> DwmGetColorizationColor fallback). Cached; refresh only on system
 // theme/colorization/wallpaper change notifications, never per paint.
 TitleTint system_title_tint(bool refresh = false);
+// Never blocks on the wallpaper decode: returns the last sampled tint when available,
+// otherwise the cheap DWM colorization fallback. Safe on the UI thread during startup.
+TitleTint system_title_tint_quick();
 // theme_mode: 0 = follow system, 1 = light, 2 = dark.
 Theme load_theme(int theme_mode = 0, bool refresh_system = false);
+// Non-blocking startup/navigation variant: uses system_title_tint_quick() so the first frame
+// paints immediately; callers refresh the tint asynchronously via system_title_tint(true).
+Theme load_theme_quick(int theme_mode = 0);
 void apply_window_theme(HWND hwnd, const Theme& theme);
 // Keeps the window out of DWM composition until its first frame is painted.
 bool apply_window_cloak(HWND hwnd, bool cloaked);

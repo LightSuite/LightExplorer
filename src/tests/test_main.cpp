@@ -7,6 +7,7 @@
 #include "core/caret_blink.h"
 #include "core/disk_usage.h"
 #include "core/file_change.h"
+#include "core/memory_trim.h"
 #include "core/model.h"
 #include "core/ooxml.h"
 #include "core/picker_protocol.h"
@@ -1553,6 +1554,37 @@ void test_file_change()
           "filechange.mkdir_rmdir_attrs_and_drive_root");
 }
 
+void test_memory_trim()
+{
+    const uint64_t hidden_quiet = core::kIdleTrimHiddenQuietMs;
+    const uint64_t visible_quiet = core::kIdleTrimVisibleQuietMs;
+    const uint64_t min_interval = core::kIdleTrimMinIntervalMs;
+    // Hidden/minimized: trims once 3 s of quiet elapsed, not at 2.999 s.
+    check(!core::should_trim_idle(1000 + hidden_quiet - 1, 1000, 0, true, false),
+          "trim.hidden_quiet_not_yet");
+    check(core::should_trim_idle(1000 + hidden_quiet, 1000, 0, true, false),
+          "trim.hidden_quiet_reached");
+    // Visible: requires the longer 15 s quiet threshold.
+    check(!core::should_trim_idle(1000 + visible_quiet - 1, 1000, 0, false, false),
+          "trim.visible_quiet_not_yet");
+    check(!core::should_trim_idle(1000 + hidden_quiet + 1000, 1000, 0, false, false),
+          "trim.visible_not_hidden_threshold");
+    check(core::should_trim_idle(1000 + visible_quiet, 1000, 0, false, false),
+          "trim.visible_quiet_reached");
+    // Busy (pending async work, dialogs, animations, refresh timers) always blocks.
+    check(!core::should_trim_idle(100000, 1000, 0, true, true), "trim.busy_blocks_hidden");
+    check(!core::should_trim_idle(100000, 1000, 0, false, true), "trim.busy_blocks_visible");
+    // Throttle: consecutive trims are at least 30 s apart even when idle continues.
+    const uint64_t last_trim = 100000;
+    check(!core::should_trim_idle(last_trim + min_interval - 1, 1000, last_trim, false, false),
+          "trim.throttle_not_yet");
+    check(core::should_trim_idle(last_trim + min_interval, 1000, last_trim, false, false),
+          "trim.throttle_interval_elapsed");
+    // Clock going backwards (wrap / adjustment) must never be treated as idle.
+    check(!core::should_trim_idle(500, 1000, 0, true, false), "trim.activity_in_future_rejected");
+    check(!core::should_trim_idle(200000, 1000, 250000, false, false), "trim.last_trim_in_future_rejected");
+}
+
 void test_preview_formats()
 {
     auto rd32le = [](const uint8_t* p) {
@@ -2008,6 +2040,7 @@ int wmain()
     test_update_helpers();
     test_shell_menu_protocol();
     test_file_change();
+    test_memory_trim();
     test_preview_formats();
     test_zip_ooxml();
     if (g_fails > 0) {

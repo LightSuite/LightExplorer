@@ -973,6 +973,8 @@ const wchar_t* kDefaultManagerVerb = L"LightExplorer.Open";
 // handlers; remove them from every folder/desktop/This PC shell scope.
 void remove_legacy_explorer_verbs()
 {
+    static std::once_flag once;
+    std::call_once(once, []() {
     static const wchar_t* const kRoots[] = {
         L"Software\\Classes\\Directory\\shell",
         L"Software\\Classes\\Directory\\Background\\shell",
@@ -997,9 +999,15 @@ void remove_legacy_explorer_verbs()
             RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
         }
     }
+    });
 }
 
 }  // namespace
+
+void Win32Platform::cleanup_legacy_shell_entries()
+{
+    remove_legacy_explorer_verbs();
+}
 
 struct Win32Platform::EnumCache {
     struct Entry {
@@ -3819,8 +3827,6 @@ core::Settings Win32Platform::read_settings_disk() const
 
 core::Settings Win32Platform::load_settings()
 {
-    if (!dev_)
-        remove_legacy_explorer_verbs();
     core::Settings s = read_settings_disk();
     settings_baseline_ = s;
     settings_baseline_valid_ = true;

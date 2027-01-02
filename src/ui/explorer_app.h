@@ -523,12 +523,18 @@ public:
     ExplorerApp(core::Platform& platform, core::IconProvider* icons = nullptr);
     ~ExplorerApp();
 
-    void initialize(bool fresh_window = false);
+    // `preloaded` lets the host reuse its already-loaded settings instead of reading disk twice.
+    void initialize(bool fresh_window = false, const core::Settings* preloaded = nullptr);
     void set_dpi(int dpi);
     void set_size(int width, int height);
     int dpi() const { return dpi_; }
     const Layout& layout() const { return layout_; }
     const Theme& theme() const { return theme_; }
+    // Applies a freshly sampled wallpaper tint; returns true when the palette changed.
+    bool set_title_tint(const TitleTint& tint);
+    // True while any async/background work or transient overlay should defer idle RAM trim.
+    bool background_busy() const;
+    bool terminal_output_recent() const;
     const Fonts& fonts() const { return fonts_; }
     // Single source for item/header checkbox paint + hit rect (row_view: Details/List/header
     // inset left + vertically centered; grid/tile inset top-left); 14x14 logical.
@@ -1293,6 +1299,7 @@ private:
     int terminal_cols_ = 0;
     int terminal_rows_ = 0;
     uint64_t terminal_caret_epoch_ = 0;
+    uint64_t terminal_last_output_ms_ = 0;
     bool pane_resize_active_ = false;
     bool pane_resize_preview_ = false;
     int pane_resize_start_x_ = 0;

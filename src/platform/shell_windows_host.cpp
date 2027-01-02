@@ -758,10 +758,10 @@ void ShellWindowsHost::initialize(HWND hwnd, SelectCallback on_select)
     impl_->on_select = std::move(on_select);
 }
 
-void ShellWindowsHost::set_folder(const std::wstring& folder_path)
+bool ShellWindowsHost::set_folder(const std::wstring& folder_path)
 {
     if (!impl_ || !impl_->hwnd)
-        return;
+        return false;
     const std::wstring normalized =
         (folder_path.empty() || core::is_this_pc(folder_path)) ? std::wstring()
                                                                : core::normalize_path_lexical(folder_path);
@@ -770,7 +770,7 @@ void ShellWindowsHost::set_folder(const std::wstring& folder_path)
         // folder instead of mutating the alias list concurrently.
         impl_->pending_folder = normalized;
         impl_->has_pending = true;
-        return;
+        return true;
     }
     impl_->in_set_folder = true;
     struct Guard {
@@ -778,21 +778,25 @@ void ShellWindowsHost::set_folder(const std::wstring& folder_path)
         ~Guard() { impl->in_set_folder = false; }
     } guard{ impl_ };
     std::wstring current = normalized;
+    bool ok = false;
     for (;;) {
     if (current.empty()) {
         impl_->revoke();
+        ok = true;
     } else if (!impl_->aliases.empty() && core::iequals(impl_->folder, current)) {
         // Already registered for this folder.
+        ok = true;
     } else {
     impl_->revoke();
     impl_->ensure_sw();
     if (!impl_->sw) {
+        ok = false;
         if (impl_->has_pending) {
             current = impl_->pending_folder;
             impl_->has_pending = false;
             continue;
         }
-        return;
+        return false;
     }
 
     // Windows, Chromium and other shells can address the same folder with different PIDL
@@ -880,6 +884,9 @@ void ShellWindowsHost::set_folder(const std::wstring& folder_path)
             impl_->sw->Revoke(pulse);
         core::diag_log(L"ShellWindowsHost::set_folder \"%ls\" aliases=%zu", current.c_str(),
                        impl_->aliases.size());
+        ok = true;
+    } else {
+        ok = false;
     }
     }  // !current.empty() apply
     if (!impl_->has_pending)
@@ -887,6 +894,7 @@ void ShellWindowsHost::set_folder(const std::wstring& folder_path)
     current = impl_->pending_folder;
     impl_->has_pending = false;
     }  // loop
+    return ok;
 }
 
 void ShellWindowsHost::shutdown()

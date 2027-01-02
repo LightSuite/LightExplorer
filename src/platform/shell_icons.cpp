@@ -237,6 +237,8 @@ public:
         return true;
     }
 
+    bool has_pending_icons() const override { return state_ && !state_->pending.empty(); }
+
 private:
     std::shared_ptr<ProviderState> state_;
 };

@@ -88,9 +88,61 @@ bool ExplorerApp::selection_inactive() const
     return !menus_.empty() || path_edit_active_ || search_focus_;
 }
 
-void ExplorerApp::initialize(bool fresh_window)
+bool ExplorerApp::set_title_tint(const TitleTint& tint)
 {
-    core::Settings s = platform_.load_settings();
+    Theme next = make_theme(theme_.dark, system_accent_color(), tint);
+    if (next.title_left == theme_.title_left && next.title_mid == theme_.title_mid &&
+        next.title_right == theme_.title_right && next.title_edge == theme_.title_edge)
+        return false;
+    theme_ = next;
+    invalidate();
+    return true;
+}
+
+bool ExplorerApp::terminal_output_recent() const
+{
+    if (terminal_last_output_ms_ == 0)
+        return false;
+    const uint64_t now = GetTickCount64();
+    return now >= terminal_last_output_ms_ && now - terminal_last_output_ms_ < 3000;
+}
+
+bool ExplorerApp::background_busy() const
+{
+    // Transient UI/animation/dialog/modal-menu state: never compact under an active interaction.
+    if (!menus_.empty() || shell_menu_active_ || menu_animating())
+        return true;
+    if (settings_active_ || folder_options_active_ || columns_dialog_active_ ||
+        picker_help_active_ || picker_overwrite_active_)
+        return true;
+    if (usage_scanning_)
+        return true;
+    if (update_state_ == UpdateUiState::Checking || update_state_ == UpdateUiState::Downloading ||
+        update_state_ == UpdateUiState::Installing)
+        return true;
+    if (mouse_captured())
+        return true;
+    // Pending async worker work (preview/folder-size/thumbnail/shell icons/enum/search).
+    if (preview_pending_count() != 0 || preview_refresh_pending() || preview_settle_pending())
+        return true;
+    if (folder_size_pending() != 0 || thumb_pending_count() != 0)
+        return true;
+    if (icons_ && icons_->has_pending_icons())
+        return true;
+    if (terminal_output_recent())
+        return true;
+    for (const TabState& t : tabs_) {
+        // search_active is a mode flag that stays set after results finish; only loading is
+        // pending async work (a completed search must not suppress idle trimming forever).
+        if (t.loading || t.search_loading)
+            return true;
+    }
+    return false;
+}
+
+void ExplorerApp::initialize(bool fresh_window, const core::Settings* preloaded)
+{
+    core::Settings s = preloaded ? *preloaded : platform_.load_settings();
     core::settings_clamp(s);
     window_x_ = s.window_x;
     window_y_ = s.window_y;
@@ -98,7 +150,10 @@ void ExplorerApp::initialize(bool fresh_window)
     window_h_ = s.window_h;
     window_maximized_ = s.maximized;
     theme_mode_ = s.theme_mode;
-    theme_ = load_theme(theme_mode_);
+    // Quick palette: never decodes the wallpaper synchronously before the first frame. The
+    // host refreshes the wallpaper tint asynchronously after the window is shown.
+    theme_ = load_theme_quick(theme_mode_);
+    terminal_last_output_ms_ = 0;
     nav_font_size_ = std::clamp(s.nav_font_size, 12, 14);
     main_font_size_ = std::clamp(s.main_font_size, 12, 15);
     menu_font_size_ = std::clamp(s.menu_font_size, 13, 15);
@@ -260,7 +315,9 @@ void ExplorerApp::set_size(int width, int height)
 
 void ExplorerApp::system_theme_changed()
 {
-    theme_ = load_theme(theme_mode_, true);
+    // Re-derive immediately with the cached/fallback tint; the host re-samples the wallpaper
+    // off-thread afterwards so a theme change never blocks the UI thread on WIC/disk.
+    theme_ = load_theme_quick(theme_mode_);
     invalidate();
 }
 

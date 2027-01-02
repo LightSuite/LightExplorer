@@ -30,6 +30,9 @@ public:
     // Secondary window spawned while another instance owns the session: save shared
     // preferences but preserve the primary window's placement/tabs from disk.
     void set_secondary_instance(bool secondary) { secondary_instance_ = secondary; }
+    // One-shot post-first-paint cleanup of legacy Explorer verb keys (HKCU only; callers skip
+    // DEV). Static/instance-free so it can run on the background work pool after the window shows.
+    static void cleanup_legacy_shell_entries();
 
     bool is_dev() const override { return dev_; }
     core::AppIdentity identity() const override { return id_; }
