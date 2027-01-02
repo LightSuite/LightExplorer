@@ -202,6 +202,7 @@ void ExplorerApp::relayout()
     layout_.dpi = dpi_;
     layout_.width = client_w_;
     layout_.height = client_h_;
+    shell_prefetch_dirty_ = true;  // selection/folder/layout changed: re-evaluate shell prewarm
     detail_hot_.clear();  // painted content boxes are recomputed on the next paint/query
     if (tabs_.empty())
         return;
@@ -822,7 +823,19 @@ void ExplorerApp::relayout_content_frame()
         };
         std::vector<VisibleCol> vis;
         int total_w = 0;
-        if (core::is_recycle_bin_path(t.path)) {
+        if (core::is_this_pc(t.path)) {
+            // This PC drive table: Name / Type / Total size / Free space using persisted
+            // column widths (same resize/sort/header model as normal Details).
+            static const core::ColumnId kThisPcCols[] = {
+                core::ColumnId::Name, core::ColumnId::Type, core::ColumnId::Size,
+                core::ColumnId::FolderSize,
+            };
+            for (core::ColumnId id : kThisPcCols) {
+                const int w = S(detail_column_display_width(id));
+                vis.push_back({ id, w });
+                total_w += w;
+            }
+        } else if (core::is_recycle_bin_path(t.path)) {
             // Recycle Bin default Details columns (Explorer order; widths come from the same
             // persisted ColumnPref entries so divider resize/double-click fit still work).
             static const core::ColumnId kRecycleCols[] = {
@@ -872,7 +885,7 @@ void ExplorerApp::relayout_content_frame()
             col.id = v.id;
             col.field = core::column_sort_field(v.id);
             col.sortable = core::column_is_sortable(v.id);
-            col.label = core::column_label(v.id);
+            col.label = column_header_label(v.id);
             col.right_align = v.id == core::ColumnId::Size || v.id == core::ColumnId::FolderSize;
             col.rect = { x, vp_t, x + v.w, vp_t + S(kDetailsHeaderH) };
             col.body_rect = { x, vp_t + S(kDetailsHeaderH), x + v.w, body_bottom };
@@ -1134,6 +1147,7 @@ RECT ExplorerApp::item_checkbox_rect(const RECT& item, bool row_view) const
 void ExplorerApp::layout_visuals()
 {
     visuals_.clear();
+    visual_index_.clear();
     content_height_ = 0;
     scroll_max_ = 0;
     if (tabs_.empty())
@@ -1153,10 +1167,7 @@ void ExplorerApp::layout_visuals()
     if (details)
         y = S(kDetailsHeaderH);
     else if (this_pc && t.search.empty())
-        y = S(kThisPcHeaderH);
-    // A little breathing room between the sticky header/bar and the This PC drive cards.
-    if (this_pc && t.search.empty())
-        y += S(10);
+        y = S(kThisPcHeaderH) + S(10);  // "Devices and drives" band above grid/list rows
 
     const GridSpec spec = grid_spec(t.view);
     int grid_cols = 1;
@@ -1165,6 +1176,7 @@ void ExplorerApp::layout_visuals()
         grid_cols = std::max(1, vp_w / S(spec.cell_w));
         grid_cw = vp_w / grid_cols;
     }
+    const bool this_pc_cards = this_pc && t.view != core::ViewMode::Details;
     const int card_gap = S(kCardGap);
     const int card_cols = std::max(1, (vp_w + card_gap) / (S(kCardW) + card_gap));
     const int card_w = (card_cols == 1) ? std::min(vp_w, S(kCardW)) : S(kCardW);
@@ -1207,7 +1219,7 @@ void ExplorerApp::layout_visuals()
             prev_group = gi;
         }
         RECT r{};
-        if (this_pc) {
+        if (this_pc_cards) {
             const int c = col % card_cols;
             const int x = c * (card_w + card_gap);
             r = { x, y, x + card_w, y + card_h };
@@ -1256,6 +1268,9 @@ void ExplorerApp::layout_visuals()
         v.header = false;
         v.item = static_cast<int>(k);
         v.rect = r;
+        if ((size_t)v.item >= visual_index_.size())
+            visual_index_.resize(static_cast<size_t>(v.item) + 1, -1);
+        visual_index_[static_cast<size_t>(v.item)] = static_cast<int>(visuals_.size());
         visuals_.push_back(v);
     }
     flush_row();

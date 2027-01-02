@@ -40,7 +40,6 @@ RECT ExplorerApp::rename_edit_rect() const
     const RECT vp = layout_.content_viewport;
     RECT abs{ static_cast<int>(vp.left + v->rect.left), static_cast<int>(vp.top + v->rect.top) - t.scroll_y,
               static_cast<int>(vp.left + v->rect.right), static_cast<int>(vp.top + v->rect.bottom) - t.scroll_y };
-    const bool this_pc = core::is_this_pc(t.path);
     if (t.view == core::ViewMode::Content) {
         const int shift = item_check_boxes_ ? S(kItemCheckboxShift) : 0;
         const int l = abs.left + S(kContentSeparatorInset) + S(kContentIcon) + S(12) + shift;
@@ -48,6 +47,7 @@ RECT ExplorerApp::rename_edit_rect() const
         const int top = abs.top + S(6);
         return RECT{ l, top, r, top + S(26) };
     }
+    const bool this_pc = core::is_this_pc(t.path);
     if (this_pc || t.view == core::ViewMode::Details || t.view == core::ViewMode::List) {
         const int l = abs.left + S(30);
         const int r = std::min(static_cast<int>(abs.right) - S(6), l + S(340));
@@ -969,12 +969,15 @@ void ExplorerApp::mouse_move(int x, int y, bool ctrl, bool shift, bool from_whee
         } else {
             pending_submenu_kind_ = MenuKind::None;
         }
-        h = hit_test(x, y);
     }
     if (!tabs_.empty()) {
         TabState& t = tab();
+        const bool hover_hit_changed =
+            h.kind != hover_.kind || h.index != hover_.index || h.level != hover_.level;
         t.hover_item = (h.kind == Hit::Kind::Item) ? h.index : -1;
-        if (!from_wheel)
+        // Only re-evaluate shell prefetch on a hover-target change (or when no key is cached),
+        // so real per-pixel mouse-move storms do zero string/key work on the same row.
+        if (!from_wheel && (hover_hit_changed || last_hover_prefetch_key_.empty()))
             schedule_hover_context_prefetch(h);
         if (from_wheel) {
             // Synthetic cursor sync from WM_MOUSEWHEEL only updates position/hover; it never
@@ -2160,7 +2163,7 @@ void ExplorerApp::mouse_wheel(int delta, bool horizontal, bool ctrl)
     UINT scroll_lines = 3;
     SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &scroll_lines, 0);
     int row_unit = S(kRowH);
-    if (core::is_this_pc(t.path))
+    if (core::is_this_pc(t.path) && t.view != core::ViewMode::Details)
         row_unit = S(kCardH) + S(kCardGap);
     else if (is_grid_view(t.view))
         row_unit = S(grid_spec(t.view).cell_h);
@@ -2910,7 +2913,8 @@ bool ExplorerApp::key_down(int vk, bool ctrl, bool shift, bool alt)
         const RECT vp = layout_.content_viewport;
         const int vp_h = std::max(1, static_cast<int>(vp.bottom - vp.top));
         int row_h = compact_view_ ? 24 : kRowH;
-        if (core::is_this_pc(t.path)) row_h = kCardH + kCardGap;
+        if (core::is_this_pc(t.path) && t.view != core::ViewMode::Details)
+            row_h = kCardH + kCardGap;
         else if (is_grid_view(t.view)) row_h = grid_spec(t.view).cell_h;
         else if (t.view == core::ViewMode::Tiles) row_h = kTileH + kTileGap;
         else if (t.view == core::ViewMode::List) row_h = kListRowH;

@@ -960,8 +960,11 @@ uint64_t selected_bytes(const std::vector<FileEntry>& entries,
         if (!selected[i])
             continue;
         const int index = ordered[i].index;
-        if (index >= 0 && static_cast<size_t>(index) < entries.size())
-            total += entries[static_cast<size_t>(index)].size;
+        if (index >= 0 && static_cast<size_t>(index) < entries.size()) {
+            const FileEntry& e = entries[static_cast<size_t>(index)];
+            if (!e.is_drive)  // drive.size is capacity, not an item payload size
+                total += e.size;
+        }
     }
     return total;
 }

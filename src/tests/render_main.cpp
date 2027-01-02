@@ -420,6 +420,8 @@ bool is_known_screen(const std::wstring& screen)
         L"tabs_overflow", L"large_generic", L"edit_menu", L"folder_size", L"pin_drag",
         L"folder_size_menu", L"content_mixed", L"thispc_usage", L"thispc_usage_hover",
         L"thispc_usage_largest", L"recyclebin", L"terminal", L"terminal_menu",
+        L"thispc_xl", L"thispc_large", L"thispc_medium", L"thispc_small", L"thispc_list",
+        L"thispc_details", L"thispc_tiles", L"thispc_content",
     };
     for (const wchar_t* name : kAll)
         if (screen == name)
@@ -434,6 +436,23 @@ bool setup_screen(AppFixture& f, const std::wstring& screen)
     const std::wstring home = L"C:\\Users\\Alex";
     if (screen == L"thispc")
         return true;
+    {
+        static const struct {
+            const wchar_t* name;
+            int key;
+        } kThisPcViews[] = {
+            { L"thispc_xl", 0 },      { L"thispc_large", 1 }, { L"thispc_medium", 2 },
+            { L"thispc_small", 3 },   { L"thispc_list", 4 },  { L"thispc_details", 5 },
+            { L"thispc_tiles", 6 },   { L"thispc_content", 7 },
+        };
+        for (const auto& entry : kThisPcViews) {
+            if (screen == entry.name) {
+                app.key_down(static_cast<int>('1') + entry.key, true, true, false);
+                return core::is_this_pc(app.tab().path) &&
+                       app.tab().view == static_cast<core::ViewMode>(entry.key);
+            }
+        }
+    }
     if (screen == L"thispc_usage") {
         click_rect(app, app.layout().usage_toggle);
         fake.complete_disk_usage_scan();
@@ -1257,6 +1276,169 @@ void flow_nav(FlowReport& r)
                                 app.layout().crumbs[0].label == L"Windows (C:)" &&
                                 app.layout().address_icon.right > app.layout().address_icon.left);
     r.check("drive_search_placeholder", app.folder_title() == L"Windows (C:)");
+
+    // This PC across all view modes: every view uses its matching layout (drives are normal
+    // items in grid/list/tiles/content/details rows, never forced cards); hovering and a real
+    // two-click double-click on every drive (including F:) opens it. Details then exposes the
+    // drive table (Name/Type/Total size/Free space) with usable sort/resize/persistence, and a
+    // long drive list scrolls so drives below the fold can still be hovered and opened.
+    {
+        AppFixture vf;
+        boot(vf);
+        ExplorerApp& va = *vf.app;
+        const wchar_t* drive_roots[] = { L"C:\\", L"D:\\", L"E:\\", L"F:\\" };
+        bool all_views_ok = true;
+        for (int vi = 0; vi < 8 && all_views_ok; ++vi) {
+            va.key_down(static_cast<int>('1') + vi, true, true, false);
+            render_pixels(va, 1200, 760, 96);
+            all_views_ok = va.tab().view == static_cast<core::ViewMode>(vi) &&
+                           core::is_this_pc(va.tab().path) && va.tab().entries.size() == 4 &&
+                           va.visuals().size() == 4;
+            for (int di = 0; di < 4 && all_views_ok; ++di) {
+                int x = 0, y = 0;
+                all_views_ok = item_center(va, di, x, y);
+                if (!all_views_ok)
+                    break;
+                va.mouse_move(x, y);
+                all_views_ok = va.tab().hover_item == di;
+                va.mouse_down(x, y, false, false, false, false);
+                va.mouse_up(x, y);
+                if (va.tab().path != core::kThisPcPath)
+                    all_views_ok = false;
+                va.mouse_move(x, y);
+                va.mouse_down(x, y, false, false, false, true);
+                va.mouse_up(x, y);
+                if (va.tab().path != drive_roots[di])
+                    all_views_ok = false;
+                va.navigate(core::kThisPcPath);
+                render_pixels(va, 1200, 760, 96);
+                if (va.tab().entries.size() != 4 || va.visuals().size() != 4)
+                    all_views_ok = false;
+            }
+        }
+        r.check("thispc_all_views_hover_double_click_drives", all_views_ok);
+
+        va.key_down('6', true, true, false);  // Details
+        render_pixels(va, 1200, 760, 96);
+        const auto& cols = va.layout().detail_cols;
+        const bool cols_ok = cols.size() == 4 && cols[0].id == core::ColumnId::Name &&
+                             cols[0].label == L"Name" && cols[1].id == core::ColumnId::Type &&
+                             cols[1].label == L"Type" && cols[2].id == core::ColumnId::Size &&
+                             cols[2].label == L"Total size" &&
+                             cols[3].id == core::ColumnId::FolderSize &&
+                             cols[3].label == L"Free space";
+        const RECT vp_d = va.layout().content_viewport;
+        bool rows_ok = va.visuals().size() == 4;
+        for (const Visual& v : va.visuals()) {
+            rows_ok = rows_ok && !v.header && v.rect.left == 0 &&
+                      v.rect.right == vp_d.right - vp_d.left &&
+                      v.rect.bottom - v.rect.top == MulDiv(ui::metrics::kRowH, va.dpi(), 96);
+        }
+        // Drive values: total capacity / free space / type.
+        const core::FileEntry* c_drive = nullptr;
+        const core::FileEntry* f_drive = nullptr;
+        for (const auto& e : va.tab().entries) {
+            if (core::iequals(e.path, L"C:\\"))
+                c_drive = &e;
+            if (core::iequals(e.path, L"F:\\"))
+                f_drive = &e;
+        }
+        const bool drive_values =
+            c_drive && f_drive && c_drive->is_drive && c_drive->size == 512ull * 1024 * 1024 * 1024 &&
+            c_drive->drive_free == 120ull * 1024 * 1024 * 1024 &&
+            va.folder_size_display(*c_drive) == core::format_size(120ull * 1024 * 1024 * 1024) &&
+            f_drive->size == 2000ull * 1024 * 1024 * 1024 && f_drive->drive_free == 800ull * 1024 * 1024 * 1024 &&
+            f_drive->type_name == L"Local Disk";
+        // Sort by Free space asc/desc and Total size; header click uses the shared column model.
+        auto first_path = [&]() -> std::wstring {
+            if (va.tab().arrangement.items.empty())
+                return {};
+            const int idx = va.tab().arrangement.items[0].index;
+            return idx >= 0 && static_cast<size_t>(idx) < va.tab().entries.size()
+                       ? va.tab().entries[static_cast<size_t>(idx)].path
+                       : std::wstring();
+        };
+        bool sort_ok = cols.size() == 4;
+        if (sort_ok) {
+            click(va, cx(cols[3].rect), cy(cols[3].rect));
+            sort_ok = va.tab().sort == core::SortField::FolderSize && first_path() == L"C:\\";
+            click(va, cx(cols[3].rect), cy(cols[3].rect));
+            sort_ok = sort_ok && first_path() == L"F:\\";
+            click(va, cx(cols[2].rect), cy(cols[2].rect));
+            // New header keeps the current direction (descending): largest total first (F 2 TB).
+            sort_ok = sort_ok && va.tab().sort == core::SortField::Size && first_path() == L"F:\\";
+            click(va, cx(cols[2].rect), cy(cols[2].rect));
+            sort_ok = sort_ok && first_path() == L"E:\\";  // ascending: E 500 GB is smallest
+            click(va, cx(cols[0].rect), cy(cols[0].rect));  // restore Name sort
+            click(va, cx(cols[0].rect), cy(cols[0].rect));  // ascending
+        }
+        // Resize Free space column: layout width follows and persists through settings.
+        bool resize_ok = false;
+        int free_w_before = 0;
+        if (cols.size() == 4) {
+            free_w_before = va.column_width(core::ColumnId::FolderSize);
+            const int edge = static_cast<int>(cols[3].rect.right);
+            const int ey = static_cast<int>((cols[3].rect.top + cols[3].rect.bottom) / 2);
+            va.mouse_move(edge, ey);
+            va.mouse_down(edge, ey, false, false, false, false);
+            va.mouse_move(edge + MulDiv(24, va.dpi(), 96), ey);
+            va.mouse_up(edge + MulDiv(24, va.dpi(), 96), ey);
+            render_pixels(va, 1200, 760, 96);
+            const auto& resized = va.layout().detail_cols;
+            resize_ok = resized.size() == 4 &&
+                        resized[3].rect.right - resized[3].rect.left ==
+                            MulDiv(va.column_width(core::ColumnId::FolderSize), va.dpi(), 96) &&
+                        va.column_width(core::ColumnId::FolderSize) == free_w_before + 24;
+        }
+        // Hover F: (last row) in Details: item_at must resolve the bottom row and highlight it.
+        int fx = 0, fy = 0;
+        const bool hover_f = item_center(va, 3, fx, fy) && (va.mouse_move(fx, fy), va.tab().hover_item == 3);
+        r.check("thispc_details_columns_rows_sort_resize_hover",
+                cols_ok && rows_ok && drive_values && sort_ok && resize_ok && hover_f);
+
+        // Extra drives below the fold: scroll, hover and open the last drive.
+        AppFixture sf;
+        boot(sf);
+        ExplorerApp& sa = *sf.app;
+        for (wchar_t letter = L'G'; letter <= L'Z'; ++letter) {
+            core::DriveInfo d;
+            d.letter = letter;
+            d.root = std::wstring(1, letter) + L":\\";
+            d.label = L"Extra";
+            d.type_name = L"Local Disk";
+            d.display_name = core::format_drive_name(d.label, d.type_name, letter);
+            d.total = (100ull + (letter - L'G') * 10) * 1024 * 1024 * 1024;
+            d.free = (50ull + (letter - L'G') * 5) * 1024 * 1024 * 1024;
+            d.drive_type = 3;
+            sf.fake.put_dir(d.root, 134116992000000000ull);
+            sf.fake.drives_.push_back(std::move(d));
+        }
+        sa.navigate(core::kThisPcPath);
+        sa.key_down('6', true, true, false);  // Details
+        sa.set_size(900, 420);
+        render_pixels(sa, 900, 420, 96);
+        const int last_drive = static_cast<int>(sa.tab().entries.size()) - 1;
+        bool scrolled_ok = sa.scroll_max() > 0 && last_drive == 23;
+        sa.key_down(VK_END, false, false, false);  // selects last + ensures visible
+        int lx = 0, ly = 0;
+        scrolled_ok = scrolled_ok && sa.tab().scroll_y > 0 && sa.tab().anchor == last_drive &&
+                      item_center(sa, last_drive, lx, ly);
+        const RECT svp = sa.layout().content_viewport;
+        scrolled_ok = scrolled_ok && ly >= svp.top && ly < svp.bottom;
+        if (scrolled_ok) {
+            sa.mouse_move(lx, ly);
+            scrolled_ok = sa.tab().hover_item == last_drive;
+            sa.mouse_down(lx, ly, false, false, false, false);
+            sa.mouse_up(lx, ly);
+            sa.mouse_move(lx, ly);
+            sa.mouse_down(lx, ly, false, false, false, true);
+            sa.mouse_up(lx, ly);
+            scrolled_ok = scrolled_ok && sa.tab().path == L"Z:\\";
+        }
+        r.check("thispc_details_scroll_last_drive_hover_open", scrolled_ok);
+        sa.shutdown();
+        va.shutdown();
+    }
 
     // Double-click Users folder.
     click_item_by_name(app, L"Users", false, false, false, true);
@@ -2851,6 +3033,49 @@ void flow_selection(FlowReport& r)
         drag_standard_in_view();
         r.check("all_views_item_drag_arms_not_marquee", all_views_ok);
         d.shutdown();
+    }
+    // Pure hover moves: dirty-rect repaint of the old/new item bounds only, no full-window
+    // invalidation, no arrangement/layout rebuild, and same-row micro-moves stay quiet.
+    {
+        AppFixture hf;
+        boot(hf);
+        ExplorerApp& ha = *hf.app;
+        ha.navigate(L"C:\\");
+        render_pixels(ha, 1200, 760, 96);
+        int full_invalidations = 0;
+        std::vector<RECT> dirty;
+        ha.set_invalidate_callback([&]() { ++full_invalidations; });
+        ha.set_invalidate_rect_callback([&](const RECT& r) { dirty.push_back(r); });
+        int ax = 0, ay = 0, bx = 0, by = 0;
+        const bool centers = item_center(ha, 0, ax, ay) && item_center(ha, 1, bx, by);
+        const auto* entries_data = ha.tab().entries.data();
+        const auto* items_data = ha.tab().arrangement.items.data();
+        const size_t visual_count = ha.visuals().size();
+        ha.mouse_move(ax, ay);
+        const size_t after_enter = dirty.size();
+        const bool hovered_a = ha.tab().hover_item == 0;
+        ha.mouse_move(ax + 1, ay);
+        const bool same_row_quiet = dirty.size() == after_enter;
+        dirty.clear();
+        full_invalidations = 0;
+        ha.mouse_move(bx, by);
+        const RECT vp = ha.layout().content_viewport;
+        bool rows_only = dirty.size() == 2;
+        for (const RECT& rr : dirty) {
+            if (rr.right <= rr.left || rr.bottom <= rr.top || rr.left < vp.left ||
+                rr.top < vp.top || rr.right > vp.right || rr.bottom > vp.bottom)
+                rows_only = false;
+        }
+        const bool stable = entries_data == ha.tab().entries.data() &&
+                            items_data == ha.tab().arrangement.items.data() &&
+                            visual_count == ha.visuals().size() && !ha.tab().loading &&
+                            ha.tab().hover_item == 1;
+        r.check("hover_repaints_only_changed_rows", centers && hovered_a && same_row_quiet &&
+                                                       full_invalidations == 0 && rows_only &&
+                                                       stable);
+        ha.set_invalidate_callback({});
+        ha.set_invalidate_rect_callback({});
+        ha.shutdown();
     }
     app.shutdown();
 }
@@ -5197,14 +5422,19 @@ void flow_context(FlowReport& r)
             has_pt && hfake.shell_prefetch_requests >= 1 &&
             hfake.last_shell_prefetch_paths.size() == 1 &&
             hfake.last_shell_prefetch_paths[0] == docs_dir + L"\\Welcome.txt" &&
-            hfake.last_shell_prefetch_folder == docs_dir;
+            hfake.last_shell_prefetch_folder == docs_dir &&
+            hfake.last_shell_prefetch_delay_ms >= 500;  // stationary hover only, never per move
+        const int req_after_hover = hfake.shell_prefetch_requests;
+        ha.mouse_move(hx + 1, hy);
+        const bool same_hover_quiet = hfake.shell_prefetch_requests == req_after_hover;
         const int hhits = hfake.shell_prefetch_hits;
         click_item_by_name(ha, L"Welcome.txt", false, false, true);
         const bool hover_hit = hfake.shell_prefetch_hits == hhits + 1 &&
                                ha.menus().size() == 1 &&
                                menu_item_by_label(ha.menus()[0], L"Hovered verb") != nullptr;
         ha.key_down(VK_ESCAPE, false, false, false);
-        r.check("shell_context_hover_prefetch_hits_cache", hover_scheduled && hover_hit);
+        r.check("shell_context_hover_prefetch_hits_cache",
+                hover_scheduled && same_hover_quiet && hover_hit);
         ha.shutdown();
     }
 }

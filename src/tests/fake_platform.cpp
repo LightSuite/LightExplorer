@@ -1595,11 +1595,11 @@ void FakePlatform::prefetch_shell_context_menu(const std::vector<std::wstring>& 
                                                const std::wstring& folder_path, int delay_ms,
                                                bool include_icons)
 {
-    (void)delay_ms;
     (void)include_icons;
     if (dev_flag)
         return;
     ++shell_prefetch_requests;
+    last_shell_prefetch_delay_ms = delay_ms;
     last_shell_prefetch_paths = paths;
     last_shell_prefetch_folder = folder_path;
     if (enable_shell_prefetch_cache && shell_context_menu_enabled &&

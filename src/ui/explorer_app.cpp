@@ -575,6 +575,12 @@ void ExplorerApp::content_metadata(const core::FileEntry& entry, std::wstring& l
 {
     left.clear();
     right.clear();
+    if (entry.is_drive) {
+        left = std::wstring(L"Free space: ") + core::format_size(entry.drive_free) + L" of " +
+               core::format_size(entry.size);
+        right = entry.type_name;
+        return;
+    }
     if (entry.is_dir) {
         const std::wstring when = entry.mtime ? core::format_filetime(entry.mtime) : std::wstring();
         left = std::wstring(L"Date modified: ") + (when.empty() ? L"\u2014" : when);
@@ -738,6 +744,18 @@ void ExplorerApp::refresh_hover_after_scroll()
         invalidate();
 }
 
+bool ExplorerApp::wants_hand_cursor_for(Hit::Kind hit_kind) const
+{
+    if (!single_click_ || tabs_.empty() || picker_mode_ != 0)
+        return false;
+    if (menus_.size() || settings_active_ || columns_dialog_active_ || folder_options_active_ ||
+        rename_active_ || path_edit_active_ || search_focus_)
+        return false;
+    if (mouse_.x < 0 || mouse_.y < 0)
+        return false;
+    return hit_kind == Hit::Kind::Item;
+}
+
 bool ExplorerApp::wants_hand_cursor() const
 {
     if (!single_click_ || tabs_.empty() || picker_mode_ != 0)
@@ -747,18 +765,18 @@ bool ExplorerApp::wants_hand_cursor() const
         return false;
     if (mouse_.x < 0 || mouse_.y < 0)
         return false;
-    return hit_test(mouse_.x, mouse_.y).kind == Hit::Kind::Item;
+    return wants_hand_cursor_for(hit_test(mouse_.x, mouse_.y).kind);
 }
 
-bool ExplorerApp::wants_ibeam_cursor() const
+bool ExplorerApp::wants_ibeam_cursor_for(POINT pt, Hit::Kind hit_kind) const
 {
     if (tabs_.empty() || menus_.size() || settings_active_ || columns_dialog_active_ ||
-        folder_options_active_ || mouse_.x < 0 || mouse_.y < 0)
+        folder_options_active_ || pt.x < 0 || pt.y < 0)
         return false;
     if (picker_mode_ != 0 && (picker_overwrite_active_ || picker_help_active_))
         return false;
     auto inside = [&](const RECT& r) {
-        return mouse_.x >= r.left && mouse_.x < r.right && mouse_.y >= r.top && mouse_.y < r.bottom;
+        return pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
     };
     if (rename_active_)
         return inside(rename_edit_rect());
@@ -766,8 +784,16 @@ bool ExplorerApp::wants_ibeam_cursor() const
         return inside(layout_.address);
     if (picker_mode_ != 0 && picker_field_focus_)
         return inside(layout_.picker_field);
-    const Hit::Kind h = hit_test(mouse_.x, mouse_.y).kind;
-    return h == Hit::Kind::Address || h == Hit::Kind::Search || h == Hit::Kind::PickerField;
+    return hit_kind == Hit::Kind::Address || hit_kind == Hit::Kind::Search ||
+           hit_kind == Hit::Kind::PickerField;
+}
+
+bool ExplorerApp::wants_ibeam_cursor() const
+{
+    if (tabs_.empty() || menus_.size() || settings_active_ || columns_dialog_active_ ||
+        folder_options_active_ || mouse_.x < 0 || mouse_.y < 0)
+        return false;
+    return wants_ibeam_cursor_for(mouse_, hit_test(mouse_.x, mouse_.y).kind);
 }
 
 void ExplorerApp::invalidate()
@@ -1192,6 +1218,8 @@ void ExplorerApp::on_drives_done(int tab_index, uint64_t generation, std::vector
         e.path = d.root;
         e.is_dir = true;
         e.is_drive = true;
+        e.size = d.total;
+        e.drive_free = d.free;
         e.type_name = d.type_name;
         e.attrs = 0x10;
         t.all_entries.push_back(std::move(e));
@@ -1259,6 +1287,10 @@ void ExplorerApp::rebuild_items(int tab_index, bool keep_selection, bool partial
             t.arrangement.items.push_back(core::OrderedItem{ static_cast<int>(i), -1 });
     } else {
         const auto folder_size_resolver = [this](const core::FileEntry& e, uint64_t& bytes) {
+            if (e.is_drive) {
+                bytes = e.drive_free;
+                return true;
+            }
             return folder_size_ready(e.path, bytes);
         };
         t.arrangement = core::arrange_entries(t.entries, t.sort, t.dir, t.group, show_extensions_, 0,
@@ -1757,11 +1789,12 @@ void ExplorerApp::invalidate_inactive_tabs_enumeration(int active_index)
 
 const Visual* ExplorerApp::visual_for(int arrangement_item) const
 {
-    for (const auto& v : visuals_) {
-        if (!v.header && v.item == arrangement_item)
-            return &v;
-    }
-    return nullptr;
+    if (arrangement_item < 0 || static_cast<size_t>(arrangement_item) >= visual_index_.size())
+        return nullptr;
+    const int index = visual_index_[static_cast<size_t>(arrangement_item)];
+    if (index < 0 || static_cast<size_t>(index) >= visuals_.size())
+        return nullptr;
+    return &visuals_[static_cast<size_t>(index)];
 }
 
 bool ExplorerApp::item_checkbox_contains(const RECT& abs_item, int x, int y) const
@@ -1931,7 +1964,7 @@ void ExplorerApp::ensure_visible(int arrangement_item)
     if (t.view == core::ViewMode::Details)
         top_inset = S(kDetailsHeaderH);
     else if (core::is_this_pc(t.path) && t.search.empty())
-        top_inset = S(kThisPcHeaderH);
+        top_inset = S(kThisPcHeaderH) + S(10);
     const int vis_top = t.scroll_y + top_inset;
     const int vis_bottom = t.scroll_y + vp;
     if (v->rect.top < vis_top)
@@ -1976,7 +2009,7 @@ void ExplorerApp::move_selection(int dx, int dy, bool extend)
     const RECT vp = layout_.content_viewport;
     const int vp_w = std::max(1, static_cast<int>(vp.right - vp.left));
     int cols = 1;
-    if (this_pc) {
+    if (this_pc && t.view != core::ViewMode::Details) {
         const int gap = S(kCardGap);
         cols = std::max(1, (vp_w + gap) / (S(kCardW) + gap));
     } else if (is_grid_view(t.view)) {
@@ -3527,6 +3560,7 @@ void ExplorerApp::release_shell_context()
     shell_menu_paths_.clear();
     shell_menu_folder_.clear();
     last_shell_prefetch_key_.clear();
+    shell_prefetch_dirty_ = true;
     std::vector<core::ShellMenuEntry>().swap(shell_entries_);
     platform_.release_shell_context_menu();
 }
@@ -3768,12 +3802,15 @@ void ExplorerApp::schedule_shell_context_prefetch(bool force)
     // a real pointer/keyboard interaction so an idle window keeps zero helper RAM.
     if (!user_interacted_)
         return;
+    if (!force && !shell_prefetch_dirty_)
+        return;  // hover/async repaint: selection/folder unchanged, skip key-string rebuild
     if (tabs_.empty() || picker_mode_ != 0 || !menus_.empty() || settings_active_ ||
         folder_options_active_ || columns_dialog_active_ || rename_active_ || path_edit_active_)
         return;
     const TabState& t = tab();
     if (t.loading && !force)
         return;
+    shell_prefetch_dirty_ = false;
     std::vector<std::wstring> paths;
     for (const auto* e : selected_entries()) {
         if (e && !e->is_drive)
@@ -3791,7 +3828,9 @@ void ExplorerApp::schedule_shell_context_prefetch(bool force)
         return;
     last_shell_prefetch_key_ = key;
     const bool include_icons = !context_menu_modern_;
-    const int delay_ms = first_shell_prefetch_ ? 0 : 180;
+    // Never spawn/enumerate the shell context-menu helper synchronously with a hover frame:
+    // even the first pre-warm waits for a short dwell so mouse sweeps stay smooth.
+    const int delay_ms = first_shell_prefetch_ ? 350 : 180;
     first_shell_prefetch_ = false;
     platform_.prefetch_shell_context_menu(paths, folder, delay_ms, include_icons);
 }
@@ -3840,7 +3879,12 @@ void ExplorerApp::schedule_hover_context_prefetch(const Hit& h)
     if (key == last_hover_prefetch_key_)
         return;
     last_hover_prefetch_key_ = key;
-    platform_.prefetch_shell_context_menu(paths, folder, 90, !context_menu_modern_);
+    // Long stationary-hover debounce: moving the pointer across rows cancels/reschedules the
+    // request before it fires, so hover never spawns/enumerates the shell helper continuously
+    // (the old 90 ms hover window caused real-mouse stutter on shell-heavy files like MP3s).
+    constexpr int kHoverContextPrefetchDelayMs = 600;
+    platform_.prefetch_shell_context_menu(paths, folder, kHoverContextPrefetchDelayMs,
+                                          !context_menu_modern_);
 }
 
 void ExplorerApp::refresh_shell_context_menu(bool force_classic)
@@ -6419,7 +6463,8 @@ std::vector<MenuItem> ExplorerApp::build_menu_items(MenuKind kind, bool force_cl
                 continue;
             const core::ColumnId id = static_cast<core::ColumnId>(pref.id);
             const bool is_name = id == core::ColumnId::Name;
-            add(core::column_label(id), Command::ColumnToggle, IconId::None, pref.visible, false, !is_name);
+            const std::wstring header_label = column_header_label(id);
+            add(header_label.c_str(), Command::ColumnToggle, IconId::None, pref.visible, false, !is_name);
             items.back().data = pref.id;
         }
         add_sep();
@@ -7013,6 +7058,22 @@ void ExplorerApp::execute_command(Command command, int data)
 
 std::wstring ExplorerApp::column_value(const core::FileEntry& entry, core::ColumnId id) const
 {
+    if (entry.is_drive) {
+        switch (id) {
+        case core::ColumnId::Type:
+            return entry.type_name.empty() ? std::wstring(L"Drive") : entry.type_name;
+        case core::ColumnId::Size:
+            return entry.size ? core::format_size(entry.size) : std::wstring(L"\u2014");
+        case core::ColumnId::FolderSize:
+            return core::format_size(entry.drive_free);
+        case core::ColumnId::FolderPath:
+            return entry.path;
+        case core::ColumnId::Attributes:
+            return L"Drive";
+        default:
+            return L"\u2014";
+        }
+    }
     switch (id) {
     case core::ColumnId::DateModified:
         return entry.mtime ? core::format_filetime(entry.mtime) : std::wstring(L"\u2014");
@@ -7093,6 +7154,18 @@ std::wstring ExplorerApp::folder_size_key(const std::wstring& path)
     return core::to_lower(path);
 }
 
+std::wstring ExplorerApp::column_header_label(core::ColumnId id) const
+{
+    if (tabs_.empty() || !core::is_this_pc(tab().path))
+        return core::column_label(id);
+    // Drive entries: Size is total capacity and Folder size slot displays free space.
+    if (id == core::ColumnId::Size)
+        return L"Total size";
+    if (id == core::ColumnId::FolderSize)
+        return L"Free space";
+    return core::column_label(id);
+}
+
 bool ExplorerApp::folder_size_ready(const std::wstring& path, uint64_t& bytes) const
 {
     const auto it = folder_sizes_.find(folder_size_key(path));
@@ -7104,8 +7177,10 @@ bool ExplorerApp::folder_size_ready(const std::wstring& path, uint64_t& bytes) c
 
 std::wstring ExplorerApp::folder_size_display(const core::FileEntry& entry) const
 {
-    if (!entry.is_dir || entry.is_drive)
-        return std::wstring();  // label is "Folder size": files/drives stay blank
+    if (entry.is_drive)
+        return core::format_size(entry.drive_free);  // This PC Details: "Free space"
+    if (!entry.is_dir)
+        return std::wstring();  // label is "Folder size": files stay blank
     const auto it = folder_sizes_.find(folder_size_key(entry.path));
     if (it == folder_sizes_.end())
         return L"Calculating\u2026";
@@ -7242,7 +7317,8 @@ int ExplorerApp::detail_col_fit_width(core::ColumnId id) const
     const int pad_r =
         S((id == core::ColumnId::Size || id == core::ColumnId::FolderSize) ? kColPadRightAlign : kColPadRight);
     const int sort_w = sorted ? S(kColSortIndicator) : 0;
-    int header = pad_l + static_cast<int>(text_measure(fonts_.sub, core::column_label(id)).cx) + sort_w + pad_r;
+    int header = pad_l + static_cast<int>(text_measure(fonts_.sub, column_header_label(id)).cx) +
+                 sort_w + pad_r;
     int best = 0;
     if (id == core::ColumnId::Name) {
         best = header;
@@ -7286,11 +7362,22 @@ void ExplorerApp::auto_fit_all_columns()
 {
     if (tabs_.empty())
         return;
-    for (auto& c : columns_) {
-        if (!c.visible)
-            continue;
-        const core::ColumnId id = static_cast<core::ColumnId>(c.id);
-        c.width = std::clamp(detail_col_fit_width(id), core::column_min_width(id), 1200);
+    if (core::is_this_pc(tab().path)) {
+        static const core::ColumnId kThisPcCols[] = {
+            core::ColumnId::Name, core::ColumnId::Type, core::ColumnId::Size,
+            core::ColumnId::FolderSize,
+        };
+        for (core::ColumnId id : kThisPcCols) {
+            if (core::ColumnPref* p = column_pref(id))
+                p->width = std::clamp(detail_col_fit_width(id), core::column_min_width(id), 1200);
+        }
+    } else {
+        for (auto& c : columns_) {
+            if (!c.visible)
+                continue;
+            const core::ColumnId id = static_cast<core::ColumnId>(c.id);
+            c.width = std::clamp(detail_col_fit_width(id), core::column_min_width(id), 1200);
+        }
     }
     relayout();
     platform_.save_settings(current_settings());

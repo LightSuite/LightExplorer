@@ -698,7 +698,9 @@ public:
     std::wstring window_title() const;
     // Pointer feedback (single-click mode): hand over actionable items and underlined item titles.
     bool wants_hand_cursor() const;
+    bool wants_hand_cursor_for(Hit::Kind hit_kind) const;
     bool wants_ibeam_cursor() const;
+    bool wants_ibeam_cursor_for(POINT pt, Hit::Kind hit_kind) const;
     bool item_title_underlined(bool selected, bool hovered) const { return single_click_ && (selected || hovered); }
     bool hover_select_armed() const { return hover_select_armed_; }
     void window_deactivated();
@@ -961,6 +963,7 @@ private:
     void paint_picker_footer(Canvas& c);
     void paint_picker_overlays(Canvas& c);
     std::wstring column_value(const core::FileEntry& entry, core::ColumnId id) const;
+    std::wstring column_header_label(core::ColumnId id) const;
     int detail_col_fit_width(core::ColumnId id) const;
     void auto_fit_column(core::ColumnId id);
     void auto_fit_all_columns();
@@ -1313,6 +1316,7 @@ private:
     uint64_t next_generation_ = 1;
 
     std::vector<Visual> visuals_;
+    std::vector<int> visual_index_;  // arrangement item -> visuals_ index (O(1) hover bounds)
     int content_height_ = 0;
     int scroll_max_ = 0;
 
@@ -1483,6 +1487,7 @@ private:
     std::vector<std::wstring> shell_menu_paths_;
     std::wstring shell_menu_folder_;
     std::wstring last_shell_prefetch_key_;
+    bool shell_prefetch_dirty_ = true;  // set on relayout; avoids per-hover-paint key rebuilds
     std::wstring last_hover_prefetch_key_;
     bool first_shell_prefetch_ = true;
     bool user_interacted_ = false; // no shell helper pre-warm before real user input

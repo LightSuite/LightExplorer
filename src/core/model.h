@@ -122,6 +122,7 @@ struct FileEntry {
     std::wstring type_name;  // friendly type label, e.g. "Text Document"
     bool is_dir = false;
     bool is_drive = false;
+    uint64_t drive_free = 0;  // drives only: free bytes (size holds total capacity)
     bool is_hidden = false;
     bool is_image = false;
     bool is_text = false;

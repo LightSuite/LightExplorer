@@ -41,6 +41,11 @@ public:
     int height() const { return h_; }
     int origin_x() const { return ox_; }
     int origin_y() const { return oy_; }
+    // True when the client-coordinate rect intersects this (possibly dirty-rect) surface.
+    bool intersects(int l, int t, int r, int b) const
+    {
+        return pixels_ && l < ox_ + w_ && r > ox_ && t < oy_ + h_ && b > oy_;
+    }
     HDC dc() const { return dc_; }
     // Direct read access to the surface pixels (0xAARRGGBB layout, row stride in pixels)
     // for supersampled vector/icon rendering and high-quality downsampling.

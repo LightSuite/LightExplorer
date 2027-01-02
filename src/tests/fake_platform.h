@@ -213,6 +213,7 @@ public:
     int shell_menu_releases = 0;
     int shell_prefetch_requests = 0;
     int shell_prefetch_hits = 0;
+    int last_shell_prefetch_delay_ms = -1;
     bool enable_shell_prefetch_cache = false;
     bool shell_prefetch_cache_valid = false;
     std::vector<std::wstring> last_shell_prefetch_paths;

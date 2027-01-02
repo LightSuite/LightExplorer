@@ -948,8 +948,14 @@ struct ShellMenuHostClient::Impl {
             PrefetchRequest req = pending;
             pending.pending = false;
             const uint64_t gen = req.gen;
+            // Filesystem/clipboard probes never run under the client mutex the UI thread locks
+            // from mouse_move; a newer hover/navigation request cancels this stale enumerate.
+            lk.unlock();
             const uint32_t clip = GetClipboardSequenceNumber();
             const uint64_t stamp = fs_stamp(req.paths, req.folder);
+            lk.lock();
+            if (prefetch_stop || menu_active || pending.pending || pending.gen != gen)
+                continue;
             if (find_cache_locked(req.paths, req.folder, req.include_icons, clip, req.extra_state,
                                   stamp) != cache.end())
                 continue;

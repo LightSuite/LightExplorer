@@ -169,6 +169,17 @@ bool ExplorerApp::draw_shell_folder_icon(Canvas& c, const std::wstring& path, co
 
 void ExplorerApp::draw_item_icon(Canvas& c, const core::FileEntry& e, int x, int y, int px)
 {
+    if (e.is_drive) {
+        // Drives use the shell drive icon when cached, otherwise the crisp vector drive glyph
+        // (never a folder preview/thumbnail placeholder).
+        if (draw_shell_folder_icon(c, e.path, e.name, x, y, px, true, true, false))
+            return;
+        const bool is_c = !e.path.empty() && (e.path[0] == L'C' || e.path[0] == L'c');
+        const int dw = std::max(S(15), (px * 3) / 4);
+        const int dh = std::max(S(10), (px * 3) / 5);
+        draw_drive_icon(c, x + (px - dw) / 2, y + (px - dh) / 2, dw, dh, is_c, theme_.drive_led);
+        return;
+    }
     if (icons_) {
         if (const core::IconImage* img = icons_->file_icon(e, px)) {
             if (img->w == px && img->h == px && !img->bgra.empty()) {
@@ -220,7 +231,7 @@ void ExplorerApp::draw_thumb_or_icon(Canvas& c, const core::FileEntry& e, const 
     // content previews when the cell is at least 32 logical px (grid/tiles/content).
     // "Always show icons, never thumbnails" suppresses folder previews and file thumbnails.
     allow_thumb = allow_thumb && !always_show_icons_;
-    const bool dir_preview = allow_thumb && e.is_dir && icon_px >= S(32);
+    const bool dir_preview = allow_thumb && e.is_dir && !e.is_drive && icon_px >= S(32);
     const bool file_thumb =
         allow_thumb && !e.is_dir &&
         (e.is_image || core::is_video_file(e.name) || core::is_audio_file(e.name));
@@ -1634,8 +1645,6 @@ void ExplorerApp::paint_this_pc(Canvas& c, const TabState& t, const Visual& v, c
                               : (sel_count > 1 ? theme_.sel_border_multi : theme_.sel_border_single);
         }
     } else if (hovered && !focus_hidden) {
-        // Unselected drive cards use the shared subtle hover plate (no default focus outline:
-        // an empty selection never paints a border on the first drive card).
         c.round_fill(card.left, card.top, card.right, card.bottom, S(4), theme_.hover_strong);
     }
     if (has_fill)
@@ -1675,7 +1684,6 @@ void ExplorerApp::paint_this_pc(Canvas& c, const TabState& t, const Visual& v, c
     draw_item_title(c, fonts_.drive_title, entry.name, RECT{ tx, card.top + S(3), tr, card.top + S(19) },
                     DT_LEFT | DT_END_ELLIPSIS, theme_.drive_title, title_underline);
 
-    // Capacity bar: 13 px tall at cardT+19..32 with 1 px outline, 11 px used/free fill.
     const int bl = static_cast<int>(card.left) + S(56);
     const int br = std::min(static_cast<int>(card.left) + S(244), tr);
     const int bt = card.top + S(19);
@@ -1718,10 +1726,15 @@ void ExplorerApp::paint_grid_item(Canvas& c, const TabState& t, const Visual& v,
     const int name_top = r.top + S(spec.name_top);
     draw_item_title(c, fonts_.item, name, RECT{ r.left + S(6), name_top, r.right - S(6), name_top + S(spec.name_h) },
                     DT_CENTER | DT_END_ELLIPSIS, theme_.item_text, title_underline);
-    if (spec.secondary_h > 0 && !entry.is_dir) {
-        std::wstring sec = entry.type_name;
-        if (sec == L"File")
-            sec = core::format_size(entry.size);
+    if (spec.secondary_h > 0 && (entry.is_drive || !entry.is_dir)) {
+        std::wstring sec;
+        if (entry.is_drive)
+            sec = core::format_capacity_line(entry.drive_free, entry.size);
+        else {
+            sec = entry.type_name;
+            if (sec == L"File")
+                sec = core::format_size(entry.size);
+        }
         const int sec_top = r.top + S(spec.secondary_top);
         c.text(fonts_.sub, sec,
                RECT{ r.left + S(6), sec_top, r.right - S(6), sec_top + S(spec.secondary_h) },
@@ -1814,7 +1827,13 @@ void ExplorerApp::paint_tile_item(Canvas& c, const TabState& t, const Visual& v,
         const int tx = r.left + S(compact ? kTileTextXCompact : kTileTextX);
         const int tr = r.right - S(4);
         const std::wstring name = core::display_name(entry.name, entry.is_dir, show_extensions_);
-        if (entry.is_dir) {
+        if (entry.is_drive) {
+            draw_item_title(c, fonts_.item, name, RECT{ tx, r.top + S(5), tr, r.top + S(21) },
+                            DT_LEFT | DT_END_ELLIPSIS, theme_.item_text, title_underline);
+            c.text(fonts_.sub, core::format_capacity_line(entry.drive_free, entry.size),
+                   RECT{ tx, r.top + S(21), tr, r.top + S(35) },
+                   DT_LEFT | DT_END_ELLIPSIS, theme_.item_sub);
+        } else if (entry.is_dir) {
             if (compact) {
                 // Compact tiles allow the folder name to wrap up to two lines.
                 const auto lines = wrap_text(c, fonts_.item, name, std::max(S(20), tr - tx), 2);
@@ -2021,14 +2040,30 @@ void ExplorerApp::paint_content(Canvas& c)
     // never leak under the chrome or into the scrollbar/padding bands.
     const int row_clip_top = details ? vp.top + header_h : vp.top;
     c.set_clip(vp.left, row_clip_top, vp.right, vp.bottom);
-    for (const auto& local : visuals_) {
+    // First candidate whose local bottom is below the viewport clip top (visuals_ is sorted
+    // top-to-bottom), then only rows intersecting the dirty surface are painted. Hover moves
+    // invalidate just the old/new row rects, so a hover frame no longer rebuilds strings,
+    // measures cells or draws every visible row.
+    const int local_clip_top = row_clip_top - vp.top + t.scroll_y;
+    size_t vis_lo = 0;
+    size_t vis_hi = visuals_.size();
+    while (vis_lo < vis_hi) {
+        const size_t mid = vis_lo + (vis_hi - vis_lo) / 2;
+        if (visuals_[mid].rect.bottom <= local_clip_top)
+            vis_lo = mid + 1;
+        else
+            vis_hi = mid;
+    }
+    for (size_t vi = vis_lo; vi < visuals_.size(); ++vi) {
+        const Visual& local = visuals_[vi];
         Visual v = local;
         v.rect = { vp.left + local.rect.left, vp.top + local.rect.top - t.scroll_y,
                    vp.left + local.rect.right, vp.top + local.rect.bottom - t.scroll_y };
-        int vis_top = vp.top;
-        if (details)
-            vis_top = vp.top + header_h;
-        if (v.rect.bottom <= vis_top || v.rect.top >= vp.bottom)
+        if (v.rect.top >= vp.bottom)
+            break;
+        if (v.rect.bottom <= row_clip_top)
+            continue;
+        if (!c.intersects(v.rect.left, v.rect.top, v.rect.right, v.rect.bottom))
             continue;
         if (v.header) {
             paint_group_header(c, v, details || list, grid, tiles);
@@ -2042,7 +2077,7 @@ void ExplorerApp::paint_content(Canvas& c)
         const core::FileEntry& e = t.entries[static_cast<size_t>(entry_index)];
         const bool selected = static_cast<size_t>(v.item) < t.selected.size() && t.selected[static_cast<size_t>(v.item)] != 0;
         const bool hovered = !selected && hover_.kind == Hit::Kind::Item && hover_.index == v.item;
-        if (this_pc)
+        if (this_pc && !details)
             paint_this_pc(c, t, v, e, selected, hovered);
         else if (grid)
             paint_grid_item(c, t, v, e, selected, hovered);
@@ -2054,8 +2089,9 @@ void ExplorerApp::paint_content(Canvas& c)
     c.clear_clip();
 
     // "Devices and drives" group header (steel blue, 15 px regular), left-aligned like the
-    // other group headers; no stray disclosure glyph in This PC.
-    if (this_pc && t.search.empty()) {
+    // other group headers; no stray disclosure glyph in This PC. Details uses the real column
+    // header instead.
+    if (this_pc && t.search.empty() && !details) {
         c.text(fonts_.group, L"Devices and drives",
                RECT{ vp.left + S(8), vp.top, vp.right - S(8), vp.top + S(24) },
                DT_LEFT | DT_END_ELLIPSIS, theme_.group_header);

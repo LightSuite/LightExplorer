@@ -1470,11 +1470,11 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
                     return TRUE;
                 }
-                if (app_->wants_ibeam_cursor()) {
+                if (app_->wants_ibeam_cursor_for(pt, hk)) {
                     SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
                     return TRUE;
                 }
-                if (app_->wants_hand_cursor()) {
+                if (app_->wants_hand_cursor_for(hk)) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
                     return TRUE;
                 }
