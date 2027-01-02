@@ -63,9 +63,6 @@ private:
     void sync_shell_window_path();
     void schedule_shell_window_sync();
     void schedule_shell_refresh();
-    void note_user_activity();
-    bool idle_trim_busy(uint64_t now) const;
-    void trim_idle_memory();
     void run_deferred_init();
     void refresh_title_tint_async();
 
@@ -111,8 +108,6 @@ private:
     HANDLE folder_watch_wake_ = nullptr;
     std::atomic<bool> folder_watch_stop_{ false };
     uint64_t last_async_paint_ms_ = 0;
-    ULONGLONG last_activity_tick_ = 0;
-    ULONGLONG last_trim_tick_ = 0;
     bool startup_deferred_done_ = false;
     bool title_tint_refresh_pending_ = false;
     bool title_tint_refresh_again_ = false;

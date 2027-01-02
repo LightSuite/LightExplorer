@@ -532,9 +532,6 @@ public:
     const Theme& theme() const { return theme_; }
     // Applies a freshly sampled wallpaper tint; returns true when the palette changed.
     bool set_title_tint(const TitleTint& tint);
-    // True while any async/background work or transient overlay should defer idle RAM trim.
-    bool background_busy() const;
-    bool terminal_output_recent() const;
     const Fonts& fonts() const { return fonts_; }
     // Single source for item/header checkbox paint + hit rect (row_view: Details/List/header
     // inset left + vertically centered; grid/tile inset top-left); 14x14 logical.
@@ -1302,7 +1299,6 @@ private:
     int terminal_cols_ = 0;
     int terminal_rows_ = 0;
     uint64_t terminal_caret_epoch_ = 0;
-    uint64_t terminal_last_output_ms_ = 0;
     bool pane_resize_active_ = false;
     bool pane_resize_preview_ = false;
     int pane_resize_start_x_ = 0;

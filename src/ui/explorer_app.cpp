@@ -99,47 +99,6 @@ bool ExplorerApp::set_title_tint(const TitleTint& tint)
     return true;
 }
 
-bool ExplorerApp::terminal_output_recent() const
-{
-    if (terminal_last_output_ms_ == 0)
-        return false;
-    const uint64_t now = GetTickCount64();
-    return now >= terminal_last_output_ms_ && now - terminal_last_output_ms_ < 3000;
-}
-
-bool ExplorerApp::background_busy() const
-{
-    // Transient UI/animation/dialog/modal-menu state: never compact under an active interaction.
-    if (!menus_.empty() || shell_menu_active_ || menu_animating())
-        return true;
-    if (settings_active_ || folder_options_active_ || columns_dialog_active_ ||
-        picker_help_active_ || picker_overwrite_active_)
-        return true;
-    if (usage_scanning_)
-        return true;
-    if (update_state_ == UpdateUiState::Checking || update_state_ == UpdateUiState::Downloading ||
-        update_state_ == UpdateUiState::Installing)
-        return true;
-    if (mouse_captured())
-        return true;
-    // Pending async worker work (preview/folder-size/thumbnail/shell icons/enum/search).
-    if (preview_pending_count() != 0 || preview_refresh_pending() || preview_settle_pending())
-        return true;
-    if (folder_size_pending() != 0 || thumb_pending_count() != 0)
-        return true;
-    if (icons_ && icons_->has_pending_icons())
-        return true;
-    if (terminal_output_recent())
-        return true;
-    for (const TabState& t : tabs_) {
-        // search_active is a mode flag that stays set after results finish; only loading is
-        // pending async work (a completed search must not suppress idle trimming forever).
-        if (t.loading || t.search_loading)
-            return true;
-    }
-    return false;
-}
-
 void ExplorerApp::initialize(bool fresh_window, const core::Settings* preloaded)
 {
     core::Settings s = preloaded ? *preloaded : platform_.load_settings();
@@ -153,7 +112,6 @@ void ExplorerApp::initialize(bool fresh_window, const core::Settings* preloaded)
     // Quick palette: never decodes the wallpaper synchronously before the first frame. The
     // host refreshes the wallpaper tint asynchronously after the window is shown.
     theme_ = load_theme_quick(theme_mode_);
-    terminal_last_output_ms_ = 0;
     nav_font_size_ = std::clamp(s.nav_font_size, 12, 14);
     main_font_size_ = std::clamp(s.main_font_size, 12, 15);
     menu_font_size_ = std::clamp(s.menu_font_size, 13, 15);

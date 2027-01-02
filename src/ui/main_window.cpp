@@ -1,7 +1,6 @@
 #include "main_window.h"
 
 #include <algorithm>
-#include <malloc.h>
 
 #include <oleacc.h>
 #include <shellapi.h>
@@ -12,7 +11,6 @@
 #include "app_version.h"
 #include "core/diag_log.h"
 #include "core/file_change.h"
-#include "core/memory_trim.h"
 #include "core/model.h"
 #include "core/ui_scale.h"
 #include "explorer_app.h"
@@ -45,12 +43,10 @@ constexpr UINT kWmShellChange = WM_APP + 2;  // SHChangeNotifyRegister notificat
 constexpr UINT kWmFolderWatch = WM_APP + 3;  // ReadDirectoryChanges-style active folder watcher
 constexpr UINT_PTR kShellRefreshTimerId = 8;
 constexpr UINT_PTR kDiagHealthTimerId = 9;  // DEV diag periodic health snapshot (opt-in)
-constexpr UINT_PTR kIdleTrimTimerId = 10;   // throttled idle heap/working-set compaction
 constexpr UINT_PTR kDeferredInitTimerId = 11;  // post-first-paint shell watch/watcher/theme warmup
 constexpr UINT_PTR kShellWindowSyncTimerId = 12;  // deferred IShellWindows registration
 constexpr UINT kShellRefreshDebounceMs = 60; // coalesce shell event bursts
 constexpr UINT kShellRefreshDuringRenameMs = 200;  // defer while inline rename owns keys
-constexpr UINT kIdleTrimTickMs = 5000;
 constexpr UINT kDeferredInitDelayMs = 200;   // after the 150 ms open fade settles
 constexpr UINT kShellWindowSyncDelayMs = 150;
 constexpr UINT kShellWindowSyncRetryMs = 3000;  // retry failed IShellWindows registration
@@ -528,7 +524,6 @@ bool MainWindow::create()
         return hwnd_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
     });
     app_->set_show_window_callback([this]() {
-        note_user_activity();
         force_foreground_window(hwnd_);
     });
 
@@ -700,8 +695,6 @@ bool MainWindow::create()
     // Non-essential startup work (shell watch, folder watcher, IShellWindows registration,
     // legacy-verb cleanup, LightLink publish, wallpaper tint sample) is deferred until the
     // open fade has settled so cold shell/registry/disk calls never chop the animation.
-    last_activity_tick_ = GetTickCount64();
-    SetTimer(hwnd_, kIdleTrimTimerId, kIdleTrimTickMs, nullptr);
     if (!SetTimer(hwnd_, kDeferredInitTimerId, kDeferredInitDelayMs, nullptr))
         run_deferred_init();
     return true;
@@ -899,37 +892,6 @@ void MainWindow::sync_folder_watch_path()
     }
     if (changed)
         schedule_shell_window_sync();
-}
-
-void MainWindow::note_user_activity()
-{
-    last_activity_tick_ = GetTickCount64();
-}
-
-bool MainWindow::idle_trim_busy(uint64_t now) const
-{
-    if (!hwnd_ || closing_ || destroyed_ || !app_)
-        return true;
-    // Never interrupt open/close fades, menu/tab animations, coalesced async paints,
-    // pending shell refreshes or preview re-renders.
-    if (open_timer_ || close_timer_ || animation_timer_ || coalesce_timer_ ||
-        shell_refresh_timer_ || preview_timer_)
-        return true;
-    if (last_async_paint_ms_ != 0 && now >= last_async_paint_ms_ &&
-        now - last_async_paint_ms_ < 1000)
-        return true;
-    return app_->background_busy();
-}
-
-void MainWindow::trim_idle_memory()
-{
-    // Working-set/heap compaction only: icon/thumbnail/preview/search caches and all app state
-    // stay intact (pages fault back in on demand), so returning to the window is unchanged.
-    _heapmin();
-    HeapCompact(GetProcessHeap(), 0);
-    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
-    last_trim_tick_ = GetTickCount64();
-    DIAG_INFO("ui", "idle_trim", L"ws_trim=1");
 }
 
 void MainWindow::start_folder_watcher()
@@ -1281,39 +1243,6 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
 LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
 {
     switch (msg) {
-    case WM_MOUSEMOVE:
-    case WM_LBUTTONDOWN:
-    case WM_LBUTTONUP:
-    case WM_LBUTTONDBLCLK:
-    case WM_RBUTTONDOWN:
-    case WM_RBUTTONUP:
-    case WM_RBUTTONDBLCLK:
-    case WM_MBUTTONDOWN:
-    case WM_MBUTTONUP:
-    case WM_MBUTTONDBLCLK:
-    case WM_XBUTTONDOWN:
-    case WM_XBUTTONUP:
-    case WM_XBUTTONDBLCLK:
-    case WM_MOUSEWHEEL:
-    case WM_MOUSEHWHEEL:
-    case WM_KEYDOWN:
-    case WM_SYSKEYDOWN:
-    case WM_KEYUP:
-    case WM_SYSKEYUP:
-    case WM_CHAR:
-    case WM_SYSCHAR:
-    case WM_COPYDATA:
-    case WM_DROPFILES:
-        note_user_activity();
-        break;
-    case WM_ACTIVATE:
-        if (LOWORD(wparam) != WA_INACTIVE)
-            note_user_activity();
-        break;
-    default:
-        break;
-    }
-    switch (msg) {
     case WM_NCCREATE:
         return DefWindowProcW(hwnd_, msg, wparam, lparam);
     case WM_NCCALCSIZE:
@@ -1486,16 +1415,6 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_TIMER:
         if (wparam == kDiagHealthTimerId) {
             DIAG_HEALTH(core::diag::Level::Info, "periodic", L"");
-            return 0;
-        }
-        if (wparam == kIdleTrimTimerId) {
-            if (!hwnd_ || closing_ || destroyed_ || !app_)
-                return 0;
-            const uint64_t now = GetTickCount64();
-            const bool hidden = !IsWindowVisible(hwnd_) || IsIconic(hwnd_);
-            if (core::should_trim_idle(now, last_activity_tick_, last_trim_tick_, hidden,
-                                       idle_trim_busy(now)))
-                trim_idle_memory();
             return 0;
         }
         if (wparam == kDeferredInitTimerId) {
@@ -1956,7 +1875,6 @@ LRESULT MainWindow::handle(UINT msg, WPARAM wparam, LPARAM lparam)
         }
         KillTimer(hwnd_, kLightLinkTimerId);
         KillTimer(hwnd_, kDiagHealthTimerId);
-        KillTimer(hwnd_, kIdleTrimTimerId);
         KillTimer(hwnd_, kDeferredInitTimerId);
         KillTimer(hwnd_, kShellWindowSyncTimerId);
         if (channel_)
